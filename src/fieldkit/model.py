@@ -127,9 +127,16 @@ class Actor(Record):
 class Event(Record):
     """One action. `seq` is a total order inside the run.
 
-    `command` holds the shell command text when the event runs one. `ts_error_s` bounds
-    how far the true time can lie from `ts`, for logs that only time a whole turn.
-    `result` holds what the call returned, when the log keeps it.
+    `command` holds the shell command text when the event runs one. `result` holds what
+    the call returned, when the log keeps it.
+
+    Time. The event lies somewhere in the span from `ts - ts_error_s` to
+    `ts + ts_error_s`. The analyses that order the events of different actors use these
+    spans: two events whose spans meet have no settled order. An adapter must make the
+    span as wide as its knowledge is poor: half the resolution of the clock of the log at
+    the least, the length of the call when the log gives a start and an end, and the
+    length of the turn when the log times only a whole turn. A span that is too narrow
+    states an order that the log does not hold.
     """
 
     run_id: str
