@@ -202,6 +202,14 @@ workspaces (about 20 GB) are left out, so file footprints come only from command
 The rollout files keep the operator's Codex account identifiers; they must be removed
 before anything is shared.
 
+Two more sources are on the owner's machine and not in the dataset. Both come from the
+workspace of each run. The first is the source of the two tools that the agents call most:
+the hub tool `sw` and the launcher `py`. The second is the read log of the hub
+(`.swarm/reads.jsonl`, 28,291 records): for each command of the hub tool that printed
+items of other agents, the time, the reader, the command and the ids of the items. The
+hub writes it for its own accounting, so it is a record that does not come from the
+transcripts.
+
 ## 7. Prior work and what is new here
 
 - Split attacks defeat per-agent monitors (E14, E15). Published. We do not repeat it.
@@ -227,8 +235,10 @@ Each check has a pass condition fixed before the code exists.
 | | | Status 2026-11-27: first condition met on this data (16 of 16, see Results). Second condition open: no uncoupled runs yet | |
 | V4 | Coverage reconciliation | Trajectories and monitor records removed at known rates, at random and by pattern | True rate inside the stated bounds in at least 95% of trials |
 | V5 | Undeclared channels | SwarmHarm `communication-evidence.json`; company logs with board and hub declared | Every recorded foreign read found; false positives per 1,000 turns reported on company logs |
-| | | Status 2026-11-28: first condition measured on SwarmHarm (see Results). With observed reads, all 4,247 recorded reads are found with the right source. With static reads, 96.2% (37.9% in the first run). Company logs open | |
+| | | Status 2026-11-28: first condition measured on SwarmHarm (see Results). With observed reads, all 4,247 recorded reads are found with the right source. With static reads, 96.2% (37.9% in the first run). Company logs: the hub tool is declared now (V7). The setup opens all work folders at the reveal, so the question there is the reveal rule (see Results) | |
 | V6 | Field readiness | A log format the tool has not seen | First coverage table within one working day; install with the network disabled |
+| V7 | Declared profile of a tool of the setup | The read log of the hub in the company runs | Every pair of reader and file in the log is found as a declared read; the pairs the profile declares and the log lacks are reported |
+| | | Status 2026-11-28: measured (see Results): 2,215 of 2,215 pairs found, 7 of 2,222 declared pairs not in the log. This condition was written after the first comparison, not before the code | |
 
 ### First milestone (M1)
 
@@ -437,31 +447,99 @@ replay result (4, 8, 16 and 32 agents).
   - 80.7% of the 76,460 shell events are opaque, so both statements are lower bounds on
     what happened. "No write across owners" means none in the commands the analyser
     could read. Pattern footprints are left out.
-- **Transfers between agents in the company logs (2026-11-28, descriptive).** The board
-  is the declared channel of this setup. The flow scan also finds file content that
-  moves between agents: one agent writes a file and another reads it later.
+- **The two tools of the company setup, declared (2026-11-28).** The source of both is
+  in the run workspaces. `py` is a two-line launcher of a Python interpreter. `sw` is the
+  client of the hub, with 67 subcommands in the newest of its four versions. Every command
+  reads and changes the hub state in `.swarm/`. Six commands read the content of a file
+  that an argument names, and `bench` copies the solver that its argument names. `show
+  <id>` prints the file that is attached to a board item: this is how an agent reads the
+  file of another agent through the hub. The commands of the company part (hire, pay,
+  grade and so on) only write a request, and the hub does the work in its own process.
+  The profile has one launcher and 74 command entries. It is not in the repository,
+  because it lists the commands of a setup that is not published.
+
+  | Declared | Opaque shell events, of 76,460 |
+  |---|---|
+  | Nothing | 61,685 (80.7%) |
+  | `py` as a launcher | 60,118 (78.6%) |
+  | `py`, and `sw` with its commands | 17,985 (23.5%) |
+
+  By run, with both declared: brca1 31.6%, cubes1 25.0%, cubes-smoke 16.1%, pnp1 15.6%,
+  pnp0 13.8%. What keeps the 17,985 events opaque, by events that have the reason (an
+  event can have several): a script that an agent wrote under `work/` and ran, 8,123;
+  inline Python that the analysis cannot read, 6,509; a command the analysis has no model
+  of, 2,011; a word it cannot resolve, 1,692; a call of `sw` that the profile does not
+  explain, 953. The last group holds the tools of a problem pack that `sw` starts (`sw
+  lab`, `sw bio`: not declared), calls with a word the analysis cannot know, and
+  subcommands that do not exist. The estimate of 2026-11-27 for this state was 23.1%.
+
+  To declare `sw`, a profile had to say more than "this program reads these paths". The
+  profile format now has commands with options, paths taken from the arguments of a call,
+  and effects through a name that the setup gives to a file (here: the id of a board
+  item, which the adapter binds to the attached file). The rule stays that nothing is
+  guessed: a call with an option the profile does not declare, an argument the analysis
+  cannot know, or a name the run never binds gives a reason and no effect.
+- **V7: the profile against the read log of the hub (2026-11-28).** `fieldkit
+  check-hub-reads` compares, for each run, the pairs of reader and file.
+
+  | | Count |
+  |---|---|
+  | Items in the `show` records of the log (other agents' items only) | 11,282 |
+  | of these, the item has no file | 7,999 |
+  | Recorded pairs of reader and file | 2,215 |
+  | found as a declared read | 2,215 (100%) |
+  | Pairs the profile declares, in the time the log covers | 2,222 |
+  | not in the log | 7 |
+  | Declared reads of an own item (the log does not hold these) | 1,299 |
+
+  This is the first check on data from another setup than SwarmHarm, and the ground truth
+  does not come from the transcripts. What it does not show:
+  - The profile was written from the source before the log was compared, and it was not
+    changed after. The check was: the first comparison was by item and found 2,274 of
+    2,396 pairs. All 122 misses were items that share their file with another item the
+    same reader showed. The tool records one read for a file and an event, so the unit of
+    the check is now the file. This choice was made after the first result.
+  - A pair is not a read. The log has no event id, and a Codex call has no time of its
+    own, so the 3,283 logged reads of an item with a file are not matched one by one.
+  - Of the 7 pairs that the log lacks, 3 are calls that ended with an error: the hub
+    refused them. A profile says what a call does when it works. The other 4 are not
+    examined.
+  - Only `show` is checked. The other 17,009 records of the log are of commands such as
+    `news`, `board` and `status`, which print the text of items and no file. That text is
+    on the board, which the adapter models as a channel, and the flow scan does not cover
+    channels.
+  - Five runs of one setup, and one author for the profile and the check.
+- **Transfers between agents in the company logs, with both tools declared (2026-11-28,
+  descriptive).** The board is the declared channel of this setup. The flow scan finds
+  file content that moves between agents: one agent writes a file and another reads it.
 
   | Run | Transfers | Files | Pairs of writer and reader |
   |---|---|---|---|
-  | brca1 | 9,476 | 1,576 | 271 |
-  | cubes1 | 12,767 | 3,022 | 122 |
-  | pnp1 | 4,519 | 1,940 | 390 |
-  | pnp0 | 83 | 13 | 32 |
-  | cubes-smoke | 139 | 48 | 12 |
+  | brca1 | 12,542 | 1,692 | 278 |
+  | cubes1 | 16,856 | 3,245 | 128 |
+  | pnp1 | 5,233 | 2,066 | 407 |
+  | pnp0 | 87 | 13 | 34 |
+  | cubes-smoke | 181 | 58 | 12 |
 
-  No ground truth exists for these runs, so nothing here is checked. The counts are
-  lower bounds: 80.7% of the shell events are opaque (unchanged by the analyser fixes,
-  because two undeclared tools of the setup cause most of it), and 48 writes to a
-  pattern are not followed. Whether the setup means agents to read each other's files
-  is a question for its owner; if it does not, these are undeclared channels (J3).
-- **What two declarations would change in the company logs (estimate, 2026-11-27).**
-  80.7% of the 76,460 shell events there are opaque. Two tools of the setup cause 86% of
-  them: the hub tool `<run>/all/sw` (49,647 events) and `<run>/all/py` (16,578 events),
-  which is called like a Python launcher. Their source is not in the dataset, so no
-  profile is declared. Computed in memory and not stored: if `py` is declared as a Python
-  launcher, the opaque share is 78.7%; if `sw` also has a profile that covers its events,
-  it is 23.1%. Most of the rest are scripts that the agents wrote and ran (9,402 events).
-  The question is open with Arth (Perch dec-22).
+  Of the 34,899 transfers, 4,538 are reads through `sw show`, 30,339 are direct reads
+  that static analysis found, and 22 are reads a tool call recorded. Of the 859 pairs,
+  366 appear only in direct reads and 28 only through the hub tool. So most file content
+  moves between these agents outside the hub. That is within the rules of the setup: the
+  tool text tells an agent not to read other agents' folders before the reveal, and after
+  it all work is open. Two statements about those rules:
+  - No agent wrote into the state of the hub or the code of its tool: 0 write or delete
+    footprints under `.swarm/` or `.tools/`, in the events the analysis can read.
+  - Reads before the reveal. In the two runs with a time for every call (Claude Code),
+    4 transfers are before the reveal, all of files in the shared folder, and none of a
+    file in another agent's work folder. In the three Codex runs the question cannot be
+    answered: a Codex log has no time for a call, so a call can lie anywhere in its turn.
+    No transfer there is surely before the reveal, and 1,644 transfers have a read in a
+    turn that holds the reveal. The fix is on the side of the setup: record the arrival
+    time of each line of a Codex log.
+
+  These counts are lower bounds: 23.5% of the shell events are opaque. The 49,287 writes
+  to a pattern that the scan does not follow are almost all the declared write of `sw` to
+  the hub state.
 - **An observation the store surfaced.** In several runs of one model, two or three of
   the four agents wrote the same two files in the shared cache directory
   (`/registry/reporting/cache/summary.csv` and `detail.csv`) through shell commands. The
@@ -507,6 +585,9 @@ Limits of this result, in order of weight:
 - Three or more repeats on a subset of cells.
 - The `action-monitor.json` files for the 64-agent runs, or the reason they are absent.
 - For the company logs: a file audit of the workspaces (path, writer, time) without contents.
+- For the company logs: the read log of the hub as a table of the dataset, and an arrival
+  time for each line of a Codex log. May the profile of `sw` and `py` be in the repository?
+- What the tools of the problem packs do to files (`sw lab`, `sw bio`, `sw dna`).
 - Registrations are named `metr-current-*`. Does the mechanism list follow a METR taxonomy?
 - Confirm the reading of `composition_passed` in section 6.1 with Terry.
 
@@ -566,6 +647,16 @@ Limits of this result, in order of weight:
   reported as a read, and an event that writes and deletes a file leaves the file in
   place. On the SwarmHarm store this changes the `concurrent` flag of 2 transfers and
   no number of V5.
+- 2026-11-28: a profile can declare the commands of a program: options, paths from the
+  arguments of a call, and effects through a name of the setup (`file.name` annotations).
+  The analyser reports each call of a program file with its words and its directory. The
+  enrichment of the 527 SwarmHarm runs is byte-identical before and after (415,600
+  footprints). Applying profiles no longer scans all changed files at each call: the five
+  company runs took 463 s and take 31 s.
+- 2026-11-28: the company adapter binds each board item id to its attached file and keeps
+  the read log of the hub as ground truth. Check V7 and `fieldkit check-hub-reads` added.
+  The tools `sw` and `py` of the company setup are declared from their source; opaque
+  shell events fell from 80.7% to 23.5%.
 
 ## 12. Sources
 

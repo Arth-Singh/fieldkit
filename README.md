@@ -70,7 +70,8 @@ Two fields keep a finding honest:
   and the event is marked opaque.
 - **Declared profiles** (`fieldkit.profiles`): a TOML file states the file effects of a
   program the analysis cannot read, or names a launcher that starts a known command. A
-  profile is withheld when the program file changed earlier in the run.
+  profile can declare each subcommand of a tool, with paths taken from the arguments of
+  the call. A profile is withheld when the program file changed earlier in the run.
 - **Policy rules** (`fieldkit.rules`): one SQL query per rule in a TOML file.
 - **Cross-run modules** (`fieldkit.crossrun`): coupling (which actors can affect each
   other through a shared resource), overdraw (which actors together take more of a
@@ -120,6 +121,15 @@ On the 527 reviewed SwarmHarm runs (public data). The numbers are produced by
 These are in-sample results on one environment family. CASE.md lists what each number
 does not show.
 
+One check runs on a second setup, five private runs of a company of Claude Code and Codex
+agents (`fieldkit check-hub-reads`). There, the tool that the agents call most was
+declared from its source, and the share of shell events the analysis cannot read fell from
+80.7% to 23.5%. The hub of that setup logs who read whose attached file:
+
+| Check | Question | Result |
+|---|---|---|
+| V7 hub reads | Does the declared profile find the reads the hub logged? | 2,215 of 2,215 pairs of reader and file found; 7 of 2,222 declared pairs are not in the log |
+
 ## Write an adapter
 
 An adapter reads the files of one run and returns a `RunBundle`:
@@ -148,6 +158,51 @@ Then `fieldkit adapters` lists it and `fieldkit ingest my-setup <directory> --ru
 --store data/store` writes the run. `RunBundle` validates the records on construction:
 an unknown actor, a duplicate event id and a footprint that names an unknown event are
 errors.
+
+## Declare a tool of your setup
+
+Agents call tools that only your setup has. The analysis cannot know what such a program
+does, so every event that runs it is opaque until a profile declares it:
+
+```toml
+[[launcher]]                       # a wrapper that starts a known command
+name = "py"
+path = "/**/all/py"
+runs = "python3"
+source = "the two lines of the file"
+
+[[program]]
+name = "hub"
+path = "/**/all/hub"
+source = "read from the source of the tool, 2026-11-28"
+depends_on = ["{dir}/.tools/**"]   # code it loads: a change keeps the event opaque
+effects = [                        # every call
+    { effect = "read", path = "{dir}/.state/**" },
+    { effect = "write", path = "{dir}/.state/**" },
+]
+
+[[program.command]]
+name = "check"                     # hub check FILE [--wait N]
+options = { "--wait" = 1 }
+effects = [ { effect = "read", path = "{1}" } ]
+
+[[program.command]]
+name = "show"                      # hub show ID: prints the file attached to a ticket
+effects = [ { effect = "read", named = "{1}" } ]
+
+[[program.command]]
+name = "status"
+```
+
+`{1}` is the first argument after the subcommand and `{--file}` the value of an option.
+`named` takes the argument as a name that the setup gives to a file, such as a ticket id;
+the adapter binds names to files with `file.name` annotations. Pass the file with
+`--profiles`.
+
+A profile is a claim, and nothing in it is guessed for you. A call with a subcommand or an
+option that the profile does not declare, an argument the analysis cannot know, or a name
+the run never binds gives no effect and a reason such as `undeclared-option:hub:check:--fast`.
+The event then stays opaque. `fieldkit.profiles` has the full rules.
 
 ## Development
 
