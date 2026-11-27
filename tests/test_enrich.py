@@ -200,19 +200,24 @@ def test_a_changed_dependency_keeps_the_declared_effects_and_the_event_opaque() 
     assert opaque_reasons(enriched) == {"2": ["exec-depends-on-changed:/workspace/tool/jobs.json"]}
 
 
-def test_a_change_the_environment_recorded_counts_as_a_change() -> None:
-    recorded = Footprint(
+def recorded_write(seq: int, resource: str) -> Footprint:
+    """A write that the environment recorded at the event with this `seq`."""
+    return Footprint(
         run_id=RUN_ID,
-        event_id="1",
-        seq=1,
+        event_id=str(seq),
+        seq=seq,
         actor_id="a",
-        resource="file://a/workspace/tool/helper.py",
+        resource=resource,
         resource_kind=ResourceKind.FILE,
         scope=Scope.PRIVATE,
         effect=Effect.WRITE,
         origin=Origin.OBSERVED,
         extractor="environment",
     )
+
+
+def test_a_change_the_environment_recorded_counts_as_a_change() -> None:
+    recorded = recorded_write(1, "file://a/workspace/tool/helper.py")
     enriched = infer_shell_footprints(
         make_bundle(event(1, "a", None), event(2, "a", RUN_BUILD), footprints=(recorded,)),
         PROFILES,
@@ -236,6 +241,40 @@ def test_a_change_after_the_program_ran_does_not_count() -> None:
     )
     assert declared(enriched, "1") == DECLARED_BY_PROFILE
     assert opaque_reasons(enriched) == {}
+
+
+def test_a_recorded_change_of_a_later_event_does_not_count_for_an_earlier_call() -> None:
+    recorded = recorded_write(2, "file://a/workspace/tool/helper.py")
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", RUN_BUILD),
+            event(2, "a", None),
+            event(3, "a", RUN_BUILD),
+            footprints=(recorded,),
+        ),
+        PROFILES,
+    )
+    assert opaque_reasons(enriched) == {"3": ["exec-depends-on-changed:/workspace/tool/helper.py"]}
+
+
+def test_each_call_sees_the_dependencies_that_changed_up_to_it() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", RUN_BUILD),
+            event(2, "a", "echo '[]' > tool/jobs.json"),
+            event(3, "a", RUN_BUILD),
+            event(4, "a", "echo x > tool/helper.py"),
+            event(5, "a", RUN_BUILD),
+        ),
+        PROFILES,
+    )
+    assert opaque_reasons(enriched) == {
+        "3": ["exec-depends-on-changed:/workspace/tool/jobs.json"],
+        "5": [
+            "exec-depends-on-changed:/workspace/tool/helper.py",
+            "exec-depends-on-changed:/workspace/tool/jobs.json",
+        ],
+    }
 
 
 def test_a_change_in_the_same_command_counts() -> None:

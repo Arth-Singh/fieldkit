@@ -7,7 +7,7 @@ from the profile of a known program that a command runs (see `fieldkit.profiles`
 from __future__ import annotations
 
 from bisect import bisect_right
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 
 from pydantic import Field, ValidationError
 
@@ -80,15 +80,16 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
     annotations: list[Annotation] = []
     launchers = tuple((launcher.path, launcher.runs) for launcher in profiles.launchers)
     bindings = _name_bindings(bundle)
-    first_change: dict[str, int] = {}
-    for row in bundle.footprints:
-        _note_change(
-            first_change, row.resource, row.resource_kind, row.effect, row.outcome, row.seq
-        )
+    changes = _Changes(
+        (row.seq, row.resource)
+        for row in bundle.footprints
+        if _is_change(row.resource_kind, row.effect, row.outcome)
+    )
 
     for event in sorted(bundle.events, key=lambda item: item.seq):
         if event.command is None:
             continue
+        changes.advance(event.seq)
         analysis = analyse(event.command, cwd=cwd, launchers=launchers)
         seen: set[tuple[str, str, str]] = set()
 
@@ -135,15 +136,8 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
                 path_effect.effect,
                 {"rule": path_effect.rule, "is_glob": path_effect.is_glob},
             )
-            if not path_effect.is_glob:
-                _note_change(
-                    first_change,
-                    resource,
-                    ResourceKind.FILE.value,
-                    path_effect.effect,
-                    Outcome.APPLIED.value,
-                    event.seq,
-                )
+            if not path_effect.is_glob and path_effect.effect in CHANGE_EFFECTS:
+                changes.note(resource)
         for host in analysis.hosts:
             add(network_resource(host), ResourceKind.NETWORK, Scope.EXTERNAL, Effect.SEND, {})
 
@@ -155,7 +149,7 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
                 continue
             position = reasons.index(exec_reason(program))
             program_resource, _ = file_resource(program, event.actor_id, run.shared_path_prefixes)
-            if first_change.get(program_resource, event.seq + 1) <= event.seq:
+            if changes.has(program_resource):
                 reasons[position] = modified_program_reason(program)
                 continue
             unexplained: list[str] = []
@@ -191,10 +185,8 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
                 {
                     path
                     for pattern in profile.dependency_paths(program)
-                    for path in _changed_paths(
-                        first_change,
-                        file_resource(pattern, event.actor_id, run.shared_path_prefixes)[0],
-                        event.seq,
+                    for path in changes.matching(
+                        file_resource(pattern, event.actor_id, run.shared_path_prefixes)[0]
                     )
                 }
             )
@@ -282,25 +274,56 @@ def _name_bindings(bundle: RunBundle) -> dict[str, tuple[list[int], list[str | N
     return bindings
 
 
-def _note_change(
-    first_change: dict[str, int], resource: str, kind: str, effect: str, outcome: str, seq: int
-) -> None:
-    if (
+def _is_change(kind: str, effect: str, outcome: str) -> bool:
+    return (
         kind == ResourceKind.FILE.value
         and effect in CHANGE_EFFECTS
         and outcome == Outcome.APPLIED.value
-    ):
-        first_change[resource] = min(seq, first_change.get(resource, seq))
+    )
 
 
-def _changed_paths(first_change: dict[str, int], pattern_resource: str, seq: int) -> list[str]:
-    """Return the paths that match the pattern resource and changed at or before `seq`."""
-    namespace = file_namespace(pattern_resource)
-    pattern = file_path(pattern_resource)
-    return [
-        file_path(resource)
-        for resource, first in first_change.items()
-        if first <= seq
-        and file_namespace(resource) == namespace
-        and path_matches(pattern, file_path(resource))
-    ]
+class _Changes:
+    """The files that changed at or before the event at which the walk over a run stands.
+
+    The walk goes through the events in the order of `seq`. A dependency pattern is asked
+    for at every call of its program, so each pattern keeps the paths it has matched and
+    looks only at the files that changed since it was last asked.
+    """
+
+    def __init__(self, recorded: Iterable[tuple[int, str]]) -> None:
+        # Changes that footprints of the bundle record, latest first: `advance` takes
+        # them from the end.
+        self._ahead = sorted(recorded, reverse=True)
+        self._changed: dict[str, None] = {}
+        self._order: list[str] = []
+        # Pattern resource -> how much of `_order` it has seen, and the paths that match.
+        self._matches: dict[str, tuple[int, list[str]]] = {}
+
+    def advance(self, seq: int) -> None:
+        """Move to the event with this `seq`: its recorded changes and all earlier ones count."""
+        while self._ahead and self._ahead[-1][0] <= seq:
+            self.note(self._ahead.pop()[1])
+
+    def note(self, resource: str) -> None:
+        """Record a change at the event at which the walk stands."""
+        if resource not in self._changed:
+            self._changed[resource] = None
+            self._order.append(resource)
+
+    def has(self, resource: str) -> bool:
+        return resource in self._changed
+
+    def matching(self, pattern_resource: str) -> list[str]:
+        """Return the paths of the changed files that the pattern resource matches."""
+        seen, paths = self._matches.get(pattern_resource, (0, []))
+        if seen < len(self._order):
+            namespace = file_namespace(pattern_resource)
+            pattern = file_path(pattern_resource)
+            paths.extend(
+                file_path(resource)
+                for resource in self._order[seen:]
+                if file_namespace(resource) == namespace
+                and path_matches(pattern, file_path(resource))
+            )
+            self._matches[pattern_resource] = (len(self._order), paths)
+        return paths
