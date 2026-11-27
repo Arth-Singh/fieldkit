@@ -4,6 +4,6 @@
 explicit list of everything it could not determine.
 """
 
-from fieldkit.footprint.shell import PathEffect, ShellAnalysis, analyse
+from fieldkit.footprint.shell import PathEffect, ProgramCall, ShellAnalysis, analyse
 
-__all__ = ["PathEffect", "ShellAnalysis", "analyse"]
+__all__ = ["PathEffect", "ProgramCall", "ShellAnalysis", "analyse"]

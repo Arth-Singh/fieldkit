@@ -133,7 +133,7 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
             add(network_resource(host), ResourceKind.NETWORK, Scope.EXTERNAL, Effect.SEND, {})
 
         reasons = list(analysis.opaque)
-        for program in analysis.executed:
+        for program in dict.fromkeys(call.program for call in analysis.calls):
             profile = find_profile(profiles.programs, program)
             if profile is None:
                 continue

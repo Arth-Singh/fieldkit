@@ -25,7 +25,7 @@ import fnmatch
 import posixpath
 import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Protocol
 
@@ -67,13 +67,19 @@ class Argument:
     A word can stand for one of the paths a pattern matches: a word with the variable of
     `for f in *.csv`, the `{}` of `find -exec`, a path that `xargs` reads. The word is then a
     pattern with a `value`, and `unresolved` names the part that stands for the path. Such a
-    word names paths, but its text is not known.
+    word names paths, but its text is not known. The same holds for a word with a process
+    substitution: it names a stream.
+
+    `can_split` is set when the argument can be several words or none in the command that
+    gets it: an unquoted expansion with an unknown value, a pattern, a path that `find` or
+    `xargs` passes on.
     """
 
     value: str | None
     source: str
     is_glob: bool = False
     unresolved: tuple[str, ...] = ()
+    can_split: bool = False
 
     @classmethod
     def literal(cls, value: str) -> Argument:
@@ -86,18 +92,16 @@ class Argument:
 
     def derive(self, value: str) -> Argument:
         """Return an argument made from part of this one, such as the value of `--file=x`."""
-        return Argument(
-            value=value, source=self.source, is_glob=self.is_glob, unresolved=self.unresolved
-        )
+        return replace(self, value=value)
 
     def as_matched(self, name: str) -> Argument:
-        """Return this path or pattern as a word that stands for one path it names.
+        """Return this path or pattern as the paths it names, which a program passes on.
 
-        `name` is the part of the command that stands for the path.
+        `name` is the part of the command that stands for the paths.
         """
         if self.value is None:
-            return self
-        return Argument(value=self.value, source=name, is_glob=self.is_glob, unresolved=(name,))
+            return replace(self, can_split=True)
+        return replace(self, source=name, unresolved=(name,), can_split=True)
 
 
 class StdinKind(Enum):
@@ -137,8 +141,11 @@ class CommandContext(Protocol):
     def effect(self, argument: Argument, effect: Effect, rule: str) -> None:
         """Record an effect on the path named by `argument`."""
 
-    def execute(self, program: Argument, arguments: Sequence[Argument], rule: str) -> None:
-        """Record that a program file runs with these arguments."""
+    def execute(self, program: Argument, arguments: Sequence[Argument] | None, rule: str) -> None:
+        """Record that a program file runs with these arguments.
+
+        `arguments` is None when the words that the program gets are not known.
+        """
 
     def opaque(self, reason: str) -> None: ...
 
@@ -1856,7 +1863,8 @@ def _script_from_stdin(context: CommandContext, name: str, *, python: bool) -> N
         else:
             context.run_shell(stdin.content, isolated=True)
     elif stdin.kind is StdinKind.FILE and stdin.content is not None:
-        context.execute(stdin.content, (), f"cmd.{name}.script")
+        # The words that a script from standard input gets are not modelled.
+        context.execute(stdin.content, None, f"cmd.{name}.script")
     else:
         context.opaque("exec:stdin")
 
@@ -1942,7 +1950,8 @@ def _shell(context: CommandContext, arguments: Sequence[Argument]) -> None:
             return
         if text in {"--rcfile", "--init-file"}:
             if index < len(arguments):
-                context.execute(arguments[index], (), "cmd.sh.script")
+                # The start file reads the words of the shell that loads it.
+                context.execute(arguments[index], None, "cmd.sh.script")
             index += 1
         elif text in {"-o", "+o", "-O", "+O"}:
             index += 1

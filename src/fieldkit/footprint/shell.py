@@ -51,7 +51,7 @@ import itertools
 import posixpath
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 
 import tree_sitter_bash
@@ -201,20 +201,40 @@ class PathEffect:
 
 
 @dataclass(frozen=True)
+class ProgramCall:
+    """One call of a program file, as the command line states it.
+
+    `program` is the absolute, normalised path of the file. `arguments` are the words after
+    the program. An argument is None when it is exactly one word whose text is not known,
+    such as `"$(cat note.txt)"`. `arguments` is None when the number of words is not known:
+    a word can become several words or none (an unquoted expansion, a pattern, the `{}` of
+    `find -exec`, the words that `xargs` adds). `cwd` is the directory in which the program
+    runs, or None when it is not known.
+    """
+
+    program: str
+    arguments: tuple[str | None, ...] | None
+    cwd: str | None
+
+
+@dataclass(frozen=True)
 class ShellAnalysis:
     """The result of `analyse`.
 
     `effects` are de-duplicated and in first-seen order. `opaque` holds one reason for each
     thing the analysis could not determine. `hosts` are the network hosts the command contacts.
-    `executed` are the program files the command runs. What a program does is not known, so
-    each one also has the reason `exec_reason(path)` in `opaque`. A declared launcher is not
-    in `executed`: what it does is known, and it has an execute effect with `RULE_LAUNCHER`.
+    `calls` are the calls of program files that the command makes, each one time, in
+    first-seen order. What a program does is not known, so each program also has the reason
+    `exec_reason(path)` in `opaque`, one time. A program that the command names with a
+    pattern has the reason and no call: which file runs is not known. A declared launcher
+    is not in `calls`: what it does is known, and it has an execute effect with
+    `RULE_LAUNCHER`.
     """
 
     effects: tuple[PathEffect, ...]
     opaque: tuple[str, ...]
     hosts: tuple[str, ...]
-    executed: tuple[str, ...] = ()
+    calls: tuple[ProgramCall, ...] = ()
 
 
 def exec_reason(path: str) -> str:
@@ -287,13 +307,15 @@ class _Word:
     chars: list[_Char] = field(default_factory=list)
     unresolved: list[str] = field(default_factory=list)
     matched: list[str] = field(default_factory=list)
+    streams: list[str] = field(default_factory=list)
     quoted: bool = False
 
     def add(self, text: str, kind: _Kind) -> None:
         self.chars.extend((char, kind) for char in text)
 
 
-def _brief(text: str) -> str:
+def brief(text: str) -> str:
+    """Return text from a command in a form short enough for an opaque reason."""
     text = text.strip()
     if len(text) <= _MAX_REASON_LENGTH:
         return text
@@ -413,7 +435,7 @@ def _unparsed_expansion(raw: str, *, commands_only: bool = False) -> str | None:
         is_parameter = char == "$" and following in _EXPANSION_START
         if is_command or (is_parameter and not commands_only):
             line_end = raw.find("\n", index)
-            return _brief(raw[index:] if line_end < 0 else raw[index:line_end])
+            return brief(raw[index:] if line_end < 0 else raw[index:line_end])
         index += 1
     return None
 
@@ -546,6 +568,13 @@ def _to_argument(chars: Sequence[_Char], source: str, matched: Sequence[str] = (
     return Argument(
         value=pattern, source=source, is_glob=True, unresolved=tuple(dict.fromkeys(matched))
     )
+
+
+def _call_words(arguments: Sequence[Argument]) -> tuple[str | None, ...] | None:
+    """Return the words of a call, or None when their number is not known."""
+    if any(argument.can_split for argument in arguments):
+        return None
+    return tuple(argument.text for argument in arguments)
 
 
 def _has_unexpanded_reference(chars: Sequence[_Char]) -> bool:
@@ -784,7 +813,7 @@ class _Analyser:
         self._effects: dict[PathEffect, None] = {}
         self._opaque: dict[str, None] = {}
         self._hosts: dict[str, None] = {}
-        self._executed: dict[str, None] = {}
+        self._calls: dict[ProgramCall, None] = {}
         self._state = _State(cwd=cwd)
         self._source = _Source(b"")
         self._depth = 0
@@ -824,7 +853,7 @@ class _Analyser:
             effects=tuple(self._effects),
             opaque=tuple(self._opaque),
             hosts=tuple(self._hosts),
-            executed=tuple(self._executed),
+            calls=tuple(self._calls),
         )
 
     # -- recording ----------------------------------------------------------------------
@@ -835,13 +864,13 @@ class _Analyser:
     def report_unresolved(self, argument: Argument) -> None:
         if argument.value is None:
             for text in argument.unresolved or (argument.source,):
-                self.add_opaque(f"unresolved:{_brief(text)}")
+                self.add_opaque(f"unresolved:{brief(text)}")
 
     def text(self, argument: Argument) -> str | None:
         """Return the text of an argument that is read as text, or None after reporting it."""
         if argument.text is None:
             for text in argument.unresolved or (argument.source,):
-                self.add_opaque(f"unresolved:{_brief(text)}")
+                self.add_opaque(f"unresolved:{brief(text)}")
         return argument.text
 
     def resolve(self, argument: Argument) -> str | None:
@@ -853,7 +882,7 @@ class _Analyser:
             return None
         path = self._absolute(argument.value)
         if path is None:
-            self.add_opaque(f"unresolved:{_brief(argument.value)}")
+            self.add_opaque(f"unresolved:{brief(argument.value)}")
         return path
 
     def _absolute(self, value: str) -> str | None:
@@ -869,13 +898,20 @@ class _Analyser:
         if path is not None and not _is_stream(path):
             self._effects.setdefault(PathEffect(path, effect, rule, argument.is_glob))
 
-    def record_execution(self, program: Argument, rule: str) -> None:
-        """Record that a program file runs. What the program does is not known."""
+    def record_execution(
+        self, program: Argument, arguments: Sequence[Argument] | None, rule: str
+    ) -> None:
+        """Record that a program file runs. What the program does is not known.
+
+        `arguments` are the words that the program gets, or None when they are not known.
+        """
         path = self.resolve(program)
         if path is not None:
             if not _is_stream(path):
                 self._effects.setdefault(PathEffect(path, Effect.EXECUTE, rule, program.is_glob))
-            self._executed.setdefault(path)
+            if not program.is_glob:
+                words = None if arguments is None else _call_words(arguments)
+                self._calls.setdefault(ProgramCall(path, words, self._state.cwd))
             self.add_opaque(exec_reason(path))
 
     def record_printed(self, depth: int, paths: PathList) -> None:
@@ -887,7 +923,7 @@ class _Analyser:
             return
         host = url_host(text)
         if host is None:
-            self.add_opaque(f"unresolved:{_brief(text)}")
+            self.add_opaque(f"unresolved:{brief(text)}")
         else:
             self._hosts.setdefault(host)
 
@@ -895,7 +931,7 @@ class _Analyser:
         if target is None:
             self._state.cwd = None
         elif target.is_glob:
-            self.add_opaque(f"unresolved:{_brief(target.source)}")
+            self.add_opaque(f"unresolved:{brief(target.source)}")
             self._state.cwd = None
         elif target.value != "":
             self._state.cwd = self.resolve(target)
@@ -979,7 +1015,8 @@ class _Analyser:
         self._state = child
         try:
             if command.form is CommandForm.SCRIPT:
-                self.record_execution(Argument.literal(command.words[0]), RULE_RUN_PATH)
+                # The file runs in the interpreter. It sees the words of the interpreter.
+                self.record_execution(Argument.literal(command.words[0]), None, RULE_RUN_PATH)
             elif self._shell_depth >= _MAX_SHELL_DEPTH:
                 self.add_opaque(OPAQUE_NESTING_LIMIT)
             elif command.form is CommandForm.SHELL:
@@ -1165,7 +1202,7 @@ class _Analyser:
         """Analyse a command that is known only by its name."""
         model = find_model(name)
         if model is None:
-            self.add_opaque(f"unknown-command:{_brief(name)}")
+            self.add_opaque(f"unknown-command:{brief(name)}")
             report_path_arguments(context, arguments, RULE_UNKNOWN_COMMAND_ARGUMENT)
         else:
             model(context, arguments)
@@ -1776,14 +1813,18 @@ class _Analyser:
         source = self._slice(nodes[0].start_byte, nodes[-1].end_byte)
         word = _Word()
         self._expand_sequence(nodes, word, quoted=False)
-        if word.unresolved:
-            unresolved = tuple(dict.fromkeys(word.unresolved))
-            return [Argument(value=None, source=source, unresolved=unresolved)]
-        if word.chars and word.chars[0] == ("~", _Kind.LITERAL):
-            return [Argument(value=None, source=source, unresolved=(source,))]
-        alternatives = _expand_braces(word.chars)
+        unresolved = tuple(dict.fromkeys(word.unresolved))
+        is_tilde = bool(word.chars) and word.chars[0] == ("~", _Kind.LITERAL)
+        alternatives = None if unresolved or is_tilde else _expand_braces(word.chars)
         if alternatives is None or any(map(_has_unexpanded_reference, alternatives)):
-            return [Argument(value=None, source=source, unresolved=(source,))]
+            return [
+                Argument(
+                    value=None,
+                    source=source,
+                    unresolved=unresolved or (source,),
+                    can_split=not self._is_one_word(nodes),
+                )
+            ]
         arguments: list[Argument] = []
         for chars in alternatives:
             fields = _split_fields(chars)
@@ -1792,7 +1833,49 @@ class _Analyser:
             arguments.extend(
                 _to_argument(field_chars, source, word.matched) for field_chars in fields
             )
+        if word.streams:
+            # The word names a stream of this run. Its text differs from run to run.
+            streams = tuple(word.streams)
+            arguments = [
+                replace(argument, unresolved=(*argument.unresolved, *streams))
+                for argument in arguments
+            ]
+        if any(argument.is_glob for argument in arguments):
+            # The shell replaces a pattern by the paths it matches. A quoted word with a
+            # variable that stands for one matched path stays one word.
+            can_split = not (word.matched and self._is_one_word(nodes))
+            arguments = [
+                replace(argument, can_split=can_split) if argument.is_glob else argument
+                for argument in arguments
+            ]
         return arguments
+
+    def _is_one_word(self, nodes: Sequence[Node]) -> bool:
+        """True when the shell makes exactly one word from these nodes, whatever they hold.
+
+        An expansion without quotes, a pattern and a brace expansion can give several words
+        or none. In double quotes, only `$@` and an array with `[@]` can.
+        """
+        for node in nodes:
+            if node.has_error:
+                return False
+            if node.type == "concatenation":
+                if not self._is_one_word(node.children):
+                    return False
+            elif node.type == "string":
+                expansions = [
+                    child
+                    for child in node.named_children
+                    if child.type in {"simple_expansion", "expansion"}
+                ]
+                if any("@" in self._text(child) for child in expansions):
+                    return False
+            elif node.type in {"word", "number"}:
+                if any(char in self._text(node) for char in "{*?["):
+                    return False
+            elif node.type not in {"raw_string", "ansi_c_string"}:
+                return False
+        return True
 
     def _single(self, nodes: Sequence[Node]) -> Argument:
         """Expand a word that must be exactly one field, such as a redirection target."""
@@ -1817,7 +1900,7 @@ class _Analyser:
     def _expand(self, node: Node, word: _Word, *, quoted: bool) -> None:
         if self._depth >= _MAX_DEPTH:
             self.add_opaque(OPAQUE_NESTING_LIMIT)
-            word.unresolved.append(_brief(self._text(node)))
+            word.unresolved.append(brief(self._text(node)))
             return
         self._depth += 1
         try:
@@ -1828,13 +1911,13 @@ class _Analyser:
     def _expand_node(self, node: Node, word: _Word, *, quoted: bool) -> None:
         kind = node.type
         if node.has_error:
-            word.unresolved.append(_brief(self._text(node)))
+            word.unresolved.append(brief(self._text(node)))
         elif kind in _LITERAL_TYPES:
             text = self._text(node)
             is_extended_glob = kind == "extglob_pattern" and "(" in text
             if is_extended_glob or (kind != "brace_expression" and node.named_child_count):
                 self._run_substitutions(node)
-                word.unresolved.append(_brief(text))
+                word.unresolved.append(brief(text))
             elif quoted:
                 word.add(text, _Kind.QUOTED)
             else:
@@ -1864,13 +1947,14 @@ class _Analyser:
         elif kind == "arithmetic_expansion":
             self._run_substitutions(node)
             self._weaken(self._mutations(node))
-            word.unresolved.append(_brief(self._text(node)))
+            word.unresolved.append(brief(self._text(node)))
         elif kind == "process_substitution":
             self._run_isolated(node.children, Stdin(StdinKind.INHERITED))
             word.add(_PROCESS_SUBSTITUTION_PATH, _Kind.QUOTED)
+            word.streams.append(brief(self._text(node)))
         else:
             self._run_substitutions(node)
-            word.unresolved.append(_brief(self._text(node)))
+            word.unresolved.append(brief(self._text(node)))
 
     def _expand_string(self, node: Node, word: _Word) -> None:
         """Expand a double-quoted string.
@@ -1882,7 +1966,7 @@ class _Analyser:
         children = node.children
         if len(children) < 2 or children[0].type != '"' or children[-1].type != '"':
             self._run_substitutions(node)
-            word.unresolved.append(_brief(self._text(node)))
+            word.unresolved.append(brief(self._text(node)))
             return
         word.quoted = True
         self._expand_quoted_region(
@@ -1922,11 +2006,11 @@ class _Analyser:
         pattern = self._matched_pattern(node)
         if pattern is not None and not is_split_unknown:
             word.add(pattern, _Kind.MATCHED)
-            word.matched.append(_brief(self._text(node)))
+            word.matched.append(brief(self._text(node)))
             return
         value = self._parameter_value(node)
         if value is None or is_split_unknown:
-            word.unresolved.append(_brief(self._text(node)))
+            word.unresolved.append(brief(self._text(node)))
         else:
             word.add(value, _Kind.QUOTED if quoted else _Kind.EXPANDED)
 
@@ -2022,7 +2106,7 @@ class _Analyser:
             word.add(self._state.cwd, _Kind.QUOTED if quoted else _Kind.EXPANDED)
             return
         self._run_isolated(node.children, Stdin(StdinKind.INHERITED))
-        word.unresolved.append(_brief(self._text(node)))
+        word.unresolved.append(brief(self._text(node)))
 
 
 class _Context:
@@ -2043,9 +2127,9 @@ class _Context:
     def effect(self, argument: Argument, effect: Effect, rule: str) -> None:
         self._analyser.record(argument, effect, rule)
 
-    def execute(self, program: Argument, arguments: Sequence[Argument], rule: str) -> None:
-        self._analyser.record_execution(program, rule)
-        report_path_arguments(self, arguments, RULE_PROGRAM_ARGUMENT)
+    def execute(self, program: Argument, arguments: Sequence[Argument] | None, rule: str) -> None:
+        self._analyser.record_execution(program, arguments, rule)
+        report_path_arguments(self, arguments or (), RULE_PROGRAM_ARGUMENT)
 
     def opaque(self, reason: str) -> None:
         self._analyser.add_opaque(reason)

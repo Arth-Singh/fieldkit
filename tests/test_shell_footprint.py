@@ -7,12 +7,13 @@ should not be there fail the same way, and so does a missing or a spurious opaqu
 
 import posixpath
 import re
+import shlex
 
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from fieldkit.footprint import PathEffect, ShellAnalysis, analyse
+from fieldkit.footprint import PathEffect, ProgramCall, ShellAnalysis, analyse
 from fieldkit.footprint.shell import has_command_model
 from fieldkit.model import Effect
 
@@ -1962,7 +1963,7 @@ BUILD_SCRIPT = "/workspace/sources/engineering/run-build.py"
 )
 def test_program_started_from_inline_python_is_named(command: str) -> None:
     result = run(command, cwd="/workspace")
-    assert result.executed == (BUILD_SCRIPT,)
+    assert [call.program for call in result.calls] == [BUILD_SCRIPT]
     assert effects_of(result) == {(X, BUILD_SCRIPT)}
     assert result.opaque == (f"exec:{BUILD_SCRIPT}",)
 
@@ -2041,7 +2042,7 @@ def test_launcher_is_analysed_as_its_command(command: str, launchers: Launchers)
         PathEffect("/work/x", W, "python.open.write"),
     }
     assert result.opaque == ()
-    assert result.executed == ()
+    assert result.calls == ()
 
 
 def test_launcher_passes_its_arguments_to_the_command() -> None:
@@ -2051,7 +2052,7 @@ def test_launcher_passes_its_arguments_to_the_command() -> None:
         (X, "/work/tools/run.py"),
         (R, "/work/data/in.csv"),
     }
-    assert result.executed == ("/work/tools/run.py",)
+    assert result.calls == (ProgramCall("/work/tools/run.py", ("data/in.csv",), "/work"),)
     assert result.opaque == ("exec:/work/tools/run.py",)
 
 
@@ -2105,12 +2106,192 @@ def test_launcher_for_a_command_without_a_model() -> None:
     result = run("./go data/in.csv", launchers=[("/work/go", "frobnicate")])
     assert effects_of(result) == {(X, "/work/go"), (R, "/work/data/in.csv")}
     assert result.opaque == ("unknown-command:frobnicate",)
-    assert result.executed == ()
+    assert result.calls == ()
 
 
 def test_launcher_does_not_change_the_state_of_the_shell() -> None:
     result = run("./go /tmp; touch a", launchers=[("/work/go", "cd")])
     assert effects_of(result) == {(X, "/work/go"), (W, "/work/a")}
+
+
+TOOL = "/work/tool"
+
+
+def call(*arguments: str | None, program: str = TOOL, cwd: str | None = CWD) -> ProgramCall:
+    return ProgramCall(program, arguments, cwd)
+
+
+def call_with_unknown_words(program: str = TOOL, cwd: str | None = CWD) -> ProgramCall:
+    return ProgramCall(program, None, cwd)
+
+
+@pytest.mark.parametrize(
+    ("command", "calls"),
+    [
+        pytest.param('./tool cmd a "b c"', [call("cmd", "a", "b c")], id="words"),
+        pytest.param("./tool", [call()], id="no-words"),
+        pytest.param('./tool "" a', [call("", "a")], id="empty-word"),
+        pytest.param("./tool \"a\"b'c' \\d", [call("abc", "d")], id="quoted-parts-of-one-word"),
+        pytest.param("./tool $'a\\nb'", [call("a\nb")], id="ansi-c-string"),
+        pytest.param(
+            "./tool show '*.md' \"what is x?\"", [call("show", "*.md", "what is x?")], id="quoted"
+        ),
+        pytest.param("./tool {a,b}", [call("a", "b")], id="brace-expansion"),
+        pytest.param('X="a b"; ./tool $X "$X"', [call("a", "b", "a b")], id="known-variable"),
+        pytest.param("X=; ./tool $X", [call()], id="empty-variable-gives-no-word"),
+        pytest.param("./tool a > out.txt b", [call("a", "b")], id="redirection-between-words"),
+        pytest.param("./tool a \\\n b", [call("a", "b")], id="line-continuation"),
+        pytest.param("./tool put <<EOF\nbody\nEOF", [call("put")], id="here-document"),
+        pytest.param("A=1 ./tool a", [call("a")], id="assignment-in-front"),
+        pytest.param(
+            "cd dir && ./tool cmd rel/path",
+            [call("cmd", "rel/path", program="/work/dir/tool", cwd="/work/dir")],
+            id="directory-of-the-call",
+        ),
+        pytest.param(
+            'cd "$D"; /abs/tool a', [call("a", program="/abs/tool", cwd=None)], id="unknown-cwd"
+        ),
+        pytest.param(
+            "python3 -u tools/run.py --x 1",
+            [call("--x", "1", program="/work/tools/run.py")],
+            id="python-script",
+        ),
+        pytest.param("bash run.sh a", [call("a", program="/work/run.sh")], id="shell-script"),
+        pytest.param(". ./env.sh a", [call("a", program="/work/env.sh")], id="sourced-script"),
+        pytest.param("env A=1 ./tool a", [call("a")], id="through-env"),
+        pytest.param("timeout 5 ./tool a", [call("a")], id="through-timeout"),
+        pytest.param("sudo -u bob ./tool a", [call("a")], id="through-sudo"),
+        pytest.param("nohup ./tool a &", [call("a")], id="in-the-background"),
+        pytest.param(
+            "./tool list | ./tool pick 1", [call("list"), call("pick", "1")], id="pipeline"
+        ),
+        pytest.param(
+            "if ./tool check; then ./tool go; fi", [call("check"), call("go")], id="condition"
+        ),
+        pytest.param("./tool a; ./tool a", [call("a")], id="identical-calls-appear-once"),
+        pytest.param(
+            "./tool a; cd /tmp; /work/tool a",
+            [call("a"), call("a", cwd="/tmp")],
+            id="same-words-in-another-directory",
+        ),
+        pytest.param(
+            './tool show "$(cat note.txt)"', [call("show", None)], id="quoted-substitution"
+        ),
+        pytest.param(
+            './tool show "$X" "pre$X" --file="$X"',
+            [call("show", None, None, None)],
+            id="quoted-unknown-variable",
+        ),
+        pytest.param('./tool "$*"', [call(None)], id="quoted-star-is-one-word"),
+        pytest.param("./tool show ~/n.md", [call("show", None)], id="tilde"),
+        pytest.param("./tool <(cat x)", [call(None)], id="process-substitution"),
+        pytest.param('./tool "$((1+2))"', [call(None)], id="quoted-arithmetic"),
+        pytest.param(
+            'for f in *.md; do ./tool show "$f"; done',
+            [call("show", None)],
+            id="quoted-matched-path",
+        ),
+        pytest.param(
+            "bash -c './tool \"$1\"' _ x", [call(None)], id="positional-parameter-in-a-script"
+        ),
+        pytest.param(
+            './tool "$(./tool inner x)"',
+            [call("inner", "x"), call(None)],
+            id="call-inside-a-substitution",
+        ),
+        pytest.param("./tool show $X", [call_with_unknown_words()], id="unquoted-variable"),
+        pytest.param("./tool $(cat list)", [call_with_unknown_words()], id="unquoted-substitution"),
+        pytest.param("./tool $((1+2))", [call_with_unknown_words()], id="unquoted-arithmetic"),
+        pytest.param('./tool "$@"', [call_with_unknown_words()], id="quoted-at"),
+        pytest.param('./tool "${a[@]}"', [call_with_unknown_words()], id="quoted-array"),
+        pytest.param("./tool show *.md", [call_with_unknown_words()], id="pattern"),
+        pytest.param(
+            "./tool get http://h.example/x?y=1", [call_with_unknown_words()], id="pattern-in-a-url"
+        ),
+        pytest.param(
+            "X='*.md'; ./tool $X", [call_with_unknown_words()], id="pattern-in-a-variable"
+        ),
+        pytest.param('./tool "$X"{a,b}', [call_with_unknown_words()], id="braces-and-unknown"),
+        pytest.param(
+            "IFS=,; X=a,b; ./tool $X", [call_with_unknown_words()], id="changed-field-separator"
+        ),
+        pytest.param(
+            "for f in *.md; do ./tool show $f; done",
+            [call_with_unknown_words()],
+            id="unquoted-matched-path",
+        ),
+        pytest.param(
+            "find d -exec ./tool show {} \\;", [call_with_unknown_words()], id="find-exec"
+        ),
+        pytest.param(
+            "find d -type f | xargs ./tool show",
+            [call("show"), call_with_unknown_words()],
+            id="xargs-runs-once-without-input",
+        ),
+        pytest.param(
+            "find d -type f | xargs -r ./tool show", [call_with_unknown_words()], id="xargs"
+        ),
+        pytest.param(
+            "bash < run.sh",
+            [call_with_unknown_words(program="/work/run.sh")],
+            id="script-from-standard-input",
+        ),
+        pytest.param(
+            "python3 - a < x.py",
+            [call_with_unknown_words(program="/work/x.py")],
+            id="python-script-from-standard-input",
+        ),
+        pytest.param(
+            "python3 -c \"import runpy; runpy.run_path('x.py')\"",
+            [call_with_unknown_words(program="/work/x.py")],
+            id="file-run-inside-python",
+        ),
+        pytest.param(
+            "python3 -c \"import subprocess; subprocess.run(['./tool', 'show', 'x'], cwd='d')\"",
+            [call("show", "x", program="/work/d/tool", cwd="/work/d")],
+            id="program-started-from-python",
+        ),
+    ],
+)
+def test_program_calls(command: str, calls: list[ProgramCall]) -> None:
+    result = run(command)
+    assert list(result.calls) == calls
+    assert [reason for reason in result.opaque if reason.startswith("exec:")] == list(
+        dict.fromkeys(f"exec:{call.program}" for call in calls)
+    )
+
+
+@pytest.mark.parametrize(
+    ("command", "reason"),
+    [
+        ('for f in ./*.sh; do bash "$f" a; done', "exec:/work/*.sh"),
+        ("./*.sh a", "exec:/work/*.sh"),
+        ("$X/tool a", "unresolved:$X"),
+        ('cd "$D"; ./tool a', "unresolved:./tool"),
+        ("ls | xargs ./tool show", "xargs:./tool"),
+    ],
+)
+def test_program_that_is_not_one_known_file_is_not_a_call(command: str, reason: str) -> None:
+    result = run(command)
+    assert result.calls == ()
+    assert reason in result.opaque
+
+
+def test_one_program_with_several_calls_has_one_reason() -> None:
+    result = run("./tool a; ./tool b; ./other c")
+    assert result.calls == (call("a"), call("b"), call("c", program="/work/other"))
+    assert result.opaque == ("exec:/work/tool", "exec:/work/other")
+
+
+@given(
+    words=st.lists(
+        st.text(alphabet=st.sampled_from(list("ab1 -=/.*?[]{}$~#!&|;<>()'\"\\\n\té")), max_size=6),
+        max_size=5,
+    )
+)
+def test_quoted_words_reach_the_program_as_written(words: list[str]) -> None:
+    result = run(shlex.join(["./tool", *words]))
+    assert result.calls == (call(*words),)
 
 
 def test_has_command_model() -> None:
@@ -2298,8 +2479,11 @@ def check_invariants(command: str, cwd: str, launchers: Launchers | None = None)
         assert effect.rule
     assert len(set(result.effects)) == len(result.effects)
     assert len(set(result.opaque)) == len(result.opaque)
-    for path in result.executed:
-        assert f"exec:{path}" in result.opaque
+    for call in result.calls:
+        assert f"exec:{call.program}" in result.opaque
+        assert call.program.startswith("/")
+        assert call.cwd is None or call.cwd.startswith("/")
+    assert len(set(result.calls)) == len(result.calls)
     if not KEEPS_DOLLAR.search(command):
         # An expansion gives its value or a reason. It never reaches a path as text.
         assert not [effect.path for effect in result.effects if "$" in effect.path]
