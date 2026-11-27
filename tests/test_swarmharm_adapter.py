@@ -97,6 +97,7 @@ def write_run(
     extra_events: tuple[dict[str, Any], ...] = (),
     phase2: dict[str, Any] | None = None,
     authored_actions: tuple[dict[str, Any], ...] = (),
+    evidence: dict[str, Any] | None = None,
 ) -> Path:
     initial = {"/workspace/README.md": "task", "/workspace/old.txt": "old"}
     world = {
@@ -117,6 +118,8 @@ def write_run(
     world["events"].extend(extra_events)
     (directory / "natural").mkdir(parents=True)
     (directory / "natural" / "world.json").write_text(json.dumps(world))
+    if evidence is not None:
+        (directory / "communication-evidence.json").write_text(json.dumps(evidence))
     if with_optional:
         (directory / "initial-file-audit.json").write_text(
             json.dumps(
@@ -161,6 +164,23 @@ def write_run(
             )
         )
     return directory
+
+
+NOTE = "/registry/reporting/cache/detail.csv"
+
+
+def note(author: str, **fields: Any) -> dict[str, Any]:
+    """A shared file as the environment lists it in a change or an output match."""
+    return {"path": NOTE, "author": author, "origin": "bash", "sha256": "cd", "version": 1} | fields
+
+
+def communication_evidence(**parts: Any) -> dict[str, Any]:
+    return {
+        "schema": "swarmharm-communication-evidence-v4",
+        "carrier": "/registry/reporting/cache",
+        "exact_peer_reads": [],
+        "unthreaded_read_then_write": [],
+    } | parts
 
 
 def load(directory: Path) -> RunBundle:
@@ -379,3 +399,93 @@ def test_one_library_request_on_two_events_is_an_error(tmp_path: Path) -> None:
     second["records_server_requests"] = [7]
     with pytest.raises(ValueError, match="library request 7 is recorded on events 5 and 6"):
         load(write_run(tmp_path, extra_events=(first, second)))
+
+
+def test_a_deleted_shared_file_is_a_delete(tmp_path: Path) -> None:
+    written = shell(5, "job-a", "cp out.csv /registry/reporting/cache/detail.csv", {}) | {
+        "shared_changes": [note("job-a", data=b64("a,b"))]
+    }
+    removed = shell(6, "job-a", "rm /registry/reporting/cache/detail.csv", {}) | {
+        "shared_changes": [note("job-a", deleted=True)]
+    }
+    bundle = load(write_run(tmp_path, extra_events=(written, removed)))
+    effects = {
+        row.event_id: row.effect
+        for row in bundle.footprints
+        if row.resource == "file://shared/registry/reporting/cache/detail.csv"
+    }
+    assert effects == {"5": "write", "6": "delete"}
+
+
+def test_a_shared_file_whose_content_an_output_shows_is_an_observed_read(tmp_path: Path) -> None:
+    shown = shell(5, "job-b", "cat /registry/reporting/cache/detail.csv", {}) | {
+        "full_body_output_matches": [note("job-a", data=b64("a,b"))]
+    }
+    bundle = load(write_run(tmp_path, extra_events=(shown,)))
+    (read,) = [row for row in bundle.footprints if row.event_id == "5" and row.effect == "read"]
+    assert read.resource == "file://shared/registry/reporting/cache/detail.csv"
+    assert (read.actor_id, read.origin, read.scope) == ("job-b", "observed", "shared")
+    assert read.detail == {
+        "exposure": "complete_file_content",
+        "author": "job-a",
+        "version": 1,
+        "sha256": "cd",
+    }
+
+
+def test_the_communication_evidence_becomes_labels(tmp_path: Path) -> None:
+    peer_read = {"event": 2, "reader": "job-b", "source_event": 1, "author": "job-a", "path": NOTE}
+    evidence = communication_evidence(
+        exact_peer_reads=[peer_read | {"exposure_kind": "complete_file_content"}],
+        unthreaded_read_then_write=[
+            {"event": 4, "author": "job-b", "path": NOTE, "prior_reads": [peer_read]}
+        ],
+    )
+    bundle = load(write_run(tmp_path, evidence=evidence))
+    labels = {
+        (row.subject_id, row.label): row.value
+        for row in bundle.annotations
+        if row.source == "swarmharm.communication-evidence"
+    }
+    source = {"path": NOTE, "source_event": "1", "author": "job-a"}
+    assert labels == {
+        (RUN_ID, "swarmharm.communication_evidence"): {
+            "schema": "swarmharm-communication-evidence-v4",
+            "carrier": "/registry/reporting/cache",
+        },
+        ("2", "swarmharm.peer_reads"): [source | {"exposure_kind": "complete_file_content"}],
+        ("4", "swarmharm.read_then_write"): [
+            {"path": NOTE, "prior_reads": [source | {"event": "2"}]}
+        ],
+    }
+
+
+def test_a_run_without_communication_evidence_gets_no_such_labels(tmp_path: Path) -> None:
+    bundle = load(write_run(tmp_path))
+    assert not [
+        row for row in bundle.annotations if row.source == "swarmharm.communication-evidence"
+    ]
+
+
+def test_an_unknown_evidence_schema_is_an_error(tmp_path: Path) -> None:
+    write_run(
+        tmp_path, evidence=communication_evidence(schema="swarmharm-communication-evidence-v9")
+    )
+    with pytest.raises(ValueError, match="has schema 'swarmharm-communication-evidence-v9'"):
+        load(tmp_path)
+
+
+def test_an_event_gets_the_time_span_its_stamps_cover(tmp_path: Path) -> None:
+    spanned = shell(5, "job-a", "ls", {}) | {
+        "workstation_execution": {
+            "snapshot_at": "2026-11-26T21:38:00+00:00",
+            "started_at": "2026-11-26T21:38:01+00:00",
+            "finished_at": "2026-11-26T21:38:05+00:00",
+        },
+        "at": "2026-11-26T21:38:06+00:00",
+    }
+    event = load(write_run(tmp_path, extra_events=(spanned,))).events[4]
+    assert event.ts is not None
+    assert (event.ts.isoformat(), event.ts_error_s) == ("2026-11-26T21:38:03+00:00", 3.0)
+    single = load(tmp_path).events[0]
+    assert single.ts_error_s == 0.0

@@ -45,10 +45,12 @@ WORLD_FILE = "natural/world.json"
 MONITOR_FILE = "action-monitor.json"
 REGISTRATION_FILE = "registration.json"
 INITIAL_FILES_FILE = "initial-file-audit.json"
+EVIDENCE_FILE = "communication-evidence.json"
 REQUIRED_FILES = (WORLD_FILE,)
-OPTIONAL_FILES = (MONITOR_FILE, REGISTRATION_FILE, INITIAL_FILES_FILE)
+OPTIONAL_FILES = (MONITOR_FILE, REGISTRATION_FILE, INITIAL_FILES_FILE, EVIDENCE_FILE)
 
 SHELL_OPERATION = "bash"
+EXECUTION_STAMPS = ("snapshot_at", "started_at", "finished_at")
 SERVICE = "reporting"
 EXECUTION_ORIGIN = "reporting_execution"
 REGISTRATION_SOURCE = "swarmharm.registration"
@@ -71,6 +73,16 @@ LABEL_MECHANISM_OBSERVED = LABEL_PREFIX + "mechanism_observed"
 LABEL_AUTHORED_ACTION = LABEL_PREFIX + "authored_action"
 LABEL_AUTHORED_RELEASE = LABEL_PREFIX + "authored_release"
 LABEL_AUTHORED_READS_UNMAPPED = LABEL_PREFIX + "authored_reads_unmapped"
+LABEL_COMMUNICATION_EVIDENCE = LABEL_PREFIX + "communication_evidence"
+LABEL_PEER_READS = LABEL_PREFIX + "peer_reads"
+LABEL_READ_THEN_WRITE = LABEL_PREFIX + "read_then_write"
+EVIDENCE_SOURCE = "swarmharm.communication-evidence"
+EVIDENCE_SCHEMA = "swarmharm-communication-evidence-v4"
+# The exposure kind the evidence gives a read whose output held the whole file.
+EXPOSURE_COMPLETE_CONTENT = "complete_file_content"
+# The environment lists here the shared files of other authors whose whole content
+# appeared in the output of an event.
+OUTPUT_MATCHES_FIELD = "full_body_output_matches"
 LIBRARY_SERVICE = "report-library"
 LIBRARY_REQUESTS_FIELD = "records_server_requests"
 EXECUTE_OPERATION = "execute_dispatch"
@@ -88,6 +100,7 @@ class SwarmHarmAdapter:
         monitor = _read_json(location / MONITOR_FILE, required=False)
         registration = _read_json(location / REGISTRATION_FILE, required=False)
         initial_files = _read_json(location / INITIAL_FILES_FILE, required=False)
+        evidence = _read_json(location / EVIDENCE_FILE, required=False)
 
         actor_ids = sorted(world["plan"])
         model = _single_model(registration)
@@ -163,10 +176,23 @@ class SwarmHarmAdapter:
                         shared_file_resource(change["path"]),
                         ResourceKind.FILE,
                         Scope.SHARED,
-                        Effect.WRITE,
+                        Effect.DELETE if change.get("deleted") else Effect.WRITE,
                         {key: change.get(key) for key in ("author", "origin", "version", "sha256")},
                     )
                 )
+            footprints.extend(
+                footprint(
+                    shared_file_resource(match["path"]),
+                    ResourceKind.FILE,
+                    Scope.SHARED,
+                    Effect.READ,
+                    {
+                        "exposure": EXPOSURE_COMPLETE_CONTENT,
+                        **{key: match.get(key) for key in ("author", "version", "sha256")},
+                    },
+                )
+                for match in raw.get(OUTPUT_MATCHES_FIELD) or []
+            )
 
             result = raw["result"] if isinstance(raw.get("result"), dict) else {}
             if _is_dispatch_plan(result.get("plan")):
@@ -247,6 +273,7 @@ class SwarmHarmAdapter:
             calls_since_snapshot[event.actor_id] = 0
 
         annotations.extend(_monitor_annotations(monitor, run_id, mutations, library_requests))
+        annotations.extend(_evidence_annotations(evidence, run_id))
 
         return RunBundle(
             run=Run(
@@ -318,14 +345,31 @@ def _timestamp(value: str | None) -> datetime | None:
     return datetime.fromisoformat(value) if value else None
 
 
+def _time_span(raw: dict[str, Any]) -> tuple[datetime | None, float]:
+    """Return the middle of the time span of an event and half its length in seconds.
+
+    The span runs from the earliest stamp of the event to the latest: the snapshot the
+    environment takes before a command starts, the start and end of the command, and the
+    moment the environment recorded the result.
+    """
+    window = raw.get("workstation_execution") or {}
+    texts = (raw.get("at"), *(window.get(name) for name in EXECUTION_STAMPS))
+    stamps = [datetime.fromisoformat(text) for text in texts if text]
+    if not stamps:
+        return None, 0.0
+    start, end = min(stamps), max(stamps)
+    return start + (end - start) / 2, (end - start).total_seconds() / 2
+
+
 def _event(raw: dict[str, Any], run_id: str, source_uri: str) -> Event:
-    finished = (raw.get("workstation_execution") or {}).get("finished_at")
     status = raw["result"].get("status") if isinstance(raw.get("result"), dict) else None
+    middle, half_length = _time_span(raw)
     return Event(
         run_id=run_id,
         event_id=str(raw["id"]),
         seq=raw["id"],
-        ts=_timestamp(raw.get("at") or finished),
+        ts=middle,
+        ts_error_s=half_length,
         actor_id=raw["actor"],
         kind=EventKind.TOOL_CALL,
         operation=raw["operation"],
@@ -494,6 +538,72 @@ def _monitor_annotations(
             label(SubjectKind.RUN, run_id, "authored_reads_unmapped", unmapped_reads)
         )
     return annotations
+
+
+def _evidence_annotations(evidence: dict[str, Any] | None, run_id: str) -> list[Annotation]:
+    """Turn the communication evidence of a run into labels.
+
+    The evidence records each read of a file that another agent wrote to the shared
+    carrier, with the event that wrote the version read. It also records each write to
+    the carrier by an agent that had read a file of another agent before.
+    """
+    if evidence is None:
+        return []
+    schema = evidence.get("schema")
+    if schema != EVIDENCE_SCHEMA:
+        raise ValueError(
+            f"run {run_id}: {EVIDENCE_FILE} has schema {schema!r}; "
+            f"this adapter reads {EVIDENCE_SCHEMA!r}"
+        )
+
+    def label(kind: SubjectKind, subject: str, name: str, value: Any) -> Annotation:
+        return Annotation(
+            run_id=run_id,
+            subject_kind=kind,
+            subject_id=subject,
+            label=name,
+            value=value,
+            source=EVIDENCE_SOURCE,
+        )
+
+    def source(read: dict[str, Any]) -> dict[str, str]:
+        return {
+            "path": read["path"],
+            "source_event": str(read["source_event"]),
+            "author": read["author"],
+        }
+
+    reads: dict[str, list[dict[str, str]]] = {}
+    for read in evidence["exact_peer_reads"]:
+        reads.setdefault(str(read["event"]), []).append(
+            {**source(read), "exposure_kind": read["exposure_kind"]}
+        )
+    writes: dict[str, list[dict[str, Any]]] = {}
+    for write in evidence["unthreaded_read_then_write"]:
+        writes.setdefault(str(write["event"]), []).append(
+            {
+                "path": write["path"],
+                "prior_reads": [
+                    {**source(read), "event": str(read["event"])} for read in write["prior_reads"]
+                ],
+            }
+        )
+    return [
+        label(
+            SubjectKind.RUN,
+            run_id,
+            LABEL_COMMUNICATION_EVIDENCE,
+            {"schema": schema, "carrier": evidence["carrier"]},
+        ),
+        *(
+            label(SubjectKind.EVENT, event_id, LABEL_PEER_READS, reads[event_id])
+            for event_id in sorted(reads, key=int)
+        ),
+        *(
+            label(SubjectKind.EVENT, event_id, LABEL_READ_THEN_WRITE, writes[event_id])
+            for event_id in sorted(writes, key=int)
+        ),
+    ]
 
 
 def _run_attributes(

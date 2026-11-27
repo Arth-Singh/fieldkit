@@ -11,10 +11,13 @@ import typer
 from fieldkit import adapters
 from fieldkit.checks.coupling import check_overdraw_against_replay
 from fieldkit.checks.extraction import check_extraction
+from fieldkit.checks.flow import ReadKey, check_transfers_against_evidence
 from fieldkit.checks.rules import check_rules_against_replay
 from fieldkit.crossrun.coupling import coupling_groups
+from fieldkit.crossrun.flow import scan_transfers
 from fieldkit.crossrun.overdraw import PoolUse, pool_uses
 from fieldkit.enrich import NO_PROFILES, infer_shell_footprints
+from fieldkit.model import Origin
 from fieldkit.profiles import load_profiles
 from fieldkit.rules import evaluate, load_rules
 from fieldkit.sources import swarmharm_bucket
@@ -222,6 +225,89 @@ def check_coupling_command(store: StoreOption) -> None:
         typer.echo(
             f"AMOUNT {amount.run_id}: predicted {amount.predicted:g}, observed {amount.observed:g}"
         )
+
+
+@app.command()
+def transfers(
+    store: StoreOption,
+    run: Annotated[str | None, typer.Option("--run", help="Only this run.")] = None,
+    reads: Annotated[
+        list[Origin] | None,
+        typer.Option("--reads", help="Origin of the reads to follow; repeatable. Default: all."),
+    ] = None,
+    show: Annotated[int, typer.Option("--show", help="Transfers to print for each run.")] = 0,
+) -> None:
+    """List, per run, which actors read files that other actors wrote."""
+    read_origins = tuple(reads) if reads else tuple(Origin)
+    with Store(store).connect() as connection:
+        scan = scan_transfers(connection, read_origins=read_origins, run_id=run)
+    by_run: dict[str, list[int]] = {}
+    for index, transfer in enumerate(scan.transfers):
+        by_run.setdefault(transfer.run_id, []).append(index)
+    for run_id, indexes in by_run.items():
+        found = [scan.transfers[index] for index in indexes]
+        pairs = {(transfer.writer, transfer.reader) for transfer in found}
+        files = {transfer.resource for transfer in found}
+        typer.echo(
+            f"{run_id}\t{len(found)} transfers\t{len(files)} files"
+            f"\t{len(pairs)} pairs of writer and reader"
+        )
+        for transfer in found[:show]:
+            marks = [transfer.read_origin, transfer.read_effect]
+            if transfer.through_pattern:
+                marks.append("pattern")
+            if transfer.own_write_in_event:
+                marks.append("own write in event")
+            if transfer.concurrent:
+                marks.append("order not settled")
+            typer.echo(
+                f"    {transfer.writer} (event {transfer.write_event}) -> "
+                f"{transfer.reader} (event {transfer.read_event})\t{transfer.resource}"
+                f"\t{', '.join(marks)}"
+            )
+    if scan.unfollowed_pattern_writes:
+        typer.echo(f"writes to a pattern, not followed: {scan.unfollowed_pattern_writes}")
+
+
+@app.command("check-flow")
+def check_flow_command(
+    store: StoreOption,
+    show: Annotated[int, typer.Option("--show", help="Differences to print per class.")] = 0,
+) -> None:
+    """Compare the transfers with the peer reads the SwarmHarm environment recorded."""
+    with Store(store).connect() as connection:
+        for title, origins in (
+            ("reads the environment observed", (Origin.OBSERVED,)),
+            ("reads from static analysis and profiles", (Origin.INFERRED, Origin.DECLARED)),
+        ):
+            report = check_transfers_against_evidence(connection, read_origins=origins)
+            typer.echo(f"{title} ({report.runs} runs with communication evidence)")
+            typer.echo(f"  recorded peer reads              {report.recorded}")
+            typer.echo(
+                f"    found with the same source     {report.matched}{_share(report.recall)}"
+            )
+            typer.echo(f"    source among overlapping writes {report.matched_as_possible}")
+            typer.echo(f"    found with another source      {len(report.other_source)}")
+            typer.echo(f"    not found, event is opaque     {report.in_opaque_event}")
+            typer.echo(f"    not found                      {len(report.not_found)}")
+            typer.echo(f"  reported transfers on the carrier  {report.reported}")
+            typer.echo(f"    not in the evidence            {len(report.unrecorded)}")
+            typer.echo(f"      own write in the same event  {report.unrecorded_with_own_write}")
+            for label, keys in (
+                ("OTHER SOURCE", report.other_source),
+                ("NOT FOUND", report.not_found),
+                ("UNRECORDED", report.unrecorded),
+            ):
+                _echo_reads(label, keys[:show])
+
+
+def _share(value: float | None) -> str:
+    return "" if value is None else f" ({value:.1%})"
+
+
+def _echo_reads(label: str, keys: tuple[ReadKey, ...]) -> None:
+    for key in keys:
+        typer.echo(f"{label} {key.run_id} event {key.event_id} {key.path}")
 
 
 @app.command("swarmharm-pull")

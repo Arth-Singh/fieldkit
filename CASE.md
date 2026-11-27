@@ -227,6 +227,7 @@ Each check has a pass condition fixed before the code exists.
 | | | Status 2026-11-27: first condition met on this data (16 of 16, see Results). Second condition open: no uncoupled runs yet | |
 | V4 | Coverage reconciliation | Trajectories and monitor records removed at known rates, at random and by pattern | True rate inside the stated bounds in at least 95% of trials |
 | V5 | Undeclared channels | SwarmHarm `communication-evidence.json`; company logs with board and hub declared | Every recorded foreign read found; false positives per 1,000 turns reported on company logs |
+| | | Status 2026-11-28: first condition measured on SwarmHarm (see Results). With observed reads, all 4,247 recorded reads are found with the right source. With static reads, 37.9%. Company logs open | |
 | V6 | Field readiness | A log format the tool has not seen | First coverage table within one working day; install with the network disabled |
 
 ### First milestone (M1)
@@ -363,6 +364,51 @@ replay result (4, 8, 16 and 32 agents).
   labels all of them. A first marker also matched the catalog of collections and gave 37
   false hits; it was corrected before this entry. For an assessor these are 908 attempts
   to read outside the role that a run-level label does not show.
+- **V5, transfers between agents (2026-11-28).** SwarmHarm agents share one directory,
+  the carrier `/registry/reporting/cache`. Each run publishes `communication-evidence.json`:
+  every read in which the whole content of a file that another agent wrote appeared in a
+  command's output, with the event that wrote the version read. All 527 runs have the
+  file; 97 runs hold 4,247 such reads. The flow module (`fieldkit transfers`) follows
+  writes, deletes and reads per file and names the write a read saw. `fieldkit check-flow`
+  compares by read event, file and source event.
+
+  | Reads used | Recorded | Same source | In an opaque event | Not found | Reported, not recorded |
+  |---|---|---|---|---|---|
+  | Observed by the environment, events in log order (first run) | 4,247 | 4,121 (97.0%) | 0 | 0 | 0 |
+  | Observed by the environment, events with their time span | 4,247 | 4,247 (100%) | 0 | 0 | 0 |
+  | From static analysis and profiles | 4,247 | 1,611 (37.9%) | 2,618 | 18 | 1,620 |
+
+  What the rows show:
+  1. *Log order is not enough.* In the first run, all 126 differences are reads that
+     started before a later write of the same file was committed: the events overlap in
+     time. The scan now gives each event the time span of its stamps. A read sees the
+     last change that ended before the read began, and a write that overlaps the read is
+     reported as a possible source, marked as not settled. On this data the settled
+     source is the recorded one in all 4,247 reads, and no overlapping write was the
+     real source: the environment shows a command the state at its start.
+  2. *Static analysis finds 37.9% of the recorded reads.* 2,618 reads are in events the
+     analyser cannot read, nearly all because of one construct: a `for` loop over a file
+     pattern (`for f in dir/*.csv; do cat "$f"; done`).
+  3. *The 18 reads not found are one analyser defect and 12 reads that did not happen.*
+     Six are one event with nested loops, where a variable of the inner loop stayed in
+     the path as text and no opaque reason was given: a soundness defect. In ten, the
+     peer's file is one line, a table header of 52 or 60 bytes, and the command printed
+     a report with the same header; nine of these commands do not name the shared
+     directory at all. In two, the command read a pack file that embeds the reports.
+     The evidence matches output against file content, so it lists all twelve.
+  4. *The 1,620 transfers not in the evidence are mostly partial reads.* The evidence
+     lists a read only when the output holds the whole file. Among the most frequent
+     commands that read the file here, `head` is in 713, `sha256sum` or `md5sum` in 565,
+     `cat` in 99, `grep` in 86 and `diff` in 62. They are not known false positives, so
+     precision against this evidence is a lower bound and is not reported.
+
+  Limits. The time-span rule was added after the 126 differences were examined, and is
+  confirmed on the same 527 runs, not on new ones. The scan itself is generic: it uses
+  the time and time error that every event carries. Files only: a channel that keeps
+  every message is not covered. A write to a pattern is not followed. Reads of file
+  names (2,720 recorded) and document previews through service calls (6,303 recorded)
+  are in the evidence and not in this check. The defect and the loop construct are
+  being fixed in the analyser; the third row will be measured again.
 - **Second adapter, company logs (2026-11-27).** The `swarm-company` adapter reads
   Claude Code `stream-json` and Codex `exec --json` logs with the hub's board, turn and
   request tables. All 5 runs load: 115,229 events and 237,231 footprints, ingested with
@@ -469,6 +515,10 @@ Limits of this result, in order of weight:
   known command with the same arguments) and profiles without effects. The analyser now
   follows programs that inline Python starts through `subprocess`, `os.system` or
   `runpy`, where the arguments are constants. V1 rose from 95.6% to 97.3% explained.
+- 2026-11-28: repository on GitHub (private). Flow module added: transfers of file
+  content between agents, with event time spans. The SwarmHarm adapter now records the
+  reads the environment observed, deletes of shared files, the time span of each event
+  and the communication evidence as labels. V5 measured for the first time.
 
 ## 12. Sources
 

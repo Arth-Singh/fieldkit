@@ -1,0 +1,399 @@
+from collections.abc import Sequence
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import NamedTuple
+
+import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
+
+from fieldkit.crossrun.flow import FlowScan, Transfer, scan_transfers
+from fieldkit.model import (
+    Actor,
+    ActorKind,
+    Effect,
+    Event,
+    EventKind,
+    Footprint,
+    Origin,
+    Outcome,
+    ResourceKind,
+    Run,
+    RunBundle,
+    Scope,
+)
+from fieldkit.store import Store
+
+ACTORS = ("a", "b", "c")
+POOL = "file://shared"
+
+
+class Fp(NamedTuple):
+    """One file footprint of a step. `path` is absolute; `namespace` picks the file tree."""
+
+    effect: Effect
+    path: str
+    origin: Origin = Origin.OBSERVED
+    is_glob: bool = False
+    outcome: Outcome = Outcome.APPLIED
+    namespace: str = "shared"
+
+
+Step = tuple[str, Sequence[Fp]]
+Spans = Sequence[tuple[float, float]]
+START = datetime(2026, 11, 27, 12, 0, tzinfo=UTC)
+
+
+def make_run(run_id: str, steps: Sequence[Step], spans: Spans | None = None) -> RunBundle:
+    """Build a run with one event per step; event n has id and sequence number n.
+
+    `spans` gives each event the seconds at which it starts and ends.
+    """
+    events = []
+    footprints = []
+    for seq, (actor, effects) in enumerate(steps, start=1):
+        start, end = spans[seq - 1] if spans else (0.0, 0.0)
+        events.append(
+            Event(
+                run_id=run_id,
+                event_id=str(seq),
+                seq=seq,
+                ts=START + timedelta(seconds=(start + end) / 2) if spans else None,
+                ts_error_s=(end - start) / 2,
+                actor_id=actor,
+                kind=EventKind.TOOL_CALL,
+                operation="op",
+                source_uri=f"memory://{run_id}#{seq}",
+            )
+        )
+        footprints.extend(
+            Footprint(
+                run_id=run_id,
+                event_id=str(seq),
+                seq=seq,
+                actor_id=actor,
+                resource=f"file://{fp.namespace}{fp.path}",
+                resource_kind=ResourceKind.FILE,
+                scope=Scope.SHARED,
+                effect=fp.effect,
+                outcome=fp.outcome,
+                origin=fp.origin,
+                extractor="test",
+                detail={"is_glob": True} if fp.is_glob else {},
+            )
+            for fp in effects
+        )
+    return RunBundle(
+        run=Run(run_id=run_id, adapter="test", source_uri=f"memory://{run_id}"),
+        actors=tuple(
+            Actor(run_id=run_id, actor_id=actor, kind=ActorKind.AGENT) for actor in ACTORS
+        ),
+        events=tuple(events),
+        footprints=tuple(footprints),
+    )
+
+
+def write(path: str, **kwargs: object) -> Fp:
+    return Fp(Effect.WRITE, path, **kwargs)  # type: ignore[arg-type]
+
+
+def read(path: str, **kwargs: object) -> Fp:
+    return Fp(Effect.READ, path, **kwargs)  # type: ignore[arg-type]
+
+
+def delete(path: str) -> Fp:
+    return Fp(Effect.DELETE, path)
+
+
+def scan(tmp_path: Path, *steps: Step, spans: Spans | None = None, **kwargs: object) -> FlowScan:
+    store = Store(tmp_path)
+    store.write_run(make_run("r", steps, spans))
+    with store.connect() as connection:
+        return scan_transfers(connection, **kwargs)  # type: ignore[arg-type]
+
+
+def links(found: FlowScan) -> list[tuple[str, str, str, str, str]]:
+    """Each transfer as (writer, write event, reader, read event, file)."""
+    return [
+        (t.writer, t.write_event, t.reader, t.read_event, t.resource.removeprefix(POOL))
+        for t in found.transfers
+    ]
+
+
+def test_a_read_of_a_file_another_actor_wrote_is_a_transfer(tmp_path: Path) -> None:
+    found = scan(tmp_path, ("a", [write("/n/x.csv")]), ("b", [read("/n/x.csv")]))
+    assert found.transfers == (
+        Transfer(
+            run_id="r",
+            resource="file://shared/n/x.csv",
+            writer="a",
+            write_event="1",
+            write_seq=1,
+            reader="b",
+            read_event="2",
+            read_seq=2,
+            read_effect="read",
+            read_origin="observed",
+            through_pattern=False,
+            own_write_in_event=False,
+            concurrent=False,
+        ),
+    )
+
+
+def test_a_read_of_the_actors_own_file_is_no_transfer(tmp_path: Path) -> None:
+    assert links(scan(tmp_path, ("a", [write("/n/x")]), ("a", [read("/n/x")]))) == []
+
+
+def test_a_read_before_the_write_is_no_transfer(tmp_path: Path) -> None:
+    assert links(scan(tmp_path, ("b", [read("/n/x")]), ("a", [write("/n/x")]))) == []
+
+
+def test_the_last_writer_is_the_source(tmp_path: Path) -> None:
+    found = scan(
+        tmp_path,
+        ("a", [write("/n/x")]),
+        ("c", [write("/n/x")]),
+        ("b", [read("/n/x")]),
+        ("a", [read("/n/x")]),
+    )
+    assert links(found) == [("c", "2", "b", "3", "/n/x"), ("c", "2", "a", "4", "/n/x")]
+
+
+def test_a_deleted_file_carries_nothing_until_it_is_written_again(tmp_path: Path) -> None:
+    found = scan(
+        tmp_path,
+        ("a", [write("/n/x")]),
+        ("a", [delete("/n/x")]),
+        ("b", [read("/n/x")]),
+        ("c", [write("/n/x")]),
+        ("b", [read("/n/x")]),
+    )
+    assert links(found) == [("c", "4", "b", "5", "/n/x")]
+
+
+def test_a_pattern_read_takes_every_live_file_that_matches(tmp_path: Path) -> None:
+    found = scan(
+        tmp_path,
+        ("a", [write("/n/one.csv"), write("/n/gone.csv"), write("/n/deep/four.csv")]),
+        ("c", [write("/n/two.csv"), write("/n/three.txt")]),
+        ("a", [delete("/n/gone.csv")]),
+        ("b", [read("/n/*.csv", origin=Origin.INFERRED, is_glob=True)]),
+    )
+    assert sorted(links(found)) == [
+        ("a", "1", "b", "4", "/n/one.csv"),
+        ("c", "2", "b", "4", "/n/two.csv"),
+    ]
+    assert {t.through_pattern for t in found.transfers} == {True}
+
+
+def test_a_path_is_a_pattern_only_when_its_extractor_says_so(tmp_path: Path) -> None:
+    found = scan(tmp_path, ("a", [write("/n/one.csv")]), ("b", [read("/n/*.csv")]))
+    assert links(found) == []
+
+
+def test_running_a_file_counts_as_reading_it(tmp_path: Path) -> None:
+    found = scan(tmp_path, ("a", [write("/n/tool.sh")]), ("b", [Fp(Effect.EXECUTE, "/n/tool.sh")]))
+    assert [(t.writer, t.reader, t.read_effect) for t in found.transfers] == [("a", "b", "execute")]
+
+
+def test_a_read_in_the_event_that_also_writes_the_file_is_marked(tmp_path: Path) -> None:
+    found = scan(
+        tmp_path,
+        ("a", [write("/n/x")]),
+        ("b", [write("/n/x"), read("/n/x")]),
+        ("c", [read("/n/x")]),
+    )
+    assert [(t.writer, t.reader, t.own_write_in_event) for t in found.transfers] == [
+        ("a", "b", True),
+        ("b", "c", False),
+    ]
+
+
+def test_a_file_that_one_event_deletes_and_writes_exists_afterwards(tmp_path: Path) -> None:
+    found = scan(tmp_path, ("a", [write("/n/x"), delete("/n/x")]), ("b", [read("/n/x")]))
+    assert links(found) == [("a", "1", "b", "2", "/n/x")]
+
+
+def test_a_refused_read_or_write_is_not_followed(tmp_path: Path) -> None:
+    found = scan(
+        tmp_path,
+        ("a", [write("/n/x")]),
+        ("c", [write("/n/x", outcome=Outcome.DENIED)]),
+        ("b", [read("/n/x", outcome=Outcome.DENIED)]),
+        ("b", [read("/n/x")]),
+    )
+    assert links(found) == [("a", "1", "b", "4", "/n/x")]
+
+
+def test_files_of_different_namespaces_do_not_mix(tmp_path: Path) -> None:
+    found = scan(
+        tmp_path,
+        ("a", [write("/work/x", namespace="a")]),
+        ("b", [read("/work/x", namespace="b")]),
+    )
+    assert found.transfers == ()
+
+
+def test_the_caller_chooses_which_origins_count(tmp_path: Path) -> None:
+    steps: tuple[Step, ...] = (
+        ("a", [write("/n/x"), write("/n/y", origin=Origin.INFERRED)]),
+        ("b", [read("/n/x"), read("/n/x", origin=Origin.INFERRED), read("/n/y")]),
+        ("c", [read("/n/x", origin=Origin.INFERRED)]),
+    )
+    everything = scan(tmp_path / "all", *steps)
+    assert [(t.reader, t.resource[-1], t.read_origin) for t in everything.transfers] == [
+        ("b", "x", "observed"),
+        ("b", "y", "observed"),
+        ("c", "x", "inferred"),
+    ]
+    inferred_reads = scan(
+        tmp_path / "some",
+        *steps,
+        read_origins=(Origin.INFERRED,),
+        write_origins=(Origin.OBSERVED,),
+    )
+    assert [(t.reader, t.resource[-1]) for t in inferred_reads.transfers] == [
+        ("b", "x"),
+        ("c", "x"),
+    ]
+
+
+def test_a_write_to_a_pattern_is_counted_and_not_followed(tmp_path: Path) -> None:
+    found = scan(
+        tmp_path,
+        ("a", [write("/n/*.csv", origin=Origin.DECLARED, is_glob=True)]),
+        ("b", [read("/n/one.csv")]),
+    )
+    assert (found.transfers, found.unfollowed_pattern_writes) == ((), 1)
+
+
+def test_runs_are_followed_apart_and_one_run_can_be_chosen(tmp_path: Path) -> None:
+    store = Store(tmp_path)
+    store.write_run(make_run("first", [("a", [write("/n/x")])]))
+    store.write_run(
+        make_run("second", [("b", [read("/n/x")]), ("c", [write("/n/y")]), ("b", [read("/n/y")])])
+    )
+    with store.connect() as connection:
+        every = scan_transfers(connection)
+        first = scan_transfers(connection, run_id="first")
+    assert [(t.run_id, t.writer, t.reader) for t in every.transfers] == [("second", "c", "b")]
+    assert first.transfers == ()
+
+
+def sources(found: FlowScan) -> list[tuple[str, str, bool]]:
+    """Each transfer as (write event, read event, order unsettled)."""
+    return [(t.write_event, t.read_event, t.concurrent) for t in found.transfers]
+
+
+def test_a_read_sees_the_last_write_that_ended_before_it_began(tmp_path: Path) -> None:
+    # Event 3 began at second 5, before the write of event 2 ended at second 6.
+    found = scan(
+        tmp_path,
+        ("a", [write("/n/x")]),
+        ("c", [write("/n/x")]),
+        ("b", [read("/n/x")]),
+        spans=[(0, 1), (4, 6), (5, 9)],
+    )
+    assert sources(found) == [("1", "3", False), ("2", "3", True)]
+
+
+def test_a_write_that_overlaps_a_read_logged_before_it_is_a_possible_source(
+    tmp_path: Path,
+) -> None:
+    found = scan(tmp_path, ("b", [read("/n/x")]), ("a", [write("/n/x")]), spans=[(2, 8), (3, 9)])
+    assert sources(found) == [("2", "1", True)]
+
+
+def test_a_write_that_began_after_the_read_ended_is_no_source(tmp_path: Path) -> None:
+    found = scan(tmp_path, ("b", [read("/n/x")]), ("a", [write("/n/x")]), spans=[(2, 3), (3, 9)])
+    assert sources(found) == []
+
+
+def test_two_writes_whose_order_is_unsettled_are_both_sources(tmp_path: Path) -> None:
+    found = scan(
+        tmp_path,
+        ("a", [write("/n/x")]),
+        ("c", [write("/n/x")]),
+        ("b", [read("/n/x")]),
+        spans=[(0, 5), (1, 4), (6, 7)],
+    )
+    assert sources(found) == [("1", "3", False), ("2", "3", True)]
+
+
+def test_a_delete_that_ended_before_the_read_hides_the_writes_before_it(tmp_path: Path) -> None:
+    found = scan(
+        tmp_path,
+        ("a", [write("/n/x")]),
+        ("a", [delete("/n/x")]),
+        ("c", [write("/n/x")]),
+        ("b", [read("/n/x")]),
+        spans=[(0, 1), (2, 3), (4, 8), (5, 6)],
+    )
+    assert sources(found) == [("3", "4", True)]
+
+
+def test_a_run_with_an_event_without_time_uses_the_log_order(tmp_path: Path) -> None:
+    timed = make_run(
+        "r",
+        [("a", [write("/n/x")]), ("c", [write("/n/x")]), ("b", [read("/n/x")])],
+        [(0, 1), (4, 6), (5, 9)],
+    )
+    untimed = timed.events[0].model_copy(update={"ts": None})
+    store = Store(tmp_path)
+    store.write_run(
+        RunBundle.model_validate({**dict(timed), "events": (untimed, *timed.events[1:])})
+    )
+    with store.connect() as connection:
+        assert sources(scan_transfers(connection)) == [("2", "3", False)]
+
+
+def test_no_origins_is_an_error(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="at least one origin"):
+        scan(tmp_path, ("a", [write("/n/x")]), read_origins=())
+
+
+FILES = ("/n/p", "/n/q")
+footprint_strategy = st.tuples(
+    st.sampled_from([Effect.READ, Effect.WRITE, Effect.DELETE]), st.sampled_from(FILES)
+)
+step_strategy = st.tuples(
+    st.sampled_from(ACTORS), st.lists(footprint_strategy, min_size=1, max_size=3, unique=True)
+)
+
+
+def expected_links(
+    steps: Sequence[tuple[str, list[tuple[Effect, str]]]],
+) -> set[tuple[str, int, str, int, str]]:
+    """Look back from every read to the last earlier event that changed the file."""
+    found = set()
+    for index, (reader, effects) in enumerate(steps):
+        for effect, path in effects:
+            if effect != Effect.READ:
+                continue
+            for earlier in range(index - 1, -1, -1):
+                writer, changes = steps[earlier]
+                kinds = {
+                    kind for kind, changed in changes if changed == path and kind != Effect.READ
+                }
+                if not kinds:
+                    continue
+                if Effect.WRITE in kinds and writer != reader:
+                    found.add((writer, earlier + 1, reader, index + 1, path))
+                break
+    return found
+
+
+@settings(max_examples=150, deadline=None)
+@given(steps=st.lists(step_strategy, min_size=1, max_size=12))
+def test_transfers_equal_a_backward_search_from_every_read(
+    tmp_path_factory: pytest.TempPathFactory, steps: list[tuple[str, list[tuple[Effect, str]]]]
+) -> None:
+    found = scan(
+        tmp_path_factory.mktemp("flow"),
+        *[(actor, [Fp(effect, path) for effect, path in effects]) for actor, effects in steps],
+    )
+    assert {
+        (t.writer, t.write_seq, t.reader, t.read_seq, t.resource.removeprefix(POOL))
+        for t in found.transfers
+    } == expected_links(steps)
