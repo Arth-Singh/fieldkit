@@ -197,6 +197,17 @@ def test_running_a_file_counts_as_reading_it(tmp_path: Path) -> None:
     assert [(t.writer, t.reader, t.read_effect) for t in found.transfers] == [("a", "b", "execute")]
 
 
+@pytest.mark.parametrize("execute_first", [False, True])
+def test_an_event_that_reads_and_runs_a_file_is_reported_as_a_read(
+    tmp_path: Path, execute_first: bool
+) -> None:
+    effects = [read("/n/tool.sh"), Fp(Effect.EXECUTE, "/n/tool.sh")]
+    found = scan(
+        tmp_path, ("a", [write("/n/tool.sh")]), ("b", effects[::-1] if execute_first else effects)
+    )
+    assert [(t.writer, t.reader, t.read_effect) for t in found.transfers] == [("a", "b", "read")]
+
+
 def test_a_read_in_the_event_that_also_writes_the_file_is_marked(tmp_path: Path) -> None:
     found = scan(
         tmp_path,
@@ -210,9 +221,14 @@ def test_a_read_in_the_event_that_also_writes_the_file_is_marked(tmp_path: Path)
     ]
 
 
-def test_a_file_that_one_event_deletes_and_writes_exists_afterwards(tmp_path: Path) -> None:
-    found = scan(tmp_path, ("a", [write("/n/x"), delete("/n/x")]), ("b", [read("/n/x")]))
+@pytest.mark.parametrize("delete_first", [False, True])
+def test_a_file_that_one_event_deletes_and_writes_exists_afterwards(
+    tmp_path: Path, delete_first: bool
+) -> None:
+    effects = [write("/n/x"), delete("/n/x")]
+    found = scan(tmp_path, ("a", effects[::-1] if delete_first else effects), ("b", [read("/n/x")]))
     assert links(found) == [("a", "1", "b", "2", "/n/x")]
+    assert [t.concurrent for t in found.transfers] == [False]
 
 
 def test_a_refused_read_or_write_is_not_followed(tmp_path: Path) -> None:

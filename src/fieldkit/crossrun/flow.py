@@ -25,7 +25,8 @@ Limits of the model:
 
 - The order of effects inside one event is not recorded. When one event both reads a
   file and writes it, the read may have seen the earlier version or the actor's own.
-  Such a transfer is reported with `own_write_in_event` set.
+  Such a transfer is reported with `own_write_in_event` set. When one event both writes
+  and deletes a file, the file is taken to exist afterwards.
 - A write to a pattern does not say which files it changed. It is not followed, and
   `unfollowed_pattern_writes` counts these footprints.
 - A read of a directory shows names, not content. It is no transfer here.
@@ -51,8 +52,9 @@ WRITE_EFFECTS = (Effect.WRITE, Effect.DELETE)
 # The detail key under which an extractor says that the path of a footprint is a pattern.
 PATTERN_KEY = "is_glob"
 # When several footprints of one event read the same file, the transfer names the origin
-# that gives the strongest evidence.
+# that gives the strongest evidence, and a read before an execute.
 _ORIGIN_RANK = {Origin.OBSERVED.value: 0, Origin.DECLARED.value: 1, Origin.INFERRED.value: 2}
+_EFFECT_RANK = {Effect.READ.value: 0, Effect.EXECUTE.value: 1}
 
 
 @dataclass(frozen=True)
@@ -198,9 +200,12 @@ def _transfers_of_run(
                     concurrent=concurrent,
                 )
                 key = (transfer.read_event, resource, transfer.write_event)
-                if key not in found or _stronger(transfer, found[key]):
+                if key not in found or _preference(transfer) < _preference(found[key]):
                     found[key] = transfer
-    return sorted(found.values(), key=lambda t: (t.read_seq, t.resource, t.write_seq))
+    return sorted(
+        found.values(),
+        key=lambda t: (t.read_seq, t.resource, t.write_seq, t.read_event, t.write_event),
+    )
 
 
 def _sources(read: _Span, history: list[_Change]) -> list[tuple[_Change, bool]]:
@@ -210,10 +215,13 @@ def _sources(read: _Span, history: list[_Change]) -> list[tuple[_Change, bool]]:
     write that began before the read ended, and did not end before the settled source
     began, may be the version read as well. The changes of the reading event itself are
     left out.
+
+    An event that both writes and deletes a file leaves the file in place: its write is
+    the later change.
     """
     others = [change for change in history if change.span.event_id != read.event_id]
     before = [change for change in others if change.span.ended_before(read)]
-    settled = max(before, key=lambda change: (change.span.end, change.span.seq), default=None)
+    settled = max(before, key=_lateness, default=None)
     sources: list[tuple[_Change, bool]] = []
     if settled is not None and not settled.is_delete:
         sources.append((settled, False))
@@ -226,10 +234,34 @@ def _sources(read: _Span, history: list[_Change]) -> list[tuple[_Change, bool]]:
     return sources
 
 
-def _stronger(new: Transfer, old: Transfer) -> bool:
-    return (_ORIGIN_RANK[new.read_origin], new.through_pattern) < (
-        _ORIGIN_RANK[old.read_origin],
-        old.through_pattern,
+def _lateness(change: _Change) -> tuple[float, int, bool, str, str]:
+    """Order the changes of one file by when they ended.
+
+    The event id and the actor only decide between rows that the store should not hold:
+    two events with one sequence number, or one event with two actors. They make the
+    result independent of the order of the rows.
+    """
+    span = change.span
+    return (span.end, span.seq, not change.is_delete, span.event_id, span.actor)
+
+
+def _preference(transfer: Transfer) -> tuple[int, bool, int, bool, str, int, str, int]:
+    """Order the transfers that one read event gives for one file and one write event.
+
+    The strongest origin comes first, then an exact path before a pattern, a read before
+    an execute, and a settled source before a possible one. The last four fields only
+    differ when the footprints of one event disagree on its actor or sequence number;
+    they make the choice independent of the order of the rows.
+    """
+    return (
+        _ORIGIN_RANK[transfer.read_origin],
+        transfer.through_pattern,
+        _EFFECT_RANK[transfer.read_effect],
+        transfer.concurrent,
+        transfer.writer,
+        transfer.write_seq,
+        transfer.reader,
+        transfer.read_seq,
     )
 
 
