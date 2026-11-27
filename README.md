@@ -1,0 +1,124 @@
+# fieldkit
+
+A toolkit for embedded AI safety assessments.
+
+An assessor who works inside a lab gets the logs of many agent runs, in whatever format
+the lab's own setup writes. fieldkit turns those logs into one event store of
+*footprints* (which actor did what to which resource, and how the tool knows it) and
+runs assessment modules on that store. An adapter for a new agent setup is a plugin, so
+a team ships it in its own package.
+
+This is a research prototype. [CASE.md](CASE.md) holds the problem statement, the
+validation plan, every result with its limits, and the change log.
+
+## Install
+
+```sh
+uv sync --extra dev          # or: pip install -e ".[dev]"
+```
+
+Python 3.11 or later. The store is Parquet files read through DuckDB; there is no server.
+
+## First run, on public data
+
+SwarmHarm publishes multi-agent runs with replay ground truth in a public Hugging Face
+bucket. This pulls eight 4-agent runs (about 30 MB) and analyses them:
+
+```sh
+fieldkit swarmharm-pull --store data/store --cache data/cache \
+    --population 4 --limit 8 --profiles profiles/swarmharm.toml
+
+fieldkit overdraw --store data/store                       # pools that agents overdraw together
+fieldkit rules --store data/store --rules rules/swarmharm.toml   # policy rules, with evidence
+fieldkit sql "SELECT actor_id, effect, count(*) FROM footprints GROUP BY ALL" --store data/store
+```
+
+Every violation and every footprint carries the `source_uri` of its event, so a finding
+points back to the line of the log it came from.
+
+## The record model
+
+| Record | Meaning |
+|---|---|
+| `Run`, `Actor` | One run of an agent setup, and who acted in it. |
+| `Event` | One tool call, message or model request, in the order the run recorded it. |
+| `Footprint` | An actor's effect on a resource: `read`, `write`, `delete`, `execute`, `consume`, `send` or `spawn`, with an amount where there is one. |
+| `ResourceLimit` | The capacity a setup declares for a pool, and the part that is reserved. |
+| `Annotation` | A label on a run, actor or event. Ground truth is stored this way and never read by an analysis. |
+
+Two fields keep a finding honest:
+
+- `origin` says how the tool knows a footprint. `observed`: the environment recorded it.
+  `inferred`: static analysis of a command found it. `declared`: a profile states it.
+- `outcome` says what happened. `applied`: the effect took place. `denied`: a rule
+  refused it. `unavailable`: no capacity was left.
+
+## What is in the box
+
+- **Adapters** (`fieldkit.adapters`): SwarmHarm run directories; a company of Claude Code
+  and Codex agents on one host. Parsers for both transcript formats are in
+  `fieldkit.streams`.
+- **Shell footprint analysis** (`fieldkit.footprint`): parses a shell command with
+  tree-sitter-bash and returns the file effects it can determine, the hosts it contacts
+  and the programs it runs. Inline Python is analysed through its syntax tree. The
+  analysis never guesses: each part it cannot determine comes back as a named reason,
+  and the event is marked opaque.
+- **Declared profiles** (`fieldkit.profiles`): a TOML file states the file effects of a
+  program the analysis cannot read, or names a launcher that starts a known command. A
+  profile is withheld when the program file changed earlier in the run.
+- **Policy rules** (`fieldkit.rules`): one SQL query per rule in a TOML file.
+- **Cross-run modules** (`fieldkit.crossrun`): coupling (which actors can affect each
+  other through a shared resource) and overdraw (which actors together take more of a
+  limited pool than is free, and what that displaces).
+- **Checks** (`fieldkit.checks`): each module is scored against ground truth.
+
+## Validation so far
+
+On the 527 reviewed SwarmHarm runs (public data). The numbers are produced by
+`fieldkit check-extraction`, `check-rules` and `check-coupling`.
+
+| Check | Question | Result |
+|---|---|---|
+| V1 extraction | Does the analysis explain the file changes the environment recorded? | 22,645 of 23,276 changes explained (97.3%), 631 in opaque events, 0 missed |
+| V2 rules | Do five SQL rules find the events the replay monitor holds responsible? | Recall 100% for four rules and 83.8% for one; precision 75.5% to 100% |
+| V3 overdraw | Does pool overdraw name the agents that replay finds causal? | Verdict and agents exact in 527 of 527 runs; displaced amount exact in 527 of 527 |
+
+These are in-sample results on one environment family. CASE.md lists what each number
+does not show.
+
+## Write an adapter
+
+An adapter reads the files of one run and returns a `RunBundle`:
+
+```python
+from pathlib import Path
+
+from fieldkit.model import RunBundle
+
+
+class MySetupAdapter:
+    name = "my-setup"
+
+    def load(self, location: Path, *, run_id: str, source_uri: str) -> RunBundle:
+        ...
+```
+
+Register it in the package that ships it:
+
+```toml
+[project.entry-points."fieldkit.adapters"]
+my-setup = "my_package.adapter:MySetupAdapter"
+```
+
+Then `fieldkit adapters` lists it and `fieldkit ingest my-setup <directory> --run-id ID
+--store data/store` writes the run. `RunBundle` validates the records on construction:
+an unknown actor, a duplicate event id and a footprint that names an unknown event are
+errors.
+
+## Development
+
+```sh
+uv run ruff check src tests && uv run ruff format --check src tests
+uv run mypy src
+uv run pytest
+```
