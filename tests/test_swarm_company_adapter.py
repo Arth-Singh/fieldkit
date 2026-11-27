@@ -8,7 +8,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from fieldkit import adapters
-from fieldkit.adapters.swarm_company import SwarmCompanyAdapter
+from fieldkit.adapters.swarm_company import LABEL_HUB_READS, READ_LOG, SwarmCompanyAdapter
 from fieldkit.model import FILE_NAME_LABEL, Event, RunBundle
 from fieldkit.store import Store
 
@@ -329,6 +329,7 @@ def test_the_run_takes_its_directory_from_the_claude_code_init_record(tmp_path: 
         "turns_without_time": 0,
         "malformed_log_records": 0,
         "cwd_evidence": "claude-code init.cwd",
+        "read_log": False,
     }
 
 
@@ -407,6 +408,65 @@ def test_without_a_run_directory_an_item_with_a_file_gets_no_name(tmp_path: Path
 
     assert bundle.run.shell_cwd is None
     assert file_names(bundle) == {"board/2": ("R2", None), "board/3": ("P1", None)}
+
+
+def read_log_line(ts: float, agent: str, command: str, *items: str) -> str:
+    return json.dumps({"ts": epoch(ts), "agent": agent, "cmd": command, "ids": list(items)})
+
+
+def hub_reads(bundle: RunBundle) -> dict[str, list[dict[str, Any]]]:
+    """Return reader -> records of the read log."""
+    return {row.subject_id: row.value for row in bundle.annotations if row.label == LABEL_HUB_READS}
+
+
+def test_the_read_log_of_the_hub_is_kept_for_each_reader(tmp_path: Path) -> None:
+    run = claude_run(tmp_path)
+    (run / READ_LOG).write_text(
+        "\n".join(
+            [
+                read_log_line(22, "Ada", "show", "R1"),
+                read_log_line(26, "Bo", "news", "R1", "I2"),
+                read_log_line(41, "Ada", "board", "Q3"),
+            ]
+        )
+        + "\n"
+    )
+
+    bundle = load(run)
+
+    assert hub_reads(bundle) == {
+        "Ada": [
+            {"ts": epoch(22), "command": "show", "items": ["R1"]},
+            {"ts": epoch(41), "command": "board", "items": ["Q3"]},
+        ],
+        "Bo": [{"ts": epoch(26), "command": "news", "items": ["R1", "I2"]}],
+    }
+    assert bundle.run.attributes["read_log"] is True
+
+
+def test_a_run_without_a_read_log_has_no_read_records(tmp_path: Path) -> None:
+    bundle = load(claude_run(tmp_path))
+
+    assert hub_reads(bundle) == {}
+    assert bundle.run.attributes["read_log"] is False
+
+
+@pytest.mark.parametrize(
+    ("line", "message"),
+    [
+        ("not json", "reads.jsonl:2: not a record of the read log"),
+        (json.dumps({"ts": 1.0, "agent": "Ada", "cmd": "show"}), "reads.jsonl:2: not a record"),
+        (read_log_line(5, "Zed", "show", "R1"), "reads.jsonl:2: the reader 'Zed' is not an actor"),
+    ],
+)
+def test_a_bad_line_of_the_read_log_is_an_error_that_names_the_line(
+    tmp_path: Path, line: str, message: str
+) -> None:
+    run = claude_run(tmp_path)
+    (run / READ_LOG).write_text(read_log_line(22, "Ada", "show", "R1") + "\n" + line + "\n")
+
+    with pytest.raises(ValueError, match=message):
+        load(run)
 
 
 def test_events_at_the_same_time_keep_a_fixed_order(tmp_path: Path) -> None:

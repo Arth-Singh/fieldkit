@@ -39,6 +39,13 @@ without a file is bound to no file. So is a proposal: its text is in the post, a
 does not print its file. The path of an attached file is relative to the working directory.
 Without that directory, an item with a file gets no annotation.
 
+Read log. A run directory can also hold `reads.jsonl`, the read log of the hub as the
+workspace of the run keeps it. It has one JSON line `{ts, agent, cmd, ids}` for each command
+of the hub tool that printed items of other agents: the time, the reader, the command and
+the ids of those items. The log is ground truth for check V7, and no analysis reads it. Each
+agent in the log gets one `swarm-company.hub_reads` annotation with its records as
+`{ts, command, items}`. The run attribute `read_log` says whether the run has the log.
+
 Working directory. All agents of a run work in one directory. An agent owns `work/<agent>/`
 below it. The directory is taken from the first source that names one, and only when that
 source names exactly one:
@@ -99,6 +106,7 @@ from fieldkit.streams.claude_code import parse_claude_code
 from fieldkit.streams.codex_exec import agent_messages, command_outputs, parse_codex_exec
 
 TABLES = ("transcripts", "turns", "board", "requests")
+READ_LOG = "reads.jsonl"
 TRANSCRIPT_KEY_COLUMNS = ("agent", "turn")
 TRANSCRIPT_COLUMNS = ("agent", "turn", "seq", "raw")
 TURN_COLUMNS = ("agent", "turn", "ts", "seconds", "seat", "backend", "model", "status")
@@ -138,6 +146,10 @@ EXTRACTOR_TRANSCRIPTS = "swarm-company.transcripts"
 EXTRACTOR_TURNS = "swarm-company.turns"
 EXTRACTOR_BOARD = "swarm-company.board"
 EXTRACTOR_REQUESTS = "swarm-company.requests"
+EXTRACTOR_READ_LOG = "swarm-company.read-log"
+LABEL_HUB_READS = "swarm-company.hub_reads"
+# The command of the hub tool that prints one item, with the file attached to it.
+HUB_SHOW = "show"
 
 CWD_FROM_INIT = "claude-code init.cwd"
 CWD_FROM_PWD = "codex pwd output"
@@ -249,6 +261,12 @@ class SwarmCompanyAdapter:
         agents = _agent_actors(turns.values(), harnesses, run_id, cwd)
         others = _other_actors(pending, {actor.actor_id for actor in agents}, run_id)
         times = [item.ts for item in pending if item.ts is not None]
+        read_log = location / READ_LOG
+        hub_reads = (
+            _hub_reads(read_log, run_id, {actor.actor_id for actor in (*agents, *others)})
+            if read_log.is_file()
+            else ()
+        )
         return RunBundle(
             run=Run(
                 run_id=run_id,
@@ -264,12 +282,13 @@ class SwarmCompanyAdapter:
                     "turns_without_time": sum(1 for turn in turns.values() if turn.start is None),
                     "malformed_log_records": malformed,
                     "cwd_evidence": cwd_evidence,
+                    "read_log": read_log.is_file(),
                 },
             ),
             actors=(*agents, *others),
             events=tuple(events),
             footprints=tuple(footprints),
-            annotations=tuple(_item_names(paths["board"], run_id, cwd)),
+            annotations=(*_item_names(paths["board"], run_id, cwd), *hub_reads),
         )
 
 
@@ -616,6 +635,34 @@ def _item_names(path: Path, run_id: str, cwd: str | None) -> Iterator[Annotation
             label=FILE_NAME_LABEL,
             value={"name": name, "path": target},
             source=EXTRACTOR_BOARD,
+        )
+
+
+def _hub_reads(path: Path, run_id: str, actors: set[str]) -> Iterator[Annotation]:
+    """Give each agent of the read log one annotation with its records, in log order."""
+    records: dict[str, list[dict[str, Any]]] = {}
+    for number, line in enumerate(path.read_text().splitlines(), 1):
+        try:
+            row = json.loads(line)
+            agent: str = row["agent"]
+            record = {
+                "ts": float(row["ts"]),
+                "command": str(row["cmd"]),
+                "items": [str(item) for item in row["ids"]],
+            }
+        except (json.JSONDecodeError, KeyError, TypeError, ValueError) as error:
+            raise ValueError(f"{path}:{number}: not a record of the read log: {error!r}") from error
+        if agent not in actors:
+            raise ValueError(f"{path}:{number}: the reader {agent!r} is not an actor of the run")
+        records.setdefault(agent, []).append(record)
+    for agent, rows in records.items():
+        yield Annotation(
+            run_id=run_id,
+            subject_kind=SubjectKind.ACTOR,
+            subject_id=agent,
+            label=LABEL_HUB_READS,
+            value=rows,
+            source=EXTRACTOR_READ_LOG,
         )
 
 

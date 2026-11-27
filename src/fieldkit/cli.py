@@ -12,6 +12,7 @@ from fieldkit import adapters
 from fieldkit.checks.coupling import check_overdraw_against_replay
 from fieldkit.checks.extraction import check_extraction
 from fieldkit.checks.flow import ReadKey, check_transfers_against_evidence
+from fieldkit.checks.hub_reads import check_hub_reads
 from fieldkit.checks.rules import check_rules_against_replay
 from fieldkit.crossrun.coupling import coupling_groups
 from fieldkit.crossrun.flow import scan_transfers
@@ -296,6 +297,30 @@ def check_flow_command(
             ("UNRECORDED", report.unrecorded),
         ):
             _echo_reads(label, keys[:show])
+
+
+@app.command("check-hub-reads")
+def check_hub_reads_command(
+    store: StoreOption,
+    show: Annotated[int, typer.Option("--show", help="Differences to print per class.")] = 0,
+) -> None:
+    """Compare the reads a profile declares for the hub tool with the read log of the hub."""
+    report = check_hub_reads(Store(store))
+    typer.echo(f"reads of attached files through the hub tool ({report.runs} runs with a read log)")
+    typer.echo(f"  items in the show records of the log  {report.logged}")
+    typer.echo(f"    item has no file                    {report.without_file}")
+    typer.echo(f"    item is not on the board            {report.unknown_item}")
+    typer.echo(f"  recorded pairs of reader and file     {report.recorded}")
+    typer.echo(f"    found as a declared read            {report.found}{_share(report.recall)}")
+    typer.echo(f"    not found                           {len(report.not_found)}")
+    typer.echo(f"  reported pairs of reader and file     {report.reported}")
+    typer.echo(f"    not in the log                      {len(report.unrecorded)}")
+    typer.echo("  declared reads that are not compared")
+    typer.echo(f"    of an own item                      {report.own_item_reads}")
+    typer.echo(f"    outside the time of the log         {report.outside_log}")
+    for label, reads in (("NOT FOUND", report.not_found), ("UNRECORDED", report.unrecorded)):
+        for read in reads[:show]:
+            typer.echo(f"{label} {read.run_id} {read.reader} {read.path}")
 
 
 def _share(value: float | None) -> str:
