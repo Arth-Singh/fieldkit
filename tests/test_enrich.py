@@ -1,3 +1,7 @@
+from typing import Any
+
+import pytest
+
 from fieldkit.enrich import (
     EXTRACTOR,
     OPAQUE_LABEL,
@@ -5,8 +9,10 @@ from fieldkit.enrich import (
     infer_shell_footprints,
 )
 from fieldkit.model import (
+    FILE_NAME_LABEL,
     Actor,
     ActorKind,
+    Annotation,
     Effect,
     Event,
     EventKind,
@@ -17,6 +23,7 @@ from fieldkit.model import (
     Run,
     RunBundle,
     Scope,
+    SubjectKind,
 )
 from fieldkit.profiles import (
     CommandEffect,
@@ -47,6 +54,7 @@ def make_bundle(
     *events: Event,
     shell_cwd: str | None = "/workspace",
     footprints: tuple[Footprint, ...] = (),
+    annotations: tuple[Annotation, ...] = (),
 ) -> RunBundle:
     return RunBundle(
         run=Run(
@@ -62,6 +70,7 @@ def make_bundle(
         ),
         events=events,
         footprints=footprints,
+        annotations=annotations,
     )
 
 
@@ -312,8 +321,8 @@ HUB_PROFILES = ProfileSet(programs=(HUB,))
 STATE = ("file://a/workspace/all/.state/**", "read")
 
 
-def with_hub(*events: Event) -> RunBundle:
-    return infer_shell_footprints(make_bundle(*events), HUB_PROFILES)
+def with_hub(*events: Event, annotations: tuple[Annotation, ...] = ()) -> RunBundle:
+    return infer_shell_footprints(make_bundle(*events, annotations=annotations), HUB_PROFILES)
 
 
 def test_a_command_of_a_profile_gives_the_effects_that_its_arguments_name() -> None:
@@ -430,3 +439,108 @@ def test_a_changed_dependency_is_reported_after_the_calls_that_are_not_explained
             "exec-depends-on-changed:/workspace/all/.tools/t.py",
         ]
     }
+
+
+def binding(event_id: str, name: str, path: str | None) -> Annotation:
+    return Annotation(
+        run_id=RUN_ID,
+        subject_kind=SubjectKind.EVENT,
+        subject_id=event_id,
+        label=FILE_NAME_LABEL,
+        value={"name": name, "path": path},
+        source="test",
+    )
+
+
+SHOW_R4 = "all/hub show R4"
+
+
+def test_a_name_stands_for_the_file_that_the_run_binds_to_it() -> None:
+    enriched = with_hub(
+        event(1, "b", None),
+        event(2, "a", SHOW_R4),
+        annotations=(binding("1", "R4", "/registry/board/R4.md"),),
+    )
+    assert declared(enriched, "2") == {STATE, ("file://shared/registry/board/R4.md", "read")}
+    assert opaque_reasons(enriched) == {}
+    row = next(row for row in enriched.footprints if row.resource.endswith("R4.md"))
+    assert row.detail == {"profile": "hub", "is_glob": False, "command": "show", "name": "R4"}
+
+
+def test_a_name_stands_for_its_last_binding_at_or_before_the_event() -> None:
+    enriched = with_hub(
+        event(1, "b", None),
+        event(2, "a", SHOW_R4),
+        event(3, "a", SHOW_R4),
+        event(4, "a", SHOW_R4),
+        annotations=(
+            binding("3", "R4", "/registry/board/second.md"),
+            binding("1", "R4", "/registry/board/first.md"),
+            binding("1", "R7", "/registry/board/other.md"),
+        ),
+    )
+    first = {STATE, ("file://shared/registry/board/first.md", "read")}
+    second = {STATE, ("file://shared/registry/board/second.md", "read")}
+    assert declared(enriched, "2") == first
+    assert declared(enriched, "3") == second
+    assert declared(enriched, "4") == second
+
+
+def test_a_name_that_the_run_binds_only_later_stands_for_its_first_binding() -> None:
+    enriched = with_hub(
+        event(1, "a", SHOW_R4),
+        event(2, "b", None),
+        event(3, "b", None),
+        annotations=(
+            binding("3", "R4", "/registry/board/second.md"),
+            binding("2", "R4", "/registry/board/first.md"),
+        ),
+    )
+    assert declared(enriched, "1") == {STATE, ("file://shared/registry/board/first.md", "read")}
+    assert opaque_reasons(enriched) == {}
+
+
+def test_a_name_without_a_file_gives_no_effect_and_no_reason() -> None:
+    enriched = with_hub(
+        event(1, "a", SHOW_R4),
+        event(2, "a", SHOW_R4),
+        annotations=(binding("1", "R4", None), binding("2", "R4", "/registry/board/R4.md")),
+    )
+    assert declared(enriched, "1") == {STATE}
+    assert declared(enriched, "2") == {STATE, ("file://shared/registry/board/R4.md", "read")}
+    assert opaque_reasons(enriched) == {}
+
+
+def test_a_name_that_the_run_never_binds_is_not_explained() -> None:
+    enriched = with_hub(
+        event(1, "a", SHOW_R4), annotations=(binding("1", "R5", "/registry/board/R5.md"),)
+    )
+    assert declared(enriched, "1") == set()
+    assert opaque_reasons(enriched) == {"1": ["unbound-name:hub:show"]}
+
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        ("R4", "valid dictionary"),
+        ({"name": "R4"}, "path"),
+        ({"name": "", "path": None}, "at least 1 character"),
+        ({"name": "R4", "path": "board/R4.md"}, "path must be absolute or null"),
+        ({"name": "R4", "path": None, "kind": "ticket"}, "kind"),
+    ],
+)
+def test_a_malformed_name_binding_is_an_error_that_names_the_event(
+    value: Any, message: str
+) -> None:
+    annotation = binding("1", "R4", None).model_copy(update={"value": value})
+    with pytest.raises(ValueError, match=message) as error:
+        with_hub(event(1, "a", SHOW_R4), annotations=(annotation,))
+    assert "'file.name' on '1'" in str(error.value)
+
+
+def test_a_name_binding_on_a_run_is_an_error() -> None:
+    annotation = binding("1", "R4", None).model_copy(
+        update={"subject_kind": SubjectKind.RUN.value, "subject_id": RUN_ID}
+    )
+    with pytest.raises(ValueError, match="the subject must be an event"):
+        with_hub(event(1, "a", SHOW_R4), annotations=(annotation,))

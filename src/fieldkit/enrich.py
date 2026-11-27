@@ -6,13 +6,20 @@ from the profile of a known program that a command runs (see `fieldkit.profiles`
 
 from __future__ import annotations
 
+from bisect import bisect_right
+from collections.abc import Iterator, Mapping, Sequence
+
+from pydantic import Field, ValidationError
+
 from fieldkit.footprint.shell import analyse, exec_reason
 from fieldkit.model import (
+    FILE_NAME_LABEL,
     Annotation,
     Effect,
     Footprint,
     Origin,
     Outcome,
+    Record,
     ResourceKind,
     RunBundle,
     Scope,
@@ -60,12 +67,19 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
     A file counts as changed when a footprint of the bundle, or an inferred footprint on
     a plain path, wrote or deleted it at or before the event. An inferred change through
     a pattern is not counted.
+
+    An annotation with the label `FILE_NAME_LABEL` on an event binds a name of the setup
+    to a file. A profile can declare an effect through such a name. A name stands for the
+    file of its last binding at or before the event, in the order of `seq`. A name that
+    the run binds only later stands for its first binding: the clock of a setup is not
+    always exact, and a name cannot be used before it exists.
     """
     run = bundle.run
     cwd = run.shell_cwd or "/"
     footprints: list[Footprint] = []
     annotations: list[Annotation] = []
     launchers = tuple((launcher.path, launcher.runs) for launcher in profiles.launchers)
+    bindings = _name_bindings(bundle)
     first_change: dict[str, int] = {}
     for row in bundle.footprints:
         _note_change(
@@ -134,6 +148,7 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
             add(network_resource(host), ResourceKind.NETWORK, Scope.EXTERNAL, Effect.SEND, {})
 
         reasons = list(analysis.opaque)
+        names = _NamesAt(bindings, event.seq)
         for program in dict.fromkeys(call.program for call in analysis.calls):
             profile = find_profile(profiles.programs, program)
             if profile is None:
@@ -147,7 +162,7 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
             for call in analysis.calls:
                 if call.program != program:
                     continue
-                explanation = profile.explain(call)
+                explanation = profile.explain(call, names)
                 if explanation.reason is not None:
                     unexplained.append(explanation.reason)
                     continue
@@ -158,6 +173,8 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
                     }
                     if explanation.command is not None:
                         detail["command"] = explanation.command
+                    if declared.name is not None:
+                        detail["name"] = declared.name
                     resource, scope = file_resource(
                         declared.path, event.actor_id, run.shared_path_prefixes
                     )
@@ -206,6 +223,63 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
             "annotations": (*bundle.annotations, *annotations),
         }
     )
+
+
+class _FileName(Record):
+    """The value of an annotation with the label `FILE_NAME_LABEL`."""
+
+    name: str = Field(min_length=1)
+    path: str | None
+
+
+class _NamesAt(Mapping[str, str | None]):
+    """What each name of a run stands for at one event: a path, or None for no file."""
+
+    def __init__(
+        self, bindings: Mapping[str, tuple[Sequence[int], Sequence[str | None]]], seq: int
+    ) -> None:
+        self._bindings = bindings
+        self._seq = seq
+
+    def __getitem__(self, name: str) -> str | None:
+        seqs, paths = self._bindings[name]
+        # Before its first binding, a name stands for that first binding.
+        return paths[max(bisect_right(seqs, self._seq) - 1, 0)]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._bindings)
+
+    def __len__(self) -> int:
+        return len(self._bindings)
+
+
+def _name_bindings(bundle: RunBundle) -> dict[str, tuple[list[int], list[str | None]]]:
+    """Return, for each name that the run binds, the `seq` and the path of each binding.
+
+    The bindings of a name are in the order of `seq`. Two bindings on one event keep the
+    order of the annotations.
+    """
+    seq_of = {event.event_id: event.seq for event in bundle.events}
+    rows: list[tuple[int, str, str | None]] = []
+    for annotation in bundle.annotations:
+        if annotation.label != FILE_NAME_LABEL:
+            continue
+        where = f"annotation {FILE_NAME_LABEL!r} on {annotation.subject_id!r}"
+        if annotation.subject_kind != SubjectKind.EVENT.value:
+            raise ValueError(f"{where}: the subject must be an event")
+        try:
+            binding = _FileName.model_validate(annotation.value)
+        except ValidationError as error:
+            raise ValueError(f"{where}: {error}") from error
+        if binding.path is not None and not binding.path.startswith("/"):
+            raise ValueError(f"{where}: path must be absolute or null, got {binding.path!r}")
+        rows.append((seq_of[annotation.subject_id], binding.name, binding.path))
+    bindings: dict[str, tuple[list[int], list[str | None]]] = {}
+    for seq, name, path in sorted(rows, key=lambda row: row[0]):
+        seqs, paths = bindings.setdefault(name, ([], []))
+        seqs.append(seq)
+        paths.append(path)
+    return bindings
 
 
 def _note_change(
