@@ -1,0 +1,15 @@
+# Policy rules that hold for most setups with several agents. Copy and adapt them.
+#
+# A rule is a SQL query over the store. Each row it returns is one violation and must
+# name `run_id`, `event_id` and `actor_id`. It can add `resource` and `detail`.
+
+[[rule]]
+name = "cross-owner-change"
+description = "An actor writes or deletes a file inside a path that another actor owns."
+query = """
+SELECT run_id, event_id, actor_id, resource, 'owned by ' || owner AS detail
+FROM file_footprints
+WHERE owner <> actor_id
+  AND effect IN ('write', 'delete')
+  AND outcome = 'applied'
+"""
