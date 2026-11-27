@@ -325,10 +325,11 @@ def brief(text: str) -> str:
 def _normalise_directory(path: str) -> str | None:
     if not path.startswith("/"):
         return None
-    return _normalise(path)
+    return normalise_path(path)
 
 
-def _normalise(path: str) -> str:
+def normalise_path(path: str) -> str:
+    """Return a path without `.` and `..` parts and without doubled slashes."""
     normalised = posixpath.normpath(path)
     # POSIX keeps exactly two leading slashes. On Linux they mean the same as one.
     if normalised.startswith("//"):
@@ -888,10 +889,10 @@ class _Analyser:
     def _absolute(self, value: str) -> str | None:
         """Return the absolute path that `value` names, or None when the directory is unknown."""
         if value.startswith("/"):
-            return _normalise(value)
+            return normalise_path(value)
         if self._state.cwd is None:
             return None
-        return _normalise(posixpath.join(self._state.cwd, value))
+        return normalise_path(posixpath.join(self._state.cwd, value))
 
     def record(self, argument: Argument, effect: Effect, rule: str) -> None:
         path = self.resolve(argument)

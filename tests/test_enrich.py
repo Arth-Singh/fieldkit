@@ -18,7 +18,14 @@ from fieldkit.model import (
     RunBundle,
     Scope,
 )
-from fieldkit.profiles import DeclaredEffect, Launcher, ProfileSet, ProgramProfile
+from fieldkit.profiles import (
+    CommandEffect,
+    DeclaredEffect,
+    Launcher,
+    ProfileSet,
+    ProgramCommand,
+    ProgramProfile,
+)
 
 RUN_ID = "run"
 
@@ -37,7 +44,9 @@ def event(seq: int, actor: str, command: str | None) -> Event:
 
 
 def make_bundle(
-    *events: Event, shell_cwd: str | None = "/workspace", footprints: tuple[Footprint, ...] = ()
+    *events: Event,
+    shell_cwd: str | None = "/workspace",
+    footprints: tuple[Footprint, ...] = (),
 ) -> RunBundle:
     return RunBundle(
         run=Run(
@@ -152,10 +161,10 @@ def test_a_program_with_a_profile_gives_declared_footprints_and_is_not_opaque() 
     assert opaque_reasons(enriched) == {}
     rows = [row for row in enriched.footprints if row.origin == Origin.DECLARED.value]
     assert {row.extractor for row in rows} == {PROFILE_EXTRACTOR}
-    assert {(row.detail["profile"], row.detail["is_glob"]) for row in rows} == {
-        ("build", True),
-        ("build", False),
-    }
+    assert [row.detail for row in rows] == [
+        {"profile": "build", "is_glob": True},
+        {"profile": "build", "is_glob": False},
+    ]
 
 
 def test_a_program_without_a_profile_stays_opaque() -> None:
@@ -270,3 +279,154 @@ def test_a_profile_without_effects_makes_the_program_known_and_adds_no_footprint
     )
     assert declared(enriched, "1") == set()
     assert opaque_reasons(enriched) == {}
+
+
+def test_a_profile_without_commands_explains_a_call_with_unknown_words() -> None:
+    enriched = infer_shell_footprints(make_bundle(event(1, "a", f"{RUN_BUILD} $MODE")), PROFILES)
+    assert declared(enriched, "1") == DECLARED_BY_PROFILE
+    assert opaque_reasons(enriched) == {"1": ["unresolved:$MODE"]}
+
+
+HUB = ProgramProfile(
+    name="hub",
+    path="/workspace/**/hub",
+    source="test",
+    effects=(DeclaredEffect(effect=Effect.READ, path="{dir}/.state/**"),),
+    depends_on=("{dir}/.tools/**",),
+    commands=(
+        ProgramCommand(
+            name="check",
+            options={"--wait": 1},
+            effects=(CommandEffect(effect=Effect.READ, path="{1}"),),
+        ),
+        ProgramCommand(
+            name="idea",
+            options={"--file": 1, "--needs": 1},
+            effects=(CommandEffect(effect=Effect.READ, path="{--file}"),),
+        ),
+        ProgramCommand(name="show", effects=(CommandEffect(effect=Effect.READ, named="{1}"),)),
+        ProgramCommand(name="news"),
+    ),
+)
+HUB_PROFILES = ProfileSet(programs=(HUB,))
+STATE = ("file://a/workspace/all/.state/**", "read")
+
+
+def with_hub(*events: Event) -> RunBundle:
+    return infer_shell_footprints(make_bundle(*events), HUB_PROFILES)
+
+
+def test_a_command_of_a_profile_gives_the_effects_that_its_arguments_name() -> None:
+    enriched = with_hub(event(1, "a", "all/hub check notes/x.lean --wait 5"))
+
+    assert declared(enriched, "1") == {STATE, ("file://a/workspace/notes/x.lean", "read")}
+    assert opaque_reasons(enriched) == {}
+    rows = [row for row in enriched.footprints if row.origin == Origin.DECLARED.value]
+    assert [row.detail for row in rows] == [
+        {"profile": "hub", "is_glob": True, "command": "check"},
+        {"profile": "hub", "is_glob": False, "command": "check"},
+    ]
+    assert {row.extractor for row in rows} == {PROFILE_EXTRACTOR}
+
+
+def test_an_argument_path_starts_at_the_directory_of_the_call() -> None:
+    enriched = with_hub(event(1, "a", "cd notes && ../all/hub check x.lean"))
+    assert declared(enriched, "1") == {STATE, ("file://a/workspace/notes/x.lean", "read")}
+    assert opaque_reasons(enriched) == {}
+
+
+def test_an_argument_path_under_a_shared_prefix_is_a_shared_resource() -> None:
+    enriched = with_hub(event(1, "a", "all/hub idea 'a title' --file /registry/n.md"))
+    assert declared(enriched, "1") == {STATE, ("file://shared/registry/n.md", "read")}
+
+
+def test_each_call_in_a_pipeline_is_explained() -> None:
+    enriched = with_hub(event(1, "a", "all/hub news | all/hub check a.lean | head -3"))
+    assert declared(enriched, "1") == {STATE, ("file://a/workspace/a.lean", "read")}
+    assert opaque_reasons(enriched) == {}
+
+
+def test_a_call_that_the_profile_does_not_explain_keeps_the_event_opaque() -> None:
+    enriched = with_hub(event(1, "a", "all/hub frobnicate notes/x.lean"))
+    assert declared(enriched, "1") == set()
+    assert opaque_reasons(enriched) == {"1": ["undeclared-command:hub:frobnicate"]}
+
+
+def test_one_explained_call_and_one_that_is_not() -> None:
+    enriched = with_hub(event(1, "a", "all/hub check a.lean; all/hub check --fast b.lean"))
+    assert declared(enriched, "1") == {STATE, ("file://a/workspace/a.lean", "read")}
+    assert opaque_reasons(enriched) == {"1": ["undeclared-option:hub:check:--fast"]}
+
+
+def test_calls_with_the_same_reason_give_it_one_time() -> None:
+    enriched = with_hub(event(1, "a", "all/hub frobnicate 1; all/hub frobnicate 2; all/hub other"))
+    assert opaque_reasons(enriched) == {
+        "1": ["undeclared-command:hub:frobnicate", "undeclared-command:hub:other"]
+    }
+
+
+def test_the_calls_of_find_exec_have_unknown_words() -> None:
+    enriched = with_hub(event(1, "a", "find notes -name '*.lean' -exec all/hub check {} \\;"))
+    assert declared(enriched, "1") == set()
+    assert opaque_reasons(enriched) == {"1": ["undeclared-call:hub:unknown-words"]}
+
+
+def test_xargs_gives_one_call_without_the_paths_and_one_with_unknown_words() -> None:
+    enriched = with_hub(event(1, "a", "find notes -type f | xargs all/hub check"))
+    assert declared(enriched, "1") == {STATE}
+    assert opaque_reasons(enriched) == {"1": ["undeclared-call:hub:unknown-words"]}
+
+
+def test_a_quoted_unknown_word_is_fine_as_an_option_value_that_no_effect_uses() -> None:
+    enriched = with_hub(event(1, "a", 'all/hub idea title --needs "$(cat n.txt)"'))
+    assert declared(enriched, "1") == {STATE}
+    # The analysis still reports that it does not know the word.
+    assert opaque_reasons(enriched) == {"1": ["unresolved:$(cat n.txt)"]}
+
+
+def test_a_quoted_unknown_word_as_a_positional_is_not_explained() -> None:
+    enriched = with_hub(event(1, "a", 'all/hub idea "$(cat n.txt)"'))
+    assert declared(enriched, "1") == set()
+    assert opaque_reasons(enriched) == {
+        "1": ["unknown-argument:hub:idea", "unresolved:$(cat n.txt)"]
+    }
+
+
+def test_an_unquoted_unknown_word_makes_the_number_of_words_unknown() -> None:
+    enriched = with_hub(event(1, "a", "all/hub check $FILE"))
+    assert declared(enriched, "1") == set()
+    assert opaque_reasons(enriched) == {
+        "1": ["undeclared-call:hub:unknown-words", "unresolved:$FILE"]
+    }
+
+
+def test_a_relative_argument_in_an_unknown_directory_is_not_explained() -> None:
+    enriched = with_hub(event(1, "a", 'cd "$DIR"; /workspace/all/hub check x.lean'))
+    assert declared(enriched, "1") == set()
+    assert opaque_reasons(enriched) == {"1": ["unresolved:$DIR", "unresolved-argument:hub:check"]}
+
+
+def test_a_program_that_the_command_names_with_a_pattern_gets_no_profile() -> None:
+    enriched = with_hub(event(1, "a", "*/hub news"))
+    assert declared(enriched, "1") == set()
+    assert opaque_reasons(enriched) == {"1": ["exec:/workspace/*/hub"]}
+
+
+def test_a_changed_program_with_commands_gives_no_declared_effect() -> None:
+    enriched = with_hub(event(1, "a", "echo x > all/hub"), event(2, "a", "all/hub news"))
+    assert declared(enriched, "2") == set()
+    assert opaque_reasons(enriched) == {"2": ["exec-modified:/workspace/all/hub"]}
+
+
+def test_a_changed_dependency_is_reported_after_the_calls_that_are_not_explained() -> None:
+    enriched = with_hub(
+        event(1, "a", "echo x > all/.tools/t.py"),
+        event(2, "a", "all/hub news; all/hub frobnicate"),
+    )
+    assert declared(enriched, "2") == {STATE}
+    assert opaque_reasons(enriched) == {
+        "2": [
+            "undeclared-command:hub:frobnicate",
+            "exec-depends-on-changed:/workspace/all/.tools/t.py",
+        ]
+    }

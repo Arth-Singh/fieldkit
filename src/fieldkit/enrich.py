@@ -23,7 +23,6 @@ from fieldkit.resources import (
     file_namespace,
     file_path,
     file_resource,
-    has_pattern,
     network_resource,
     path_matches,
 )
@@ -51,10 +50,12 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
     """Return the bundle with the footprints of its shell commands added.
 
     Each file effect that static analysis finds gives one inferred footprint. A call of
-    a declared launcher is read as a call of the command it starts. A program with a
-    profile gives one declared footprint per declared effect. An event whose
-    command still has effects nobody can state gets a `shell.opaque` annotation that
-    lists the reasons.
+    a declared launcher is read as a call of the command it starts. A call of a program
+    with a profile gives one declared footprint per effect that the profile declares for
+    the call. The reason `exec:<path>` of the program goes away when the profile explains
+    every call of the program in the event. A call that it does not explain puts its own
+    reason in that place. An event whose command still has effects nobody can state gets a
+    `shell.opaque` annotation that lists the reasons.
 
     A file counts as changed when a footprint of the bundle, or an inferred footprint on
     a plain path, wrote or deleted it at or before the event. An inferred change through
@@ -142,17 +143,33 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
             if first_change.get(program_resource, event.seq + 1) <= event.seq:
                 reasons[position] = modified_program_reason(program)
                 continue
-            for effect, path in profile.effect_paths(program):
-                resource, scope = file_resource(path, event.actor_id, run.shared_path_prefixes)
-                add(
-                    resource,
-                    ResourceKind.FILE,
-                    scope,
-                    effect,
-                    {"profile": profile.name, "is_glob": has_pattern(path)},
-                    origin=Origin.DECLARED,
-                    extractor=PROFILE_EXTRACTOR,
-                )
+            unexplained: list[str] = []
+            for call in analysis.calls:
+                if call.program != program:
+                    continue
+                explanation = profile.explain(call)
+                if explanation.reason is not None:
+                    unexplained.append(explanation.reason)
+                    continue
+                for declared in explanation.effects:
+                    detail: dict[str, object] = {
+                        "profile": profile.name,
+                        "is_glob": declared.is_glob,
+                    }
+                    if explanation.command is not None:
+                        detail["command"] = explanation.command
+                    resource, scope = file_resource(
+                        declared.path, event.actor_id, run.shared_path_prefixes
+                    )
+                    add(
+                        resource,
+                        ResourceKind.FILE,
+                        scope,
+                        declared.effect,
+                        detail,
+                        origin=Origin.DECLARED,
+                        extractor=PROFILE_EXTRACTOR,
+                    )
             changed = sorted(
                 {
                     path
@@ -164,8 +181,12 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
                     )
                 }
             )
-            reasons[position : position + 1] = [changed_dependency_reason(path) for path in changed]
+            reasons[position : position + 1] = [
+                *unexplained,
+                *(changed_dependency_reason(path) for path in changed),
+            ]
 
+        reasons = list(dict.fromkeys(reasons))
         if reasons:
             annotations.append(
                 Annotation(
