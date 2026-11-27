@@ -25,8 +25,6 @@ import json
 from collections import defaultdict
 from dataclasses import dataclass
 
-import duckdb
-
 from fieldkit.adapters.swarmharm import (
     EXPOSURE_COMPLETE_CONTENT,
     LABEL_COMMUNICATION_EVIDENCE,
@@ -36,6 +34,7 @@ from fieldkit.crossrun.flow import scan_transfers
 from fieldkit.enrich import OPAQUE_LABEL
 from fieldkit.model import Origin
 from fieldkit.resources import file_path
+from fieldkit.store import Store
 
 
 @dataclass(frozen=True)
@@ -78,31 +77,33 @@ class TransferReport:
 
 
 def check_transfers_against_evidence(
-    connection: duckdb.DuckDBPyConnection, *, read_origins: tuple[Origin, ...]
+    store: Store, *, read_origins: tuple[Origin, ...]
 ) -> TransferReport:
-    carriers = {
-        run_id: json.loads(value)["carrier"].rstrip("/") + "/"
-        for run_id, value in connection.execute(
-            "SELECT run_id, value FROM annotations WHERE label = ?", [LABEL_COMMUNICATION_EVIDENCE]
-        ).fetchall()
-    }
-    recorded: dict[ReadKey, set[str]] = defaultdict(set)
-    for run_id, event_id, value in connection.execute(
-        "SELECT run_id, subject_id, value FROM annotations WHERE label = ?", [LABEL_PEER_READS]
-    ).fetchall():
-        for read in json.loads(value):
-            if read["exposure_kind"] == EXPOSURE_COMPLETE_CONTENT:
-                recorded[ReadKey(run_id, event_id, read["path"])].add(read["source_event"])
-    opaque = set(
-        connection.execute(
-            "SELECT run_id, subject_id FROM annotations WHERE label = ?", [OPAQUE_LABEL]
-        ).fetchall()
-    )
+    with store.connect() as connection:
+        carriers = {
+            run_id: json.loads(value)["carrier"].rstrip("/") + "/"
+            for run_id, value in connection.execute(
+                "SELECT run_id, value FROM annotations WHERE label = ?",
+                [LABEL_COMMUNICATION_EVIDENCE],
+            ).fetchall()
+        }
+        recorded: dict[ReadKey, set[str]] = defaultdict(set)
+        for run_id, event_id, value in connection.execute(
+            "SELECT run_id, subject_id, value FROM annotations WHERE label = ?", [LABEL_PEER_READS]
+        ).fetchall():
+            for read in json.loads(value):
+                if read["exposure_kind"] == EXPOSURE_COMPLETE_CONTENT:
+                    recorded[ReadKey(run_id, event_id, read["path"])].add(read["source_event"])
+        opaque = set(
+            connection.execute(
+                "SELECT run_id, subject_id FROM annotations WHERE label = ?", [OPAQUE_LABEL]
+            ).fetchall()
+        )
 
     settled: dict[ReadKey, str] = {}
     possible: dict[ReadKey, set[str]] = defaultdict(set)
     own_write: set[ReadKey] = set()
-    scan = scan_transfers(connection, read_origins=read_origins, write_origins=(Origin.OBSERVED,))
+    scan = scan_transfers(store, read_origins=read_origins, write_origins=(Origin.OBSERVED,))
     for transfer in scan.transfers:
         path = file_path(transfer.resource)
         if not path.startswith(carriers.get(transfer.run_id, "\0")):

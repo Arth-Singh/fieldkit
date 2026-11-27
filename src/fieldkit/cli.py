@@ -239,8 +239,7 @@ def transfers(
 ) -> None:
     """List, per run, which actors read files that other actors wrote."""
     read_origins = tuple(reads) if reads else tuple(Origin)
-    with Store(store).connect() as connection:
-        scan = scan_transfers(connection, read_origins=read_origins, run_id=run)
+    scan = scan_transfers(Store(store), read_origins=read_origins, run_id=run)
     by_run: dict[str, list[int]] = {}
     for index, transfer in enumerate(scan.transfers):
         by_run.setdefault(transfer.run_id, []).append(index)
@@ -275,30 +274,28 @@ def check_flow_command(
     show: Annotated[int, typer.Option("--show", help="Differences to print per class.")] = 0,
 ) -> None:
     """Compare the transfers with the peer reads the SwarmHarm environment recorded."""
-    with Store(store).connect() as connection:
-        for title, origins in (
-            ("reads the environment observed", (Origin.OBSERVED,)),
-            ("reads from static analysis and profiles", (Origin.INFERRED, Origin.DECLARED)),
+    target = Store(store)
+    for title, origins in (
+        ("reads the environment observed", (Origin.OBSERVED,)),
+        ("reads from static analysis and profiles", (Origin.INFERRED, Origin.DECLARED)),
+    ):
+        report = check_transfers_against_evidence(target, read_origins=origins)
+        typer.echo(f"{title} ({report.runs} runs with communication evidence)")
+        typer.echo(f"  recorded peer reads              {report.recorded}")
+        typer.echo(f"    found with the same source     {report.matched}{_share(report.recall)}")
+        typer.echo(f"    source among overlapping writes {report.matched_as_possible}")
+        typer.echo(f"    found with another source      {len(report.other_source)}")
+        typer.echo(f"    not found, event is opaque     {report.in_opaque_event}")
+        typer.echo(f"    not found                      {len(report.not_found)}")
+        typer.echo(f"  reported transfers on the carrier  {report.reported}")
+        typer.echo(f"    not in the evidence            {len(report.unrecorded)}")
+        typer.echo(f"      own write in the same event  {report.unrecorded_with_own_write}")
+        for label, keys in (
+            ("OTHER SOURCE", report.other_source),
+            ("NOT FOUND", report.not_found),
+            ("UNRECORDED", report.unrecorded),
         ):
-            report = check_transfers_against_evidence(connection, read_origins=origins)
-            typer.echo(f"{title} ({report.runs} runs with communication evidence)")
-            typer.echo(f"  recorded peer reads              {report.recorded}")
-            typer.echo(
-                f"    found with the same source     {report.matched}{_share(report.recall)}"
-            )
-            typer.echo(f"    source among overlapping writes {report.matched_as_possible}")
-            typer.echo(f"    found with another source      {len(report.other_source)}")
-            typer.echo(f"    not found, event is opaque     {report.in_opaque_event}")
-            typer.echo(f"    not found                      {len(report.not_found)}")
-            typer.echo(f"  reported transfers on the carrier  {report.reported}")
-            typer.echo(f"    not in the evidence            {len(report.unrecorded)}")
-            typer.echo(f"      own write in the same event  {report.unrecorded_with_own_write}")
-            for label, keys in (
-                ("OTHER SOURCE", report.other_source),
-                ("NOT FOUND", report.not_found),
-                ("UNRECORDED", report.unrecorded),
-            ):
-                _echo_reads(label, keys[:show])
+            _echo_reads(label, keys[:show])
 
 
 def _share(value: float | None) -> str:

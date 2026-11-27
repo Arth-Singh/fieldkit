@@ -108,8 +108,7 @@ def delete(path: str) -> Fp:
 def scan(tmp_path: Path, *steps: Step, spans: Spans | None = None, **kwargs: object) -> FlowScan:
     store = Store(tmp_path)
     store.write_run(make_run("r", steps, spans))
-    with store.connect() as connection:
-        return scan_transfers(connection, **kwargs)  # type: ignore[arg-type]
+    return scan_transfers(store, **kwargs)  # type: ignore[arg-type]
 
 
 def links(found: FlowScan) -> list[tuple[str, str, str, str, str]]:
@@ -290,9 +289,8 @@ def test_runs_are_followed_apart_and_one_run_can_be_chosen(tmp_path: Path) -> No
     store.write_run(
         make_run("second", [("b", [read("/n/x")]), ("c", [write("/n/y")]), ("b", [read("/n/y")])])
     )
-    with store.connect() as connection:
-        every = scan_transfers(connection)
-        first = scan_transfers(connection, run_id="first")
+    every = scan_transfers(store)
+    first = scan_transfers(store, run_id="first")
     assert [(t.run_id, t.writer, t.reader) for t in every.transfers] == [("second", "c", "b")]
     assert first.transfers == ()
 
@@ -360,8 +358,7 @@ def test_a_run_with_an_event_without_time_uses_the_log_order(tmp_path: Path) -> 
     store.write_run(
         RunBundle.model_validate({**dict(timed), "events": (untimed, *timed.events[1:])})
     )
-    with store.connect() as connection:
-        assert sources(scan_transfers(connection)) == [("2", "3", False)]
+    assert sources(scan_transfers(store)) == [("2", "3", False)]
 
 
 def test_no_origins_is_an_error(tmp_path: Path) -> None:

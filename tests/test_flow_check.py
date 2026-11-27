@@ -60,8 +60,7 @@ def report(tmp_path: Path, *bundles: RunBundle, origins: tuple[Origin, ...]) -> 
     store = Store(tmp_path)
     for bundle in bundles:
         store.write_run(bundle)
-    with store.connect() as connection:
-        return check_transfers_against_evidence(connection, read_origins=origins)
+    return check_transfers_against_evidence(store, read_origins=origins)
 
 
 def inferred(path: str, effect: Effect = Effect.READ) -> Fp:
