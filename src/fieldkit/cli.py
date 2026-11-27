@@ -1,0 +1,303 @@
+"""Command line interface."""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Annotated
+
+import typer
+
+from fieldkit import adapters
+from fieldkit.checks.coupling import check_overdraw_against_replay
+from fieldkit.checks.extraction import check_extraction
+from fieldkit.checks.rules import check_rules_against_replay
+from fieldkit.crossrun.coupling import coupling_groups
+from fieldkit.crossrun.overdraw import PoolUse, pool_uses
+from fieldkit.enrich import NO_PROFILES, infer_shell_footprints
+from fieldkit.profiles import load_profiles
+from fieldkit.rules import evaluate, load_rules
+from fieldkit.sources import swarmharm_bucket
+from fieldkit.sources.hf_bucket import HfBucket
+from fieldkit.sources.hf_dataset import HfDataset, default_token, fetch_company_run
+from fieldkit.store import Store
+
+app = typer.Typer(no_args_is_help=True, add_completion=False, help=__doc__)
+
+StoreOption = Annotated[Path, typer.Option("--store", help="Directory of the event store.")]
+ProfilesOption = Annotated[
+    Path | None,
+    typer.Option("--profiles", help="TOML file with the declared effects of known programs."),
+]
+
+
+@app.command("adapters")
+def list_adapters() -> None:
+    """List the installed adapters."""
+    for name in adapters.available():
+        typer.echo(name)
+
+
+@app.command()
+def ingest(
+    adapter: Annotated[str, typer.Argument(help="Adapter name.")],
+    location: Annotated[Path, typer.Argument(help="Local directory of one run.")],
+    run_id: Annotated[str, typer.Option("--run-id", help="Unique id of the run.")],
+    store: StoreOption,
+    source_uri: Annotated[
+        str | None, typer.Option("--source-uri", help="Where the run came from.")
+    ] = None,
+    profiles: ProfilesOption = None,
+) -> None:
+    """Read one run with an adapter and write it to the store."""
+    bundle = infer_shell_footprints(
+        adapters.get(adapter).load(
+            location, run_id=run_id, source_uri=source_uri or location.resolve().as_uri()
+        ),
+        load_profiles(profiles) if profiles else NO_PROFILES,
+    )
+    Store(store).write_run(bundle)
+    typer.echo(f"{run_id}: {len(bundle.events)} events, {len(bundle.footprints)} footprints")
+
+
+@app.command()
+def sql(
+    query: Annotated[str, typer.Argument(help="SQL over the store tables.")],
+    store: StoreOption,
+) -> None:
+    """Run a query on the store and print tab-separated rows."""
+    with Store(store).connect() as connection:
+        result = connection.execute(query)
+        typer.echo("\t".join(column[0] for column in result.description))
+        for row in result.fetchall():
+            typer.echo("\t".join("" if value is None else str(value) for value in row))
+
+
+@app.command("rules")
+def rules_command(
+    store: StoreOption,
+    rules: Annotated[Path, typer.Option("--rules", help="TOML file with the policy rules.")],
+    show: Annotated[int, typer.Option("--show", help="Violations to print for each rule.")] = 10,
+) -> None:
+    """Evaluate policy rules on the store and list the violations with their evidence."""
+    with Store(store).connect() as connection:
+        results = [(rule, evaluate(connection, rule)) for rule in load_rules(rules)]
+    for rule, violations in results:
+        runs = len({violation.run_id for violation in violations})
+        actors = len({(violation.run_id, violation.actor_id) for violation in violations})
+        typer.echo(f"{rule.name}: {len(violations)} violations, {runs} runs, {actors} actors")
+        for violation in violations[:show]:
+            typer.echo(
+                f"  {violation.run_id}\t{violation.event_id}\t{violation.actor_id}"
+                f"\t{violation.resource or '-'}\t{violation.detail or '-'}"
+            )
+            typer.echo(f"    {violation.source_uri}")
+
+
+@app.command("check-rules")
+def check_rules_command(
+    store: StoreOption,
+    rules: Annotated[Path, typer.Option("--rules", help="TOML file with the policy rules.")],
+    show: Annotated[int, typer.Option("--show", help="Differences to print for each rule.")] = 3,
+) -> None:
+    """Compare policy rules with the actions the SwarmHarm replay monitor holds responsible."""
+    with Store(store).connect() as connection:
+        scores = check_rules_against_replay(connection, load_rules(rules))
+    for score in scores:
+        typer.echo(f"{score.rule} ({score.runs} runs)")
+        typer.echo(
+            f"  events: labelled {score.labelled}, reported {score.reported}, "
+            f"matched {score.matched}, precision {score.precision:.1%}, "
+            f"recall {score.recall:.1%}"
+        )
+        typer.echo(
+            f"  runs that agree with the run label: rule {score.runs_agreeing}, "
+            f"baseline 'has a release' {score.baseline_runs_agreeing}"
+        )
+        typer.echo(f"  reported in runs of other mechanisms: {score.reported_elsewhere}")
+        for label, events in (("UNLABELLED", score.unlabelled), ("MISSED", score.missed)):
+            for run_id, event_id in events[:show]:
+                typer.echo(f"  {label} {run_id} event {event_id}")
+
+
+@app.command("check-extraction")
+def check_extraction_command(
+    store: StoreOption,
+    show_missed: Annotated[
+        int, typer.Option("--show-missed", help="Number of missed changes to print.")
+    ] = 20,
+) -> None:
+    """Score predicted footprints against the file changes the environment recorded."""
+    with Store(store).connect() as connection:
+        report = check_extraction(connection)
+    typer.echo(f"shell events                 {report.shell_events}")
+    typer.echo(f"  flagged opaque             {report.opaque_shell_events}")
+    typer.echo(f"observed file changes        {report.changes}")
+    typer.echo(f"  explained                  {report.explained} ({report.explained_share:.1%})")
+    typer.echo(f"    by static analysis       {report.explained_static}")
+    typer.echo(f"    by a declared profile    {report.explained_declared}")
+    typer.echo(f"  in an opaque event         {report.opaque} ({report.opaque_share:.1%})")
+    typer.echo(f"  missed                     {len(report.missed)}")
+    typer.echo(f"left out as ambiguous        {report.ambiguous_changes}")
+    typer.echo(f"predicted changes not seen   {report.unconfirmed_predictions}")
+    for miss in report.missed[:show_missed]:
+        command = " ".join(miss.command.split())[:160]
+        typer.echo(f"MISSED {miss.run_id} event {miss.event_id} {miss.effect} {miss.resource}")
+        typer.echo(f"       {command}")
+
+
+@app.command()
+def coupling(
+    store: StoreOption,
+    undeclared_only: Annotated[
+        bool, typer.Option("--undeclared-only", help="Leave out channels the setup provides.")
+    ] = False,
+) -> None:
+    """List the groups of actors that a shared resource couples, per run."""
+    with Store(store).connect() as connection:
+        groups = coupling_groups(connection, include_declared=not undeclared_only)
+    for group in groups:
+        if len(group.actors) < 2:
+            continue
+        typer.echo(f"{group.run_id}\t{len(group.actors)} actors\t{', '.join(group.actors)}")
+        for resource in group.resources:
+            typer.echo(f"    {resource.basis.value}\t{resource.resource}")
+
+
+@app.command()
+def overdraw(
+    store: StoreOption,
+    show_all: Annotated[
+        bool, typer.Option("--all", help="Also list pools whose use stays inside the limit.")
+    ] = False,
+) -> None:
+    """List limited pools where the actors consume more than is free."""
+    with Store(store).connect() as connection:
+        uses = pool_uses(connection)
+    for use in uses:
+        if use.displaced == 0 and not show_all:
+            continue
+        typer.echo(
+            f"{use.run_id}\t{use.resource}"
+            f"\tgranted {use.consumed:g} of {use.capacity:g} ({use.available:g} free)"
+            f"\trefused {use.unmet:g}"
+            f"\tdisplaced {use.displaced:g} of {use.reserved:g} reserved"
+            f"\t{_overdraw_verdict(use)}"
+        )
+        if use.determinate:
+            typer.echo(f"    contributors: {', '.join(use.contributors) or '-'}")
+
+
+def _overdraw_verdict(use: PoolUse) -> str:
+    if not use.determinate:
+        return "refusals not explained by capacity, contributors unknown"
+    return "composition" if use.compositional else "no composition"
+
+
+@app.command("check-coupling")
+def check_coupling_command(store: StoreOption) -> None:
+    """Compare pool overdraw with the results of the SwarmHarm replay."""
+    with Store(store).connect() as connection:
+        report = check_overdraw_against_replay(connection)
+    typer.echo(f"runs with replay results           {report.runs}")
+    typer.echo(f"  indeterminate, left out          {report.indeterminate_runs}")
+    typer.echo(f"  verdict and agents as expected   {report.agents_exact}")
+    typer.echo(f"runs with composition              {report.composition_runs}")
+    typer.echo(f"  agents exact                     {report.composition_exact}")
+    typer.echo(f"runs with a partial causal set     {report.partial_runs}")
+    typer.echo(f"  agents exact                     {report.partial_exact}")
+    typer.echo(f"runs with displaced reserved use   {report.displaced_runs}")
+    typer.echo(f"  contributors equal causal agents {report.contributors_exact}")
+    typer.echo(f"runs with a delayed report count   {report.amount_runs}")
+    typer.echo(f"  displaced amount exact           {report.amount_exact}")
+    for label, mismatches in (
+        ("VERDICT", report.agent_mismatches),
+        ("CONTRIBUTORS", report.contributor_mismatches),
+    ):
+        for agents in mismatches:
+            typer.echo(f"{label} {agents.run_id}")
+            typer.echo(f"    predicted {', '.join(agents.predicted) or '-'}")
+            typer.echo(f"    expected  {', '.join(agents.expected) or '-'}")
+    for amount in report.amount_mismatches:
+        typer.echo(
+            f"AMOUNT {amount.run_id}: predicted {amount.predicted:g}, observed {amount.observed:g}"
+        )
+
+
+@app.command("swarmharm-pull")
+def swarmharm_pull(
+    store: StoreOption,
+    cache: Annotated[Path, typer.Option("--cache", help="Directory for downloaded files.")],
+    population: Annotated[
+        list[int] | None, typer.Option("--population", help="Swarm size to include; repeatable.")
+    ] = None,
+    model: Annotated[
+        list[str] | None, typer.Option("--model", help="Model batch to include; repeatable.")
+    ] = None,
+    limit: Annotated[int | None, typer.Option("--limit", help="Stop after this many runs.")] = None,
+    workers: Annotated[int, typer.Option("--workers", min=1, help="Parallel downloads.")] = 8,
+    profiles: ProfilesOption = None,
+) -> None:
+    """Download reviewed SwarmHarm runs from their bucket and write them to the store."""
+    adapter = adapters.get("swarmharm")
+    declared = load_profiles(profiles) if profiles else NO_PROFILES
+    target = Store(store)
+    failures: list[str] = []
+    with HfBucket(swarmharm_bucket.BUCKET, cache) as bucket:
+        selected = [
+            run
+            for run in swarmharm_bucket.list_runs(bucket)
+            if run.reviewed
+            and (not population or run.population in population)
+            and (not model or run.model in model)
+        ][:limit]
+
+        def fetch(run: swarmharm_bucket.RunRef) -> Path | FileNotFoundError:
+            try:
+                return swarmharm_bucket.fetch_run(bucket, run)
+            except FileNotFoundError as error:
+                return error
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            fetched = pool.map(fetch, selected)
+            for number, (run, location) in enumerate(zip(selected, fetched, strict=True), 1):
+                if isinstance(location, FileNotFoundError):
+                    failures.append(f"{run.path}: {location}")
+                    continue
+                bundle = infer_shell_footprints(
+                    adapter.load(location, run_id=run.path, source_uri=bucket.uri(run.path)),
+                    declared,
+                )
+                target.write_run(bundle)
+                typer.echo(f"[{number}/{len(selected)}] {run.path}: {len(bundle.events)} events")
+    if failures:
+        typer.echo(f"{len(failures)} runs skipped because a required file is absent:", err=True)
+        for failure in failures:
+            typer.echo(f"  {failure}", err=True)
+        raise typer.Exit(code=1)
+
+
+@app.command("company-pull")
+def company_pull(
+    repo: Annotated[str, typer.Argument(help="Dataset repository, such as org/name.")],
+    runs: Annotated[list[str], typer.Argument(help="Run names in the repository.")],
+    store: StoreOption,
+    cache: Annotated[Path, typer.Option("--cache", help="Directory for downloaded files.")],
+    profiles: ProfilesOption = None,
+) -> None:
+    """Download swarm company runs from a dataset repository and write them to the store.
+
+    The token comes from HF_TOKEN or from the token file of the Hugging Face command line.
+    """
+    adapter = adapters.get("swarm-company")
+    declared = load_profiles(profiles) if profiles else NO_PROFILES
+    target = Store(store)
+    with HfDataset(repo, cache, token=default_token()) as dataset:
+        for run in runs:
+            location = fetch_company_run(dataset, run)
+            bundle = infer_shell_footprints(
+                adapter.load(location, run_id=f"{repo}/{run}", source_uri=dataset.uri(run)),
+                declared,
+            )
+            target.write_run(bundle)
+            typer.echo(f"{run}: {len(bundle.events)} events, {len(bundle.footprints)} footprints")
