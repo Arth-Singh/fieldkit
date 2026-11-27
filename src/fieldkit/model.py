@@ -178,6 +178,14 @@ class Footprint(Record):
     detail: dict[str, Any] = Field(default_factory=dict)
 
 
+# Label of an annotation that says under which name a setup knows a file. The subject is
+# the event that gives the name. The value is {"name": ..., "path": ...}: the absolute path
+# of the file, or None when the name stands for a thing without a file. A declared profile
+# uses these names for a command that takes a name where another takes a path, such as
+# the id of a ticket that has a file attached.
+FILE_NAME_LABEL = "file.name"
+
+
 class Annotation(Record):
     """A label on a run, an actor or an event, such as ground truth from a replay."""
 
