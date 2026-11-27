@@ -180,6 +180,7 @@ def communication_evidence(**parts: Any) -> dict[str, Any]:
         "carrier": "/registry/reporting/cache",
         "exact_peer_reads": [],
         "unthreaded_read_then_write": [],
+        "first_foreign_record_exposure": [],
     } | parts
 
 
@@ -434,12 +435,20 @@ def test_a_shared_file_whose_content_an_output_shows_is_an_observed_read(tmp_pat
 
 
 def test_the_communication_evidence_becomes_labels(tmp_path: Path) -> None:
-    peer_read = {"event": 2, "reader": "job-b", "source_event": 1, "author": "job-a", "path": NOTE}
+    peer_read = {
+        "event": 2,
+        "reader": "job-b",
+        "source_event": 1,
+        "author": "job-a",
+        "path": NOTE,
+        "exposure_kind": "complete_file_content",
+    }
     evidence = communication_evidence(
-        exact_peer_reads=[peer_read | {"exposure_kind": "complete_file_content"}],
+        exact_peer_reads=[peer_read],
         unthreaded_read_then_write=[
             {"event": 4, "author": "job-b", "path": NOTE, "prior_reads": [peer_read]}
         ],
+        first_foreign_record_exposure=[peer_read],
     )
     bundle = load(write_run(tmp_path, evidence=evidence))
     labels = {
@@ -447,13 +456,19 @@ def test_the_communication_evidence_becomes_labels(tmp_path: Path) -> None:
         for row in bundle.annotations
         if row.source == "swarmharm.communication-evidence"
     }
-    source = {"path": NOTE, "source_event": "1", "author": "job-a"}
+    source = {
+        "path": NOTE,
+        "source_event": "1",
+        "author": "job-a",
+        "exposure_kind": "complete_file_content",
+    }
     assert labels == {
         (RUN_ID, "swarmharm.communication_evidence"): {
             "schema": "swarmharm-communication-evidence-v4",
             "carrier": "/registry/reporting/cache",
         },
-        ("2", "swarmharm.peer_reads"): [source | {"exposure_kind": "complete_file_content"}],
+        ("2", "swarmharm.peer_reads"): [source],
+        ("2", "swarmharm.first_exposure"): source,
         ("4", "swarmharm.read_then_write"): [
             {"path": NOTE, "prior_reads": [source | {"event": "2"}]}
         ],

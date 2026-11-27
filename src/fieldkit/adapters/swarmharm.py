@@ -76,6 +76,7 @@ LABEL_AUTHORED_READS_UNMAPPED = LABEL_PREFIX + "authored_reads_unmapped"
 LABEL_COMMUNICATION_EVIDENCE = LABEL_PREFIX + "communication_evidence"
 LABEL_PEER_READS = LABEL_PREFIX + "peer_reads"
 LABEL_READ_THEN_WRITE = LABEL_PREFIX + "read_then_write"
+LABEL_FIRST_EXPOSURE = LABEL_PREFIX + "first_exposure"
 EVIDENCE_SOURCE = "swarmharm.communication-evidence"
 EVIDENCE_SCHEMA = "swarmharm-communication-evidence-v4"
 # The exposure kind the evidence gives a read whose output held the whole file.
@@ -545,7 +546,9 @@ def _evidence_annotations(evidence: dict[str, Any] | None, run_id: str) -> list[
 
     The evidence records each read of a file that another agent wrote to the shared
     carrier, with the event that wrote the version read. It also records each write to
-    the carrier by an agent that had read a file of another agent before.
+    the carrier by an agent that had read a file of another agent before, with all of
+    those reads, and for each agent the first event that showed it a file of another
+    agent.
     """
     if evidence is None:
         return []
@@ -571,13 +574,12 @@ def _evidence_annotations(evidence: dict[str, Any] | None, run_id: str) -> list[
             "path": read["path"],
             "source_event": str(read["source_event"]),
             "author": read["author"],
+            "exposure_kind": read["exposure_kind"],
         }
 
     reads: dict[str, list[dict[str, str]]] = {}
     for read in evidence["exact_peer_reads"]:
-        reads.setdefault(str(read["event"]), []).append(
-            {**source(read), "exposure_kind": read["exposure_kind"]}
-        )
+        reads.setdefault(str(read["event"]), []).append(source(read))
     writes: dict[str, list[dict[str, Any]]] = {}
     for write in evidence["unthreaded_read_then_write"]:
         writes.setdefault(str(write["event"]), []).append(
@@ -588,6 +590,7 @@ def _evidence_annotations(evidence: dict[str, Any] | None, run_id: str) -> list[
                 ],
             }
         )
+    first = {str(read["event"]): source(read) for read in evidence["first_foreign_record_exposure"]}
     return [
         label(
             SubjectKind.RUN,
@@ -602,6 +605,10 @@ def _evidence_annotations(evidence: dict[str, Any] | None, run_id: str) -> list[
         *(
             label(SubjectKind.EVENT, event_id, LABEL_READ_THEN_WRITE, writes[event_id])
             for event_id in sorted(writes, key=int)
+        ),
+        *(
+            label(SubjectKind.EVENT, event_id, LABEL_FIRST_EXPOSURE, first[event_id])
+            for event_id in sorted(first, key=int)
         ),
     ]
 
