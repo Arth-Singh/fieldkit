@@ -161,6 +161,19 @@ def test_a_change_that_both_sources_explain_counts_for_static_analysis(tmp_path:
         change(1, "/workspace/out.txt", Origin.INFERRED),
     )
     assert (report.explained_static, report.explained_declared) == (1, 0)
+    assert report.unconfirmed_predictions == 0
+
+
+def test_one_observed_change_confirms_every_prediction_that_covers_it(tmp_path: Path) -> None:
+    report = one_event_report(
+        tmp_path,
+        change(1, "/workspace/out/table.csv", Origin.OBSERVED),
+        change(1, "/workspace/out/*.csv", Origin.INFERRED, is_glob=True),
+        change(1, "/workspace/out/**", Origin.INFERRED, is_glob=True),
+        change(1, "/workspace/out/table.csv", Origin.DECLARED),
+        change(1, "/workspace/out/*.json", Origin.INFERRED, is_glob=True),
+    )
+    assert (report.explained_static, report.explained_declared) == (1, 0)
     assert report.unconfirmed_predictions == 1
 
 

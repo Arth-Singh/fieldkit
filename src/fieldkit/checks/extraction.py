@@ -41,7 +41,11 @@ class MissedChange:
 
 @dataclass(frozen=True)
 class ExtractionReport:
-    """`unconfirmed_predictions` are predicted changes with no observed change."""
+    """`unconfirmed_predictions` are predicted changes with no observed change.
+
+    A predicted change is confirmed when it covers an observed change of its event that
+    is not left out as ambiguous. One observed change can confirm several predictions.
+    """
 
     shell_events: int
     opaque_shell_events: int
@@ -115,7 +119,6 @@ def check_extraction(connection: duckdb.DuckDBPyConnection) -> ExtractionReport:
           AND outcome = '{Outcome.APPLIED.value}'
           AND resource_kind = '{ResourceKind.FILE.value}' AND scope = '{Scope.PRIVATE.value}'
           AND effect IN {CHANGE_EFFECTS}
-        ORDER BY run_id, event_id, origin = '{Origin.DECLARED.value}'
         """
     ).fetchall()
     for run_id, event_id, effect, resource, detail, origin in predicted_rows:
@@ -138,18 +141,16 @@ def check_extraction(connection: duckdb.DuckDBPyConnection) -> ExtractionReport:
             ambiguous += 1
             continue
         path = file_path(resource)
-        match = next(
-            (
-                prediction
-                for prediction in predicted.get((run_id, event_id, effect), [])
-                if prediction.covers(path)
-            ),
-            None,
-        )
-        if match is not None:
-            explained_declared += match.declared
-            explained_static += not match.declared
-            confirmed.add((run_id, event_id, effect, match))
+        covering = [
+            prediction
+            for prediction in predicted.get((run_id, event_id, effect), [])
+            if prediction.covers(path)
+        ]
+        if covering:
+            is_declared_only = all(prediction.declared for prediction in covering)
+            explained_declared += is_declared_only
+            explained_static += not is_declared_only
+            confirmed.update((run_id, event_id, effect, prediction) for prediction in covering)
         elif is_opaque:
             opaque += 1
         else:

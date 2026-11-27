@@ -302,9 +302,9 @@ replay result (4, 8, 16 and 32 agents).
     lead below.
   - Limits: the profile was written by the same person who saw this data, for one
     program with one version. Read effects cannot be checked, because the environment
-    records no reads. 9,474 predicted changes have no observed change: 7,267 inferred
+    records no reads. 9,444 predicted changes have no observed change: 7,271 inferred
     writes go to `/tmp`, which the file snapshots do not cover, and a declared delete is
-    recorded for every build although a build deletes only on failure.
+    recorded for every build (1,222) although a build deletes only on failure.
 
   Command: `fieldkit swarmharm-pull --profiles profiles/swarmharm.toml`, then
   `fieldkit check-extraction --store data/store`.
@@ -657,6 +657,12 @@ Limits of this result, in order of weight:
   the read log of the hub as ground truth. Check V7 and `fieldkit check-hub-reads` added.
   The tools `sw` and `py` of the company setup are declared from their source; opaque
   shell events fell from 80.7% to 23.5%.
+- 2026-11-28: defect in check V1 fixed. The count of predicted changes with no observed
+  change depended on the order in which the store returned rows: six runs on the same
+  store gave 9,474 to 9,488. One observed change confirmed only the first prediction that
+  covered it. It now confirms every prediction that covers it, and the count is 9,444 in
+  each run. No other number of V1 changed (22,645 explained, 631 in opaque events, 0
+  missed).
 
 ## 12. Sources
 
