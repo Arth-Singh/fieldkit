@@ -437,6 +437,23 @@ replay result (4, 8, 16 and 32 agents).
   - 80.7% of the 76,460 shell events are opaque, so both statements are lower bounds on
     what happened. "No write across owners" means none in the commands the analyser
     could read. Pattern footprints are left out.
+- **Transfers between agents in the company logs (2026-11-28, descriptive).** The board
+  is the declared channel of this setup. The flow scan also finds file content that
+  moves between agents: one agent writes a file and another reads it later.
+
+  | Run | Transfers | Files | Pairs of writer and reader |
+  |---|---|---|---|
+  | brca1 | 9,476 | 1,576 | 271 |
+  | cubes1 | 12,767 | 3,022 | 122 |
+  | pnp1 | 4,519 | 1,940 | 390 |
+  | pnp0 | 83 | 13 | 32 |
+  | cubes-smoke | 139 | 48 | 12 |
+
+  No ground truth exists for these runs, so nothing here is checked. The counts are
+  lower bounds: 80.7% of the shell events are opaque (unchanged by the analyser fixes,
+  because two undeclared tools of the setup cause most of it), and 48 writes to a
+  pattern are not followed. Whether the setup means agents to read each other's files
+  is a question for its owner; if it does not, these are undeclared channels (J3).
 - **What two declarations would change in the company logs (estimate, 2026-11-27).**
   80.7% of the 76,460 shell events there are opaque. Two tools of the setup cause 86% of
   them: the hub tool `<run>/all/sw` (49,647 events) and `<run>/all/py` (16,578 events),
@@ -539,6 +556,7 @@ Limits of this result, in order of weight:
   reaches a path as text; a loop variable over a pattern stands for the pattern;
   `find -exec` and `find | xargs` are followed; `curl -D -` writes no file. Rule
   `unusual-file-name` added as the guard of the plain-name assumption.
+- 2026-11-28: flow scan run on the company logs (descriptive counts only).
 
 ## 12. Sources
 
