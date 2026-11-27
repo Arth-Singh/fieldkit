@@ -557,6 +557,15 @@ Limits of this result, in order of weight:
   `find -exec` and `find | xargs` are followed; `curl -D -` writes no file. Rule
   `unusual-file-name` added as the guard of the plain-name assumption.
 - 2026-11-28: flow scan run on the company logs (descriptive counts only).
+- 2026-11-28: the transfer scan of the flow module now runs in a Rust core (`crates/`,
+  built with maturin as `fieldkit._core`). It reads the Parquet files itself, on all
+  cores. On 25 copies of the SwarmHarm store (10.2 million footprints) it takes 1.1 s and
+  1.1 GB; the Python scan took 21.9 s and 10.4 GB. The Python scan stays in the tests as
+  the reference, and the tests compare the two on random runs. Two choices of the scan
+  no longer depend on the order of the rows: an event that reads and runs a file is
+  reported as a read, and an event that writes and deletes a file leaves the file in
+  place. On the SwarmHarm store this changes the `concurrent` flag of 2 transfers and
+  no number of V5.
 
 ## 12. Sources
 

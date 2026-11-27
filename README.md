@@ -19,6 +19,11 @@ uv sync --extra dev          # or: pip install -e ".[dev]"
 
 Python 3.11 or later. The store is Parquet files read through DuckDB; there is no server.
 
+An install from source builds the Rust core (see [below](#the-rust-core)) with
+[maturin](https://www.maturin.rs). It needs a Rust toolchain, 1.88 or later, with `cargo`
+on the `PATH`, and a C compiler. A prebuilt wheel needs neither: `uv build --wheel` makes
+one for the platform it runs on, for Python 3.11 and later.
+
 ## First run, on public data
 
 SwarmHarm publishes multi-agent runs with replay ground truth in a public Hugging Face
@@ -74,6 +79,32 @@ Two fields keep a finding honest:
   reported as not settled).
 - **Checks** (`fieldkit.checks`): each module is scored against ground truth.
 
+## The Rust core
+
+The analysis runs in DuckDB where a query can express it: coupling, overdraw and the
+policy rules. The transfer scan of the flow module is a loop over the footprints of each
+run, and that loop is in Rust.
+
+- `crates/fieldkit-core`: a library without a Python dependency. It holds the path
+  pattern matcher and the transfer scan. The scan reads the `events` and `footprints`
+  files of the store itself, one row group at a time and on all cores, and follows a run
+  as soon as all its rows are read.
+- `crates/fieldkit-py`: the PyO3 bindings, built as the extension module
+  `fieldkit._core`. `fieldkit.crossrun.flow` is the typed interface to it.
+
+`tests/reference_flow.py` is a second implementation of the scan, in Python. The tests
+compare the two on random runs, field by field.
+
+On 25 copies of the public store (13,175 runs, 10.2 million footprints, 15 cores), with
+the result as Python records:
+
+| Layout of the store | Rust core | Python reference |
+|---|---|---|
+| One file per table | 1.1 s, 1.1 GB | 21.9 s, 10.4 GB |
+| One file per run (26,350 files) | 1.7 s, 0.7 GB | 23.1 s, 10.4 GB |
+
+`uv sync` builds the core again when a Rust source changes.
+
 ## Validation so far
 
 On the 527 reviewed SwarmHarm runs (public data). The numbers are produced by
@@ -124,4 +155,8 @@ errors.
 uv run ruff check src tests && uv run ruff format --check src tests
 uv run mypy src
 uv run pytest
+
+cargo fmt --check && cargo clippy --all-targets -- -D warnings
+cargo test
+cargo run --release --example scan_transfers -- data/store    # time the scan without Python
 ```
