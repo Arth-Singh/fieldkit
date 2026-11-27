@@ -1,0 +1,179 @@
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from fieldkit.model import (
+    Actor,
+    ActorKind,
+    Annotation,
+    Effect,
+    Event,
+    EventKind,
+    Footprint,
+    Origin,
+    ResourceKind,
+    Run,
+    RunBundle,
+    Scope,
+    SubjectKind,
+)
+from fieldkit.store import Store
+
+RUN_ID = "suite/model/n2/case-1"
+
+
+def make_bundle(run_id: str = RUN_ID, *, write_path: str = "/shared/board.txt") -> RunBundle:
+    return RunBundle(
+        run=Run(
+            run_id=run_id,
+            adapter="test",
+            source_uri="memory://case-1",
+            started_at=datetime(2026, 11, 27, 12, 0, tzinfo=UTC),
+            shared_path_prefixes=("/shared/",),
+            attributes={"population": 2},
+        ),
+        actors=(
+            Actor(run_id=run_id, actor_id="a", kind=ActorKind.AGENT, model="m"),
+            Actor(
+                run_id=run_id,
+                actor_id="b",
+                kind=ActorKind.AGENT,
+                parent_actor_id="a",
+                owned_path_prefixes=("/work/b/",),
+            ),
+        ),
+        events=(
+            Event(
+                run_id=run_id,
+                event_id="1",
+                seq=1,
+                ts=datetime(2026, 11, 27, 12, 0, 1, tzinfo=UTC),
+                actor_id="a",
+                kind=EventKind.TOOL_CALL,
+                operation="bash",
+                arguments={"command": f"echo hi > {write_path}"},
+                command=f"echo hi > {write_path}",
+                status=0,
+                source_uri="memory://case-1#1",
+            ),
+            Event(
+                run_id=run_id,
+                event_id="2",
+                seq=2,
+                actor_id="b",
+                kind=EventKind.TOOL_CALL,
+                operation="bash",
+                arguments={"command": f"cat {write_path}"},
+                ts_error_s=12.5,
+                source_uri="memory://case-1#2",
+            ),
+        ),
+        footprints=(
+            Footprint(
+                run_id=run_id,
+                event_id="1",
+                seq=1,
+                actor_id="a",
+                resource=f"file://shared{write_path}",
+                resource_kind=ResourceKind.FILE,
+                scope=Scope.SHARED,
+                effect=Effect.WRITE,
+                origin=Origin.OBSERVED,
+                extractor="test",
+            ),
+        ),
+        annotations=(
+            Annotation(
+                run_id=run_id,
+                subject_kind=SubjectKind.RUN,
+                subject_id=run_id,
+                label="mechanism_observed",
+                value=True,
+                source="test",
+            ),
+        ),
+    )
+
+
+def test_round_trip_keeps_values_and_types(tmp_path: Path) -> None:
+    store = Store(tmp_path)
+    store.write_run(make_bundle())
+
+    with store.connect() as connection:
+        event = connection.execute(
+            "SELECT seq, ts, actor_id, arguments->>'command', status "
+            "FROM events WHERE event_id = '1'"
+        ).fetchone()
+        footprint = connection.execute(
+            "SELECT resource, effect, origin, confidence, quantity FROM footprints"
+        ).fetchone()
+        parent = connection.execute(
+            "SELECT parent_actor_id, owned_path_prefixes FROM actors WHERE actor_id = 'b'"
+        ).fetchone()
+        time_errors = connection.execute("SELECT ts_error_s FROM events ORDER BY seq").fetchall()
+        missing_ts = connection.execute("SELECT ts FROM events WHERE event_id = '2'").fetchone()
+        run = connection.execute("SELECT shared_path_prefixes, attributes FROM runs").fetchone()
+        commands = connection.execute("SELECT command FROM events ORDER BY seq").fetchall()
+
+    assert event is not None
+    assert event[0] == 1
+    assert event[1] == datetime(2026, 11, 27, 12, 0, 1, tzinfo=UTC)
+    assert event[2:] == ("a", "echo hi > /shared/board.txt", 0)
+    assert footprint == ("file://shared/shared/board.txt", "write", "observed", 1.0, None)
+    assert parent == ("a", ["/work/b/"])
+    assert time_errors == [(0.0,), (12.5,)]
+    assert missing_ts == (None,)
+    assert run == (["/shared/"], '{"population": 2}')
+    assert commands == [("echo hi > /shared/board.txt",), (None,)]
+    assert store.run_ids() == [RUN_ID]
+
+
+def test_writing_a_run_again_replaces_it(tmp_path: Path) -> None:
+    store = Store(tmp_path)
+    store.write_run(make_bundle())
+    store.write_run(make_bundle(write_path="/shared/other.txt"))
+    store.write_run(make_bundle("suite/model/n2/case-2"))
+
+    with store.connect() as connection:
+        resources = connection.execute(
+            "SELECT run_id, resource FROM footprints ORDER BY run_id"
+        ).fetchall()
+
+    assert resources == [
+        (RUN_ID, "file://shared/shared/other.txt"),
+        ("suite/model/n2/case-2", "file://shared/shared/board.txt"),
+    ]
+
+
+def test_empty_store_has_queryable_tables(tmp_path: Path) -> None:
+    store = Store(tmp_path)
+    with store.connect() as connection:
+        count = connection.execute("SELECT count(*) FROM footprints").fetchone()
+    assert count == (0,)
+    assert store.run_ids() == []
+
+
+def test_bundle_rejects_footprint_for_unknown_event() -> None:
+    bundle = make_bundle()
+    orphan = bundle.footprints[0].model_copy(update={"event_id": "99"})
+    with pytest.raises(ValidationError, match="unknown event '99'"):
+        RunBundle(
+            run=bundle.run,
+            actors=bundle.actors,
+            events=bundle.events,
+            footprints=(orphan,),
+        )
+
+
+def test_bundle_rejects_record_from_another_run() -> None:
+    bundle = make_bundle()
+    foreign = bundle.events[0].model_copy(update={"run_id": "other"})
+    with pytest.raises(ValidationError, match="expected 'suite/model/n2/case-1'"):
+        RunBundle(run=bundle.run, actors=bundle.actors, events=(foreign, bundle.events[1]))
+
+
+def test_naive_timestamp_is_rejected() -> None:
+    with pytest.raises(ValidationError):
+        Run(run_id="r", adapter="test", source_uri="memory://r", started_at=datetime(2026, 1, 1))
