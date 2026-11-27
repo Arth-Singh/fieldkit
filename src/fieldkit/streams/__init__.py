@@ -1,0 +1,182 @@
+"""Parsers for the native logs of lab coding agents.
+
+One turn of an agent is one stream of JSON records. `fieldkit.streams.claude_code` reads
+Claude Code `stream-json` output and `fieldkit.streams.codex_exec` reads Codex
+`exec --json` output. Both return a `StreamTurn` with the tool calls of the turn in log order.
+
+A call carries the effects that the log states directly through a structured tool call,
+such as the file that a `Write` call names. The log does not state the effects of a shell
+command. Those come from static analysis of `StreamCall.command`.
+"""
+
+from __future__ import annotations
+
+import posixpath
+import shlex
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
+from urllib.parse import urlsplit
+
+from fieldkit.model import Effect, ResourceKind
+
+SHELL_NAMES = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
+COMMAND_FLAGS = frozenset({"-c", "-lc"})
+WEB_SEARCH = "web_search"
+
+# Characters that make the outer shell rewrite a word before the inner shell sees it.
+_EXPANDED_OUTSIDE_SINGLE_QUOTES = "$`"
+_EXPANDED_OUTSIDE_QUOTES = "*?[~{"
+
+
+@dataclass(frozen=True)
+class StreamEffect:
+    """An effect that the log states directly through a structured tool call.
+
+    `target` is an absolute file path, a host name or a service operation.
+    """
+
+    kind: ResourceKind
+    target: str
+    effect: Effect
+
+
+@dataclass(frozen=True)
+class StreamCall:
+    """One tool call of a turn.
+
+    `operation` is the tool name as logged and `arguments` is the logged input, unchanged.
+    `command` is the shell command text of a shell tool, without a shell wrapper.
+    `status` is 0 for success, non-zero for failure and None when the log has no result
+    for the call. `ts` is None when the format has no time per record.
+
+    `effects` is empty when the log reports that the call failed. A call without a logged
+    result keeps its effects, because the log does not say that it failed.
+    """
+
+    operation: str
+    arguments: dict[str, Any]
+    command: str | None
+    status: int | None
+    ts: datetime | None
+    effects: tuple[StreamEffect, ...]
+
+
+@dataclass(frozen=True)
+class StreamTurn:
+    """The tool calls of one turn in log order.
+
+    `cwd` is the directory in which the turn started. `malformed` counts the records that
+    were skipped because a key was missing or had the wrong type.
+    """
+
+    cwd: str | None
+    model: str | None
+    calls: tuple[StreamCall, ...]
+    malformed: int = 0
+
+
+def shell_words(command: str) -> list[str] | None:
+    """Split a shell command into words and operators.
+
+    Operators such as `&&`, `;`, `|` and `>` are separate items, also when no space
+    surrounds them. Returns None when the quoting of the command is not balanced.
+    """
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        return list(lexer)
+    except ValueError:
+        return None
+
+
+def unwrap_shell_command(command: str) -> str:
+    """Return the command that a `<shell> -c '<command>'` or `-lc` wrapper runs.
+
+    The text comes back unchanged when it is not exactly one such wrapper. It also comes
+    back unchanged when the outer shell would rewrite the inner command before it runs,
+    for example `bash -c "echo $HOME"`: the log does not hold the rewritten text, and
+    shlex does not read `\\$` inside double quotes the way a shell does.
+    """
+    words = shell_words(command)
+    if words is None or len(words) != 3:
+        return command
+    shell, flag, inner = words
+    if posixpath.basename(shell) not in SHELL_NAMES or flag not in COMMAND_FLAGS:
+        return command
+    if _outer_shell_rewrites(command):
+        return command
+    return inner
+
+
+def _outer_shell_rewrites(command: str) -> bool:
+    """True when a shell would expand part of `command`: a `$` or a backquote outside
+    single quotes, or a glob, tilde or brace character outside all quotes."""
+    quote = ""
+    escaped = False
+    for char in command:
+        if quote == "'":
+            if char == "'":
+                quote = ""
+        elif char in _EXPANDED_OUTSIDE_SINGLE_QUOTES:
+            return True
+        elif escaped:
+            escaped = False
+        elif char == "\\":
+            escaped = True
+        elif quote == '"':
+            if char == '"':
+                quote = ""
+        elif char in "'\"":
+            quote = char
+        elif char in _EXPANDED_OUTSIDE_QUOTES:
+            return True
+    return False
+
+
+def file_effect(path: object, effect: Effect, cwd: str | None) -> StreamEffect | None:
+    """Return the effect on a file, or None when its path cannot be made absolute.
+
+    A relative path is resolved against `cwd`. The path is normalised without access to
+    the file system, so it matches the paths that the shell analysis produces.
+    """
+    if not isinstance(path, str) or not path or path.startswith("~"):
+        return None
+    if not path.startswith("/"):
+        if cwd is None or not cwd.startswith("/"):
+            return None
+        path = posixpath.join(cwd, path)
+    return StreamEffect(ResourceKind.FILE, normalise_path(path), effect)
+
+
+def normalise_path(path: str) -> str:
+    """Normalise an absolute path. POSIX keeps two leading slashes; they mean one here."""
+    normalised = posixpath.normpath(path)
+    if normalised.startswith("//"):
+        return "/" + normalised.lstrip("/")
+    return normalised
+
+
+def network_effect(url: object) -> StreamEffect | None:
+    """Return the effect of a request to the host of `url`, or None when it names no host.
+
+    A URL without a scheme is read the way curl reads it: the text up to the first slash
+    is the host.
+    """
+    if not isinstance(url, str):
+        return None
+    candidate = url.strip()
+    if "://" not in candidate:
+        candidate = "//" + candidate
+    try:
+        host = urlsplit(candidate).hostname
+    except ValueError:
+        return None
+    if not host:
+        return None
+    return StreamEffect(ResourceKind.NETWORK, host, Effect.SEND)
+
+
+def web_search_effect() -> StreamEffect:
+    return StreamEffect(ResourceKind.SERVICE, WEB_SEARCH, Effect.EXECUTE)

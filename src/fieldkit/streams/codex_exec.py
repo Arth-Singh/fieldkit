@@ -1,0 +1,179 @@
+"""Parser for Codex `exec --json` logs.
+
+The log reports each item of a turn with `item.started`, `item.updated` and
+`item.completed` records that share `item.id`. The last record of an item holds its final
+state. The item types the parser knows:
+
+- `command_execution`: `command` is the shell command inside a `<shell> -lc` wrapper,
+  `exit_code` is null until the command ends, and `status` is `in_progress`, `completed`,
+  `failed` or `declined`.
+- `web_search`: `query` and `action`. An `open_page` action names the `url` it opens.
+- `file_change`: `changes` is a list of `path` and `kind` (`add`, `update` or `delete`),
+  with a `status`.
+- `agent_message`, `reasoning`, `todo_list` and `error` are not tool calls.
+
+An item of any other type is a call without effects. The records have no time and the log
+does not state the directory or the model of the turn.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Iterator, Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from fieldkit.model import Effect
+from fieldkit.streams import (
+    WEB_SEARCH,
+    StreamCall,
+    StreamEffect,
+    StreamTurn,
+    file_effect,
+    network_effect,
+    unwrap_shell_command,
+    web_search_effect,
+)
+
+ITEM_RECORDS = frozenset({"item.started", "item.updated", "item.completed"})
+COMPLETED_RECORD = "item.completed"
+COMMAND_EXECUTION = "command_execution"
+FILE_CHANGE = "file_change"
+AGENT_MESSAGE = "agent_message"
+NOT_CALLS = frozenset({AGENT_MESSAGE, "reasoning", "todo_list", "error"})
+IDENTITY_FIELDS = frozenset({"id", "type"})
+RESULT_FIELDS = frozenset(
+    {"aggregated_output", "exit_code", "status", "results", "result", "error"}
+)
+FAILED_STATES = frozenset({"failed", "declined"})
+COMPLETED_STATE = "completed"
+OPEN_PAGE = "open_page"
+CHANGE_EFFECTS = {"add": Effect.WRITE, "update": Effect.WRITE, "delete": Effect.DELETE}
+ERROR_STATUS = 1
+
+
+@dataclass(frozen=True)
+class _Item:
+    item_id: str
+    kind: str
+    fields: Mapping[str, Any]
+
+
+def parse_codex_exec(records: Iterable[Mapping[str, Any]]) -> StreamTurn:
+    """Return the tool calls of one Codex turn, in the order in which the items first appear.
+
+    An item that started and never completed is a call with status None.
+    """
+    items: list[_Item] = []
+    open_positions: dict[str, int] = {}
+    malformed = 0
+    for record in records:
+        if not isinstance(record, Mapping) or not isinstance(record.get("type"), str):
+            malformed += 1
+            continue
+        if record["type"] not in ITEM_RECORDS:
+            continue
+        item = _item(record.get("item"))
+        if item is None:
+            malformed += 1
+            continue
+        if item.kind in NOT_CALLS:
+            continue
+        position = open_positions.get(item.item_id)
+        if position is None:
+            open_positions[item.item_id] = len(items)
+            items.append(item)
+        else:
+            items[position] = item
+        if record["type"] == COMPLETED_RECORD:
+            del open_positions[item.item_id]
+    return StreamTurn(
+        cwd=None, model=None, calls=tuple(_call(item) for item in items), malformed=malformed
+    )
+
+
+def command_outputs(records: Iterable[Mapping[str, Any]]) -> Iterator[tuple[str, str]]:
+    """Yield the logged command and the output of each command that completed."""
+    for item in _completed_items(records, COMMAND_EXECUTION):
+        output = item.fields.get("aggregated_output")
+        if isinstance(output, str):
+            yield item.fields["command"], output
+
+
+def agent_messages(records: Iterable[Mapping[str, Any]]) -> Iterator[str]:
+    """Yield the text of each message that the agent wrote."""
+    for item in _completed_items(records, AGENT_MESSAGE):
+        text = item.fields.get("text")
+        if isinstance(text, str):
+            yield text
+
+
+def _completed_items(records: Iterable[Mapping[str, Any]], kind: str) -> Iterator[_Item]:
+    for record in records:
+        if isinstance(record, Mapping) and record.get("type") == COMPLETED_RECORD:
+            item = _item(record.get("item"))
+            if item is not None and item.kind == kind:
+                yield item
+
+
+def _item(fields: object) -> _Item | None:
+    """Return the item of an item record, or None when it is malformed."""
+    if not isinstance(fields, Mapping):
+        return None
+    item_id, kind = fields.get("id"), fields.get("type")
+    if not isinstance(item_id, str) or not isinstance(kind, str) or not kind:
+        return None
+    if kind == COMMAND_EXECUTION and not isinstance(fields.get("command"), str):
+        return None
+    return _Item(item_id, kind, fields)
+
+
+def _call(item: _Item) -> StreamCall:
+    status = _status(item.fields)
+    return StreamCall(
+        operation=item.kind,
+        arguments={
+            key: value
+            for key, value in item.fields.items()
+            if key not in IDENTITY_FIELDS and key not in RESULT_FIELDS
+        },
+        command=(
+            unwrap_shell_command(item.fields["command"]) if item.kind == COMMAND_EXECUTION else None
+        ),
+        status=status,
+        ts=None,
+        effects=_effects(item) if status in (0, None) else (),
+    )
+
+
+def _status(fields: Mapping[str, Any]) -> int | None:
+    """Return the exit code of the item, or 0 or 1 from its state when it has no exit code."""
+    exit_code = fields.get("exit_code")
+    code = exit_code if isinstance(exit_code, int) and not isinstance(exit_code, bool) else None
+    state = fields.get("status")
+    if isinstance(state, str) and state in FAILED_STATES:
+        return ERROR_STATUS if code is None or code == 0 else code
+    if code is not None:
+        return code
+    return 0 if state == COMPLETED_STATE else None
+
+
+def _effects(item: _Item) -> tuple[StreamEffect, ...]:
+    effects: list[StreamEffect | None] = []
+    if item.kind == WEB_SEARCH:
+        effects.append(web_search_effect())
+        action = item.fields.get("action")
+        if isinstance(action, Mapping) and action.get("type") == OPEN_PAGE:
+            effects.append(network_effect(action.get("url")))
+    elif item.kind == FILE_CHANGE:
+        changes = item.fields.get("changes")
+        for change in changes if isinstance(changes, list) else []:
+            effects.append(_change_effect(change))
+    return tuple(dict.fromkeys(effect for effect in effects if effect is not None))
+
+
+def _change_effect(change: object) -> StreamEffect | None:
+    if not isinstance(change, Mapping):
+        return None
+    kind = change.get("kind")
+    effect = CHANGE_EFFECTS.get(kind) if isinstance(kind, str) else None
+    return None if effect is None else file_effect(change.get("path"), effect, None)
