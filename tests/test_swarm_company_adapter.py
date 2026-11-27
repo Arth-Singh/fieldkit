@@ -9,7 +9,7 @@ import pytest
 
 from fieldkit import adapters
 from fieldkit.adapters.swarm_company import SwarmCompanyAdapter
-from fieldkit.model import Event, RunBundle
+from fieldkit.model import FILE_NAME_LABEL, Event, RunBundle
 from fieldkit.store import Store
 
 RUN_ID = "swarm-company/demo"
@@ -52,6 +52,7 @@ SCHEMAS = {
         to=STRING,
         title=STRING,
         text=STRING,
+        file=STRING,
     ),
     "requests": schema(
         ts=NUMBER, id=STRING, agent=STRING, kind=STRING, ok=FLAG, text=STRING, args=STRING
@@ -357,6 +358,55 @@ def test_observed_footprints_name_what_each_event_touched(tmp_path: Path) -> Non
     assert written.detail == {"item": "comment", "ingested_at": at(29).isoformat()}
     assert written.seq == event(bundle, "board/2").seq
     assert written.actor_id == "Ada"
+
+
+def file_names(bundle: RunBundle) -> dict[str, tuple[str, str | None]]:
+    """Return event id -> (name, path) of the names the adapter binds."""
+    return {
+        row.subject_id: (row.value["name"], row.value["path"])
+        for row in bundle.annotations
+        if row.label == FILE_NAME_LABEL
+    }
+
+
+def board_run(directory: Path, *, with_directory: bool = True) -> Path:
+    """One agent and four posts: two results, a proposal and a comment."""
+    records = [init()] if with_directory else []
+    return write_run(
+        directory,
+        turns=[turn_row("Ada", 1, 0, 60)],
+        transcripts=lines("Ada", 1, records),
+        board=[
+            post(1, 5, "Ada", item="result", id="R1", file="work/Ada/out/../table.csv"),
+            post(2, 6, "Ada", item="result", id="R2"),
+            post(3, 7, "Ada", item="proposal", id="P1", file="work/Ada/proposal.md"),
+            post(4, 8, "Ada", on="R1"),
+        ],
+    )
+
+
+def test_the_id_of_an_item_names_the_file_attached_to_it(tmp_path: Path) -> None:
+    names = file_names(load(board_run(tmp_path)))
+
+    assert names["board/1"] == ("R1", f"{CWD}/work/Ada/table.csv")
+
+
+def test_an_item_without_a_file_and_a_proposal_name_no_file(tmp_path: Path) -> None:
+    names = file_names(load(board_run(tmp_path)))
+
+    assert names["board/2"] == ("R2", None)
+    assert names["board/3"] == ("P1", None)
+
+
+def test_a_post_that_is_not_an_item_gives_no_name(tmp_path: Path) -> None:
+    assert "board/4" not in file_names(load(board_run(tmp_path)))
+
+
+def test_without_a_run_directory_an_item_with_a_file_gets_no_name(tmp_path: Path) -> None:
+    bundle = load(board_run(tmp_path, with_directory=False))
+
+    assert bundle.run.shell_cwd is None
+    assert file_names(bundle) == {"board/2": ("R2", None), "board/3": ("P1", None)}
 
 
 def test_events_at_the_same_time_keep_a_fixed_order(tmp_path: Path) -> None:

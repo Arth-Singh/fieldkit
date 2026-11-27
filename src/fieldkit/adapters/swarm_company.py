@@ -31,6 +31,14 @@ not for all, because some prompts carry no board content. The read is recorded f
 turn start, so it is an upper bound. Reads through the hub tool inside a shell command are
 not in this adapter.
 
+Names. An item on the board has an id, and its author can attach a file to it. The hub tool
+shows an item by its id and prints the attached file with it, so the id is a name of that
+file. Each post of an item gives one `file.name` annotation on the event of the post. A
+declared profile of the hub tool uses these names (see `fieldkit.profiles`). An item
+without a file is bound to no file. So is a proposal: its text is in the post, and the tool
+does not print its file. The path of an attached file is relative to the working directory.
+Without that directory, an item with a file gets no annotation.
+
 Working directory. All agents of a run work in one directory. An agent owns `work/<agent>/`
 below it. The directory is taken from the first source that names one, and only when that
 source names exactly one:
@@ -51,6 +59,7 @@ well as the run directory does.
 from __future__ import annotations
 
 import json
+import posixpath
 import re
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping
@@ -62,8 +71,10 @@ from typing import Any
 import pyarrow.parquet as pq
 
 from fieldkit.model import (
+    FILE_NAME_LABEL,
     Actor,
     ActorKind,
+    Annotation,
     Effect,
     Event,
     EventKind,
@@ -73,6 +84,7 @@ from fieldkit.model import (
     Run,
     RunBundle,
     Scope,
+    SubjectKind,
 )
 from fieldkit.resources import channel_resource, file_resource, network_resource, service_resource
 from fieldkit.streams import (
@@ -90,7 +102,19 @@ TABLES = ("transcripts", "turns", "board", "requests")
 TRANSCRIPT_KEY_COLUMNS = ("agent", "turn")
 TRANSCRIPT_COLUMNS = ("agent", "turn", "seq", "raw")
 TURN_COLUMNS = ("agent", "turn", "ts", "seconds", "seat", "backend", "model", "status")
-BOARD_COLUMNS = ("n", "ts", "posted", "item", "author", "id", "on", "to", "title", "text")
+BOARD_COLUMNS = (
+    "n",
+    "ts",
+    "posted",
+    "item",
+    "author",
+    "id",
+    "on",
+    "to",
+    "title",
+    "text",
+    "file",
+)
 REQUEST_COLUMNS = ("ts", "agent", "kind", "ok", "text", "args")
 POST_ARGUMENTS = ("item", "id", "on", "to", "title", "text")
 BATCH_ROWS = 1024
@@ -109,6 +133,7 @@ BOARD = "board"
 HUB = "hub"
 TURN_START = "turn.start"
 BOARD_POST = "board.post"
+PROPOSAL = "proposal"
 EXTRACTOR_TRANSCRIPTS = "swarm-company.transcripts"
 EXTRACTOR_TURNS = "swarm-company.turns"
 EXTRACTOR_BOARD = "swarm-company.board"
@@ -244,6 +269,7 @@ class SwarmCompanyAdapter:
             actors=(*agents, *others),
             events=tuple(events),
             footprints=tuple(footprints),
+            annotations=tuple(_item_names(paths["board"], run_id, cwd)),
         )
 
 
@@ -567,6 +593,29 @@ def _posts(path: Path) -> Iterator[_Pending]:
                     },
                 ),
             ),
+        )
+
+
+def _item_names(path: Path, run_id: str, cwd: str | None) -> Iterator[Annotation]:
+    """Bind the id of each board item to the file that the hub tool prints with the item."""
+    for row in _rows(path, BOARD_COLUMNS):
+        name = row["id"]
+        if not name:
+            continue
+        file = None if row["item"] == PROPOSAL else row["file"] or None
+        if file is None:
+            target = None
+        elif cwd is None:
+            continue
+        else:
+            target = posixpath.normpath(posixpath.join(cwd, file))
+        yield Annotation(
+            run_id=run_id,
+            subject_kind=SubjectKind.EVENT,
+            subject_id=f"board/{_required(row, 'n', path)}",
+            label=FILE_NAME_LABEL,
+            value={"name": name, "path": target},
+            source=EXTRACTOR_BOARD,
         )
 
 
