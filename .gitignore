@@ -7,3 +7,5 @@ __pycache__/
 .hypothesis/
 data/
 *.log
+.worktrees/
+target/
