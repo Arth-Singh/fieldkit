@@ -3,10 +3,12 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import NamedTuple
 
+import pyarrow.parquet as pq
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from fieldkit import _core
 from fieldkit.crossrun.flow import FlowScan, Transfer, scan_transfers
 from fieldkit.model import (
     Actor,
@@ -364,6 +366,43 @@ def test_a_run_with_an_event_without_time_uses_the_log_order(tmp_path: Path) -> 
 def test_no_origins_is_an_error(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="at least one origin"):
         scan(tmp_path, ("a", [write("/n/x")]), read_origins=())
+
+
+def test_a_store_directory_that_does_not_exist_is_an_error(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError, match="no-store"):
+        scan_transfers(Store(tmp_path / "no-store"))
+
+
+def test_a_store_without_tables_has_no_transfers(tmp_path: Path) -> None:
+    assert scan_transfers(Store(tmp_path)) == FlowScan((), 0)
+
+
+def test_a_table_file_without_a_column_is_an_error_that_names_file_and_column(
+    tmp_path: Path,
+) -> None:
+    store = Store(tmp_path)
+    store.write_run(make_run("r", [("a", [write("/n/x")]), ("b", [read("/n/x")])]))
+    (file,) = (tmp_path / "footprints").glob("*.parquet")
+    pq.write_table(pq.read_table(file).drop_columns(["origin"]), file)
+    expected = f"table 'footprints', file .*{file.name}, column 'origin': .*does not have"
+    with pytest.raises(ValueError, match=expected):
+        scan_transfers(store)
+
+
+def test_a_column_with_a_type_the_core_cannot_cast_is_an_error(tmp_path: Path) -> None:
+    store = Store(tmp_path)
+    store.write_run(make_run("r", [("a", [write("/n/x")]), ("b", [read("/n/x")])]))
+    (file,) = (tmp_path / "events").glob("*.parquet")
+    table = pq.read_table(file)
+    position = table.schema.get_field_index("ts_error_s")
+    pq.write_table(table.set_column(position, "ts_error_s", [["soon"] * len(table)]), file)
+    with pytest.raises(ValueError, match="column 'ts_error_s': the column has type Utf8"):
+        scan_transfers(store)
+
+
+def test_an_origin_that_the_core_does_not_know_is_an_error(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="unknown origin 'guessed'"):
+        _core.scan_transfers(tmp_path, ["guessed"], ["observed"])
 
 
 FILES = ("/n/p", "/n/q")
