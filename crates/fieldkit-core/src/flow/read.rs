@@ -1,10 +1,12 @@
 //! Reading the tables `events` and `footprints` for the transfer scan.
 //!
-//! The unit of work is one row group of one file. A first pass over the footers finds
-//! which runs each row group holds. The second pass decodes the row groups in parallel and
-//! hands every row to its run. A run is followed, and its rows are dropped, as soon as the
-//! last row group that holds one of its rows is read. So the scan holds the runs that are
-//! in progress: with one file per run that is one run for each thread.
+//! The unit of work is one row group of one file. A first pass finds which runs each row
+//! group holds: from the statistics in the footer when they name one run, else from the
+//! column `run_id`. The second pass decodes the row groups in parallel and hands every row
+//! to its run. A run is followed, and its rows are dropped, as soon as the last row group
+//! that holds one of its rows is read. So the scan holds the runs that are in progress.
+//! With one file per run that is one run for each thread. With a file in which every row
+//! group holds rows of every run, it is every run of the file.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
@@ -144,15 +146,15 @@ pub(super) fn scan_runs(
 
 /// List the row groups of a file with the runs they hold.
 fn row_groups_of(table: Table, file: &TableFile) -> Result<Vec<RowGroupOfRuns<'_>>, Error> {
-    let open = file.open(table.columns())?;
-    (0..open.row_groups())
+    let open_file = file.open(table.columns())?;
+    (0..open_file.row_groups())
         .into_par_iter()
         .map(|row_group| {
-            let runs = match open.only_value(row_group, RUN_ID) {
+            let runs = match open_file.only_value(row_group, RUN_ID) {
                 Some(run) => vec![Arc::from(run)],
                 None => {
                     let mut runs: BTreeSet<Arc<str>> = BTreeSet::new();
-                    for batch in open.row_group(row_group, &[RUN_ID])? {
+                    for batch in open_file.row_group(row_group, &[RUN_ID])? {
                         let run_ids = batch?.text(RUN_ID)?;
                         let mut previous = None;
                         for run in run_ids.iter().flatten() {
@@ -212,9 +214,9 @@ fn read_footprints(
     runs: &Runs,
     options: &ScanOptions<'_>,
 ) -> Result<(), Error> {
-    let open = row_group.file.open(&FOOTPRINT_COLUMNS)?;
+    let file = row_group.file.open(&FOOTPRINT_COLUMNS)?;
     let mut cursor = RunCursor::new(row_group, runs, options.run_id);
-    for batch in open.row_group(row_group.row_group, &FOOTPRINT_COLUMNS)? {
+    for batch in file.row_group(row_group.row_group, &FOOTPRINT_COLUMNS)? {
         let batch = batch?;
         let run_ids = batch.text(RUN_ID)?;
         let event_ids = batch.text(EVENT_ID)?;
@@ -292,9 +294,9 @@ fn read_events(
     runs: &Runs,
     options: &ScanOptions<'_>,
 ) -> Result<(), Error> {
-    let open = row_group.file.open(&EVENT_COLUMNS)?;
+    let file = row_group.file.open(&EVENT_COLUMNS)?;
     let mut cursor = RunCursor::new(row_group, runs, options.run_id);
-    for batch in open.row_group(row_group.row_group, &EVENT_COLUMNS)? {
+    for batch in file.row_group(row_group.row_group, &EVENT_COLUMNS)? {
         let batch = batch?;
         let run_ids = batch.text(RUN_ID)?;
         let event_ids = batch.text(EVENT_ID)?;
