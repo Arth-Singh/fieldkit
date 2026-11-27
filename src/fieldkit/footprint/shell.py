@@ -1,0 +1,1854 @@
+"""Static analysis of the file effects of one shell command string.
+
+`analyse` parses a command with tree-sitter-bash, follows the working directory and the
+variables assigned inside the command, and asks the models in `commands` what each command
+does with its arguments. The result has two parts of equal weight: the effects the analysis
+can determine, and an `opaque` list with one reason for everything it cannot determine. An
+empty `opaque` list means the effects are complete under the assumptions below.
+
+Assumptions:
+
+- Every command succeeds, so `cd dir && cmd` and `cd dir; cmd` both run `cmd` in `dir`. The
+  right side of `||` and the bodies of `if`, `case` and loops are treated as conditional:
+  their effects are reported, and a variable or directory they change is unknown afterwards
+  unless every path through the construct agrees on it.
+- Paths are normalised as text. Symbolic links are not followed.
+- Only variables assigned inside the command string are known. A variable from the
+  environment, a positional parameter, `~` and the output of a command substitution are not
+  known, and a path that needs one of them is reported as `unresolved:<text>`.
+- Option tables follow GNU tools.
+- A launcher that the caller declares starts its command with the arguments it receives, and
+  does nothing else.
+
+Conventions:
+
+- Effects are listed in the order the shell performs them: the redirections of a command
+  come before the effects of the command itself.
+- `/dev/null`, `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, `/dev/tty` and `/dev/fd/N` are
+  streams, not files. Effects on them are dropped.
+- A glob is not expanded. It is reported as a pattern with `is_glob` set. A pattern that ends
+  in `/**` stands for the directory in front of it and every path below that directory.
+- `cp a b` and `mv a b` report a write to `b`. When `b` is an existing directory the file
+  lands inside it; the command line does not say which case applies.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import itertools
+import posixpath
+import re
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from enum import Enum
+
+import tree_sitter_bash
+from tree_sitter import Language, Node, Parser
+
+from fieldkit.footprint.commands import (
+    FILE_COMPARISON_OPERATORS,
+    FILE_TEST_OPERATORS,
+    RULE_PROGRAM_ARGUMENT,
+    RULE_TEST_OPERAND,
+    RULE_UNKNOWN_COMMAND_ARGUMENT,
+    SYSTEM_BINARY_DIRECTORIES,
+    Argument,
+    Stdin,
+    StdinKind,
+    escape_glob,
+    find_model,
+    report_path_arguments,
+)
+from fieldkit.footprint.inline_python import (
+    RULE_RUN_PATH,
+    CommandForm,
+    PythonCommand,
+    analyse_python,
+    url_host,
+)
+from fieldkit.model import Effect
+from fieldkit.resources import path_matches
+
+OPAQUE_PARSE_ERROR = "parse-error"
+OPAQUE_NESTING_LIMIT = "nesting-limit"
+OPAQUE_ANALYSIS_LIMIT = "analysis-limit"
+OPAQUE_RECURSION = "unmodelled:recursion"
+
+RULE_REDIRECT_IN = "redirect.in"
+RULE_REDIRECT_OUT = "redirect.out"
+RULE_REDIRECT_APPEND = "redirect.append"
+RULE_DIRECT_EXECUTION = "exec.direct"
+RULE_LAUNCHER = "exec.launcher"
+
+_LANGUAGE = Language(tree_sitter_bash.language())
+
+_IGNORED_PATHS = frozenset({"/dev/null", "/dev/stdin", "/dev/stdout", "/dev/stderr", "/dev/tty"})
+_IGNORED_PREFIX = "/dev/fd/"
+_PROCESS_SUBSTITUTION_PATH = "/dev/fd/63"
+
+# Limits that keep the analysis bounded on hostile input. Reaching one adds an opaque reason.
+_MAX_DEPTH = 50
+_MAX_SHELL_DEPTH = 8
+_MAX_STATEMENTS = 200_000
+_MAX_WORDS = 1024
+_MAX_BRACES = 64
+_MAX_BRACE_WORD_LENGTH = 4096
+_MAX_LOOP_ITEMS = 64
+_MAX_PATTERN_SUBJECT = 4096
+_MAX_REASON_LENGTH = 120
+
+_EXPANSION_TYPES = frozenset(
+    {"simple_expansion", "expansion", "command_substitution", "arithmetic_expansion"}
+)
+# Pattern nodes whose text the grammar does not parse further.
+_RAW_PATTERN_TYPES = frozenset({"regex", "extglob_pattern"})
+_LITERAL_TYPES = frozenset(
+    {"word", "number", "regex", "test_operator", "brace_expression", "extglob_pattern"}
+)
+_OUTPUT_OPERATORS = frozenset({">", ">|", "&>", ">&"})
+_APPEND_OPERATORS = frozenset({">>", "&>>"})
+_DUPLICATION_OPERATORS = frozenset({"<&", ">&"})
+_ASSIGNMENT_OPERATORS = frozenset(
+    {"=", "+=", "-=", "*=", "/=", "%=", "<<=", ">>=", "&=", "|=", "^=", "**="}
+)
+_DEFAULT_OPERATORS = frozenset({":-", "-", ":=", "=", ":+", "+", ":?", "?"})
+_REMOVAL_OPERATORS = frozenset({"#", "##", "%", "%%"})
+_DIRECTORY_COMMANDS = frozenset({"cd", "pushd", "popd"})
+_VARIABLE_COMMANDS = frozenset({"mapfile", "readarray", "getopts", "let"})
+_ARBITRARY_COMMANDS = frozenset({"eval", "source", ".", "command", "builtin", "trap", "exec"})
+_DECLARATION_COMMANDS = frozenset({"export", "declare", "typeset", "local", "readonly", "unset"})
+_STATEMENT_GAP_CONTAINERS = frozenset(
+    {
+        "program",
+        "command",
+        "command_name",
+        "redirected_statement",
+        "pipeline",
+        "list",
+        "subshell",
+        "compound_statement",
+        "if_statement",
+        "elif_clause",
+        "else_clause",
+        "while_statement",
+        "for_statement",
+        "do_group",
+        "case_statement",
+        "case_item",
+        "function_definition",
+        "command_substitution",
+        "process_substitution",
+        "negated_command",
+        "variable_assignments",
+        "declaration_command",
+        "unset_command",
+        "file_redirect",
+        "herestring_redirect",
+    }
+)
+_BRACE_NUMBERS = re.compile(r"(-?\d{1,18})\.\.(-?\d{1,18})(?:\.\.(-?\d{1,18}))?")
+_BRACE_LETTERS = re.compile(r"([A-Za-z])\.\.([A-Za-z])(?:\.\.(-?\d{1,18}))?")
+_EXPANSION_START = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789{(@*#?$!-"
+)
+_ANSI_C_ESCAPES = {
+    "a": "\a",
+    "b": "\b",
+    "e": "\x1b",
+    "E": "\x1b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "v": "\v",
+    "\\": "\\",
+    "'": "'",
+    '"': '"',
+    "?": "?",
+}
+
+
+@dataclass(frozen=True)
+class PathEffect:
+    """One effect on one path.
+
+    `path` is absolute and normalised with `posixpath.normpath`. When `is_glob` is set it is a
+    shell pattern. `rule` is the stable id of the rule that produced the effect.
+    """
+
+    path: str
+    effect: Effect
+    rule: str
+    is_glob: bool = False
+
+
+@dataclass(frozen=True)
+class ShellAnalysis:
+    """The result of `analyse`.
+
+    `effects` are de-duplicated and in first-seen order. `opaque` holds one reason for each
+    thing the analysis could not determine. `hosts` are the network hosts the command contacts.
+    `executed` are the program files the command runs. What a program does is not known, so
+    each one also has the reason `exec_reason(path)` in `opaque`. A declared launcher is not
+    in `executed`: what it does is known, and it has an execute effect with `RULE_LAUNCHER`.
+    """
+
+    effects: tuple[PathEffect, ...]
+    opaque: tuple[str, ...]
+    hosts: tuple[str, ...]
+    executed: tuple[str, ...] = ()
+
+
+def exec_reason(path: str) -> str:
+    """Return the opaque reason for a program file whose effects are not known."""
+    return f"exec:{path}"
+
+
+def has_command_model(name: str) -> bool:
+    """True when the analyser knows what the command with this name does with its arguments."""
+    return find_model(name) is not None
+
+
+def analyse(
+    command: str, *, cwd: str = "/", launchers: Sequence[tuple[str, str]] = ()
+) -> ShellAnalysis:
+    """Analyse one shell command string. Never raises.
+
+    `cwd` is the directory the command starts in. When it is not absolute the start directory
+    is unknown, and every relative path is reported as unresolved.
+
+    `launchers` declares program files that start a known command with the same arguments.
+    Each entry is a pattern for `fieldkit.resources.path_matches` and a command name. The
+    pattern is matched against the absolute, normalised path of the program. A command that
+    names its program by a path that matches is analysed as the command with that name, and
+    the launcher file gets an execute effect. The first entry that matches wins. A command name
+    without a slash is never a launcher, because its path is not known. A command name without
+    a model (see `has_command_model`) gives the reason `unknown-command:<name>`.
+    """
+    analyser = _Analyser(_normalise_directory(cwd), tuple(launchers))
+    try:
+        analyser.run_source(command, Stdin(StdinKind.INHERITED))
+    except RecursionError:
+        analyser.add_opaque(OPAQUE_NESTING_LIMIT)
+    except Exception as error:
+        # The contract is that `analyse` never raises. An unexpected error is not hidden: it
+        # becomes an opaque reason, so the caller knows that the result is incomplete.
+        analyser.add_opaque(f"internal-error:{type(error).__name__}")
+    return analyser.result()
+
+
+# -- words ------------------------------------------------------------------------------------
+
+
+class _Kind(Enum):
+    """How the shell treats one character of a word after quote removal."""
+
+    # Unquoted source text: braces, glob characters and a leading tilde are active.
+    LITERAL = "literal"
+    # Result of an unquoted expansion: field splitting and glob characters are active.
+    EXPANDED = "expanded"
+    # Quoted or escaped text: nothing is active.
+    QUOTED = "quoted"
+
+
+_Char = tuple[str, _Kind]
+
+
+@dataclass
+class _Word:
+    """A word while it is expanded.
+
+    `quoted` is set when the word has a quoted part, because such a word is one field even
+    when it is empty. `unresolved` names the parts whose value is not known.
+    """
+
+    chars: list[_Char] = field(default_factory=list)
+    unresolved: list[str] = field(default_factory=list)
+    quoted: bool = False
+
+    def add(self, text: str, kind: _Kind) -> None:
+        self.chars.extend((char, kind) for char in text)
+
+
+def _brief(text: str) -> str:
+    text = text.strip()
+    if len(text) <= _MAX_REASON_LENGTH:
+        return text
+    return text[:_MAX_REASON_LENGTH] + "..."
+
+
+def _normalise_directory(path: str) -> str | None:
+    if not path.startswith("/"):
+        return None
+    return _normalise(path)
+
+
+def _normalise(path: str) -> str:
+    normalised = posixpath.normpath(path)
+    # POSIX keeps exactly two leading slashes. On Linux they mean the same as one.
+    if normalised.startswith("//"):
+        return "/" + normalised.lstrip("/")
+    return normalised
+
+
+def _is_stream(path: str) -> bool:
+    return path in _IGNORED_PATHS or path.startswith(_IGNORED_PREFIX)
+
+
+def _literal_chars(text: str) -> list[_Char]:
+    """Read unquoted source text: a backslash quotes the next character."""
+    chars: list[_Char] = []
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char == "\\" and index + 1 < len(text):
+            following = text[index + 1]
+            if following != "\n":
+                chars.append((following, _Kind.QUOTED))
+            index += 2
+        else:
+            chars.append((char, _Kind.LITERAL))
+            index += 1
+    return chars
+
+
+def _unescape(text: str, specials: str) -> str:
+    """Remove the backslashes that quote one of `specials`. Backslash-newline disappears."""
+    result: list[str] = []
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char == "\\" and index + 1 < len(text) and text[index + 1] in specials:
+            if text[index + 1] != "\n":
+                result.append(text[index + 1])
+            index += 2
+        else:
+            result.append(char)
+            index += 1
+    return "".join(result)
+
+
+def _code_point(digits: str, base: int) -> str:
+    value = int(digits, base)
+    if value > 0x10FFFF or 0xD800 <= value <= 0xDFFF:
+        return "\ufffd"
+    return chr(value)
+
+
+def _take(text: str, start: int, limit: int, allowed: str) -> str:
+    end = start
+    while end < len(text) and end - start < limit and text[end] in allowed:
+        end += 1
+    return text[start:end]
+
+
+def _decode_ansi_c(text: str) -> str:
+    """Decode the body of a `$'...'` string."""
+    result: list[str] = []
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char != "\\" or index + 1 >= len(text):
+            result.append(char)
+            index += 1
+            continue
+        escape = text[index + 1]
+        index += 2
+        if escape in _ANSI_C_ESCAPES:
+            result.append(_ANSI_C_ESCAPES[escape])
+        elif escape in "01234567":
+            digits = escape + _take(text, index, 2, "01234567")
+            index += len(digits) - 1
+            result.append(chr(int(digits, 8) & 0xFF))
+        elif escape in "xuU":
+            digits = _take(text, index, {"x": 2, "u": 4, "U": 8}[escape], "0123456789abcdefABCDEF")
+            index += len(digits)
+            result.append(_code_point(digits, 16) if digits else f"\\{escape}")
+        elif escape == "c" and index < len(text):
+            result.append(chr(ord(text[index]) & 0x1F))
+            index += 1
+        else:
+            result.append(f"\\{escape}")
+    return "".join(result)
+
+
+def _unparsed_expansion(raw: str, *, commands_only: bool = False) -> str | None:
+    """Return the first expansion left in literal text, with the rest of its line, or None.
+
+    The grammar sometimes leaves a `$name` or `$(...)` of a here-document inside the literal
+    text. Such text does not have a known value. With `commands_only`, only a command
+    substitution counts.
+    """
+    index = 0
+    while index < len(raw):
+        char = raw[index]
+        if char == "\\":
+            index += 2
+            continue
+        following = raw[index + 1 : index + 2]
+        is_command = char == "`" or (char == "$" and following == "(")
+        is_parameter = char == "$" and following in _EXPANSION_START
+        if is_command or (is_parameter and not commands_only):
+            line_end = raw.find("\n", index)
+            return _brief(raw[index:] if line_end < 0 else raw[index:line_end])
+        index += 1
+    return None
+
+
+def _sequence_values(first: int, last: int, step_text: str | None) -> range:
+    """Return the values of a brace sequence, cut off after `_MAX_WORDS + 1` values.
+
+    The extra value lets the caller see that the sequence is too long to enumerate.
+    """
+    step = abs(int(step_text)) if step_text else 1
+    direction = 1 if last >= first else -1
+    values = range(first, last + direction, direction * max(step, 1))
+    return values[: _MAX_WORDS + 1]
+
+
+def _brace_sequence(inner: str) -> list[str] | None:
+    """Return the words of a `{1..5}` or `{a..e}` sequence, or None when it is not one."""
+    numbers = _BRACE_NUMBERS.fullmatch(inner)
+    if numbers is not None:
+        first_text, last_text, step_text = numbers.groups()
+        digits = (first_text.lstrip("-"), last_text.lstrip("-"))
+        is_padded = any(len(text) > 1 and text.startswith("0") for text in digits)
+        width = max(len(first_text), len(last_text)) if is_padded else 0
+        values = _sequence_values(int(first_text), int(last_text), step_text)
+        return [f"{value:0{width}d}" for value in values]
+    letters = _BRACE_LETTERS.fullmatch(inner)
+    if letters is not None:
+        first_letter, last_letter, step_text = letters.groups()
+        values = _sequence_values(ord(first_letter), ord(last_letter), step_text)
+        return [chr(value) for value in values]
+    return None
+
+
+def _find_brace_group(chars: Sequence[_Char]) -> tuple[int, int, list[list[_Char]]] | None:
+    """Find the first brace expansion. Returns (start, end, alternatives)."""
+    for start, (char, kind) in enumerate(chars):
+        if char != "{" or kind is not _Kind.LITERAL:
+            continue
+        depth = 0
+        commas: list[int] = []
+        end = -1
+        for index in range(start, len(chars)):
+            inner_char, inner_kind = chars[index]
+            if inner_kind is not _Kind.LITERAL:
+                continue
+            if inner_char == "{":
+                depth += 1
+            elif inner_char == "}":
+                depth -= 1
+                if depth == 0:
+                    end = index
+                    break
+            elif inner_char == "," and depth == 1:
+                commas.append(index)
+        if end < 0:
+            continue
+        if commas:
+            bounds = [start, *commas, end]
+            alternatives = [
+                list(chars[left + 1 : right]) for left, right in itertools.pairwise(bounds)
+            ]
+            return start, end, alternatives
+        inner = chars[start + 1 : end]
+        if all(inner_kind is _Kind.LITERAL for _, inner_kind in inner):
+            sequence = _brace_sequence("".join(inner_char for inner_char, _ in inner))
+            if sequence is not None:
+                return start, end, [[(c, _Kind.LITERAL) for c in text] for text in sequence]
+    return None
+
+
+def _expand_braces(chars: list[_Char]) -> list[list[_Char]] | None:
+    """Apply brace expansion. Returns None when the result is too large to enumerate."""
+    braces = sum(1 for char, kind in chars if char == "{" and kind is _Kind.LITERAL)
+    if braces == 0:
+        return [chars]
+    if braces > _MAX_BRACES or len(chars) > _MAX_BRACE_WORD_LENGTH:
+        return None
+    results: list[list[_Char]] = []
+    pending = [chars]
+    while pending:
+        current = pending.pop()
+        group = _find_brace_group(current)
+        if group is None:
+            results.append(current)
+            continue
+        start, end, alternatives = group
+        if len(results) + len(pending) + len(alternatives) > _MAX_WORDS:
+            return None
+        for alternative in reversed(alternatives):
+            pending.append([*current[:start], *alternative, *current[end + 1 :]])
+    return results
+
+
+def _split_fields(chars: Sequence[_Char]) -> list[list[_Char]]:
+    """Split a word at the whitespace that came from an unquoted expansion."""
+    fields: list[list[_Char]] = []
+    current: list[_Char] = []
+    for char, kind in chars:
+        if kind is _Kind.EXPANDED and char in " \t\n":
+            if current:
+                fields.append(current)
+                current = []
+        else:
+            current.append((char, kind))
+    if current:
+        fields.append(current)
+    return fields
+
+
+def _has_active_glob(chars: Sequence[_Char]) -> bool:
+    """True when a word has a glob character that the shell treats as one.
+
+    An unquoted `[` is one when a `]` follows with at least one character between them.
+    """
+    last_closing_bracket = max(
+        (index for index, (char, _) in enumerate(chars) if char == "]"), default=-1
+    )
+    for index, (char, kind) in enumerate(chars):
+        if kind is _Kind.QUOTED:
+            continue
+        if char in "*?" or (char == "[" and last_closing_bracket >= index + 2):
+            return True
+    return False
+
+
+def _to_argument(chars: Sequence[_Char], source: str) -> Argument:
+    if not _has_active_glob(chars):
+        return Argument(value="".join(char for char, _ in chars), source=source)
+    pattern = "".join(escape_glob(char) if kind is _Kind.QUOTED else char for char, kind in chars)
+    return Argument(value=pattern, source=source, is_glob=True)
+
+
+def _has_assignment_tilde(chars: Sequence[_Char]) -> bool:
+    """True when an assignment value has a tilde that the shell expands."""
+    for index, (char, kind) in enumerate(chars):
+        if char != "~" or kind is not _Kind.LITERAL:
+            continue
+        if index == 0 or chars[index - 1] == (":", _Kind.LITERAL):
+            return True
+    return False
+
+
+def _remove_pattern(value: str, pattern: str, operator: str) -> str:
+    """Apply `${value#pattern}`, `##`, `%` or `%%`."""
+    cuts = range(len(value) + 1)
+    if operator in {"#", "##"}:
+        for cut in cuts if operator == "#" else reversed(cuts):
+            if fnmatch.fnmatchcase(value[:cut], pattern):
+                return value[cut:]
+        return value
+    for cut in reversed(cuts) if operator == "%" else cuts:
+        if fnmatch.fnmatchcase(value[cut:], pattern):
+            return value[:cut]
+    return value
+
+
+# -- state ------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Function:
+    source: bytes
+    body: Node
+
+
+@dataclass
+class _State:
+    """What the analysis knows at one point of the command.
+
+    `cwd` is None when the directory is unknown. A variable maps to None when it is assigned
+    but its value is unknown. A variable that is not in the map was never assigned in the
+    command, so its value comes from the environment and is unknown as well.
+    """
+
+    cwd: str | None
+    variables: dict[str, str | None] = field(default_factory=dict)
+    exported: set[str] = field(default_factory=set)
+    functions: dict[str, _Function] = field(default_factory=dict)
+
+    def fork(self) -> _State:
+        return _State(
+            cwd=self.cwd,
+            variables=dict(self.variables),
+            exported=set(self.exported),
+            functions=dict(self.functions),
+        )
+
+
+_MISSING = object()
+
+
+def _merge_states(states: Sequence[_State]) -> _State:
+    """Keep what all the given states agree on. Everything else becomes unknown."""
+    first = states[0]
+    merged = _State(cwd=first.cwd if all(state.cwd == first.cwd for state in states) else None)
+    for state in states:
+        merged.exported |= state.exported
+        merged.functions.update(state.functions)
+    names = dict.fromkeys(name for state in states for name in state.variables)
+    for name in names:
+        values = {state.variables.get(name, _MISSING) for state in states}
+        merged.variables[name] = first.variables.get(name) if len(values) == 1 else None
+    return merged
+
+
+@dataclass
+class _Mutations:
+    """What a part of the command can change in the shell state."""
+
+    names: set[str] = field(default_factory=set)
+    all_variables: bool = False
+    directory: bool = False
+
+
+@dataclass
+class _Redirection:
+    """The redirections of one command.
+
+    `arguments` are words that the grammar attaches to a redirection although they belong to
+    the command. `continuation` holds the statements that the grammar nests inside a
+    here-document redirection: the rest of a pipeline or of an `&&` / `||` list.
+    """
+
+    stdin: Stdin | None = None
+    arguments: list[Argument] = field(default_factory=list)
+    continuation: list[tuple[Node, str]] = field(default_factory=list)
+
+
+def _has_dropped_text(data: bytes, root: Node) -> bool:
+    """True when the grammar skipped source text without marking an error.
+
+    The children of a statement cover all of its text except whitespace and line
+    continuations. The one known exception is a lone `-` word, which the grammar drops in
+    front of some redirections and strings. The analyser puts that word back, so it is not
+    counted here.
+    """
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        children = node.children
+        stack.extend(children)
+        if node.type not in _STATEMENT_GAP_CONTAINERS or not children:
+            continue
+        is_root = node.type == "program"
+        cursor = 0 if is_root else node.start_byte
+        for child in children:
+            gap = data[cursor : child.start_byte].replace(b"\\\n", b"").strip()
+            is_restored_dash = gap == b"-" and node.type in {"command", "redirected_statement"}
+            if gap and not is_restored_dash:
+                return True
+            cursor = max(cursor, child.end_byte)
+        end = len(data) if is_root else node.end_byte
+        if data[cursor:end].replace(b"\\\n", b"").strip():
+            return True
+    return False
+
+
+# -- analyser ---------------------------------------------------------------------------------
+
+
+class _Analyser:
+    """Walks the parse tree of a command and collects effects, opaque reasons and hosts."""
+
+    def __init__(self, cwd: str | None, launchers: tuple[tuple[str, str], ...] = ()) -> None:
+        self._launchers = launchers
+        self._effects: dict[PathEffect, None] = {}
+        self._opaque: dict[str, None] = {}
+        self._hosts: dict[str, None] = {}
+        self._executed: dict[str, None] = {}
+        self._state = _State(cwd=cwd)
+        self._source = b""
+        self._depth = 0
+        self._shell_depth = 0
+        self._statements = 0
+        self._active_functions: set[str] = set()
+        self._handlers: dict[str, Callable[[Node, Stdin], None]] = {
+            "command": self._command,
+            "redirected_statement": self._redirected,
+            "pipeline": self._pipeline,
+            "list": self._list,
+            "subshell": self._subshell,
+            "compound_statement": self._compound,
+            "do_group": self._children,
+            "negated_command": self._children,
+            "if_statement": self._if,
+            "while_statement": self._while,
+            "for_statement": self._for,
+            "c_style_for_statement": self._c_style_for,
+            "case_statement": self._case,
+            "function_definition": self._function_definition,
+            "test_command": self._test_command,
+            "variable_assignment": self._assignment,
+            "variable_assignments": self._children,
+            "declaration_command": self._declaration,
+            "unset_command": self._unset,
+            "file_redirect": self._bare_redirect,
+            "herestring_redirect": self._bare_redirect,
+            "heredoc_redirect": self._bare_redirect,
+        }
+
+    def result(self) -> ShellAnalysis:
+        return ShellAnalysis(
+            effects=tuple(self._effects),
+            opaque=tuple(self._opaque),
+            hosts=tuple(self._hosts),
+            executed=tuple(self._executed),
+        )
+
+    # -- recording ----------------------------------------------------------------------
+
+    def add_opaque(self, reason: str) -> None:
+        self._opaque.setdefault(reason)
+
+    def report_unresolved(self, argument: Argument) -> None:
+        if argument.value is None:
+            for text in argument.unresolved or (argument.source,):
+                self.add_opaque(f"unresolved:{_brief(text)}")
+
+    def resolve(self, argument: Argument) -> str | None:
+        """Return the absolute path an argument names, or None after reporting why not."""
+        if argument.value is None:
+            self.report_unresolved(argument)
+            return None
+        if not argument.value:
+            return None
+        path = self._absolute(argument.value)
+        if path is None:
+            self.add_opaque(f"unresolved:{_brief(argument.value)}")
+        return path
+
+    def _absolute(self, value: str) -> str | None:
+        """Return the absolute path that `value` names, or None when the directory is unknown."""
+        if value.startswith("/"):
+            return _normalise(value)
+        if self._state.cwd is None:
+            return None
+        return _normalise(posixpath.join(self._state.cwd, value))
+
+    def record(self, argument: Argument, effect: Effect, rule: str) -> None:
+        path = self.resolve(argument)
+        if path is not None and not _is_stream(path):
+            self._effects.setdefault(PathEffect(path, effect, rule, argument.is_glob))
+
+    def record_execution(self, program: Argument, rule: str) -> None:
+        """Record that a program file runs. What the program does is not known."""
+        path = self.resolve(program)
+        if path is not None:
+            if not _is_stream(path):
+                self._effects.setdefault(PathEffect(path, Effect.EXECUTE, rule, program.is_glob))
+            self._executed.setdefault(path)
+            self.add_opaque(exec_reason(path))
+
+    def record_host(self, url: Argument) -> None:
+        if url.value is None:
+            self.report_unresolved(url)
+            return
+        host = url_host(url.value)
+        if host is None:
+            self.add_opaque(f"unresolved:{_brief(url.value)}")
+        else:
+            self._hosts.setdefault(host)
+
+    def change_directory(self, target: Argument | None) -> None:
+        if target is None:
+            self._state.cwd = None
+        elif target.is_glob:
+            self.add_opaque(f"unresolved:{_brief(target.source)}")
+            self._state.cwd = None
+        elif target.value != "":
+            self._state.cwd = self.resolve(target)
+
+    def forget_variables(self, names: Iterable[str] | None) -> None:
+        for name in self._state.variables if names is None else names:
+            self._state.variables[name] = None
+
+    # -- sources ------------------------------------------------------------------------
+
+    def run_source(self, text: str, stdin: Stdin) -> None:
+        """Parse shell source and analyse it in the current state."""
+        data = text.encode("utf-8", errors="replace")
+        root = Parser(_LANGUAGE).parse(data).root_node
+        saved = self._source
+        self._source = data
+        self._shell_depth += 1
+        try:
+            if root.has_error or _has_dropped_text(data, root):
+                self.add_opaque(OPAQUE_PARSE_ERROR)
+            self._block(root.children, stdin)
+        finally:
+            self._source = saved
+            self._shell_depth -= 1
+
+    def run_shell(
+        self,
+        script: Argument,
+        *,
+        isolated: bool,
+        environment: Mapping[str, str | None],
+        stdin: Stdin,
+    ) -> None:
+        """Analyse a script given as a word: `bash -c`, `eval`, a here-document for `sh`."""
+        if script.value is None:
+            self.report_unresolved(script)
+            if not isolated:
+                self._weaken(_Mutations(all_variables=True, directory=True))
+            return
+        if self._shell_depth >= _MAX_SHELL_DEPTH:
+            self.add_opaque(OPAQUE_NESTING_LIMIT)
+            return
+        if not isolated:
+            self.run_source(script.value, stdin)
+            return
+        saved = self._state
+        self._state = self._child_state(environment)
+        try:
+            self.run_source(script.value, stdin)
+        finally:
+            self._state = saved
+
+    def run_python(self, source: Argument, environment: Mapping[str, str | None]) -> None:
+        if source.value is None:
+            self.report_unresolved(source)
+            return
+        analysis = analyse_python(source.value)
+        for effect in analysis.effects:
+            argument = Argument(value=effect.path, source=effect.path, is_glob=effect.is_glob)
+            self.record(argument, effect.effect, effect.rule)
+        for reason in analysis.opaque:
+            self.add_opaque(reason)
+        for host in analysis.hosts:
+            self._hosts.setdefault(host)
+        for command in analysis.commands:
+            self._run_python_command(command, environment)
+
+    def _run_python_command(
+        self, command: PythonCommand, environment: Mapping[str, str | None]
+    ) -> None:
+        """Analyse a program that inline Python starts, in the state of a child process."""
+        saved = self._state
+        if command.has_unknown_cwd:
+            directory = None
+        elif command.cwd is None:
+            directory = saved.cwd
+        else:
+            directory = self.resolve(Argument.literal(command.cwd))
+        # Without the environment of the interpreter, no variable of the program is known.
+        child = _State(cwd=None)
+        if command.inherits_environment:
+            child = self._child_state(environment)
+        child.cwd = directory
+        self._state = child
+        try:
+            if command.form is CommandForm.SCRIPT:
+                self.record_execution(Argument.literal(command.words[0]), RULE_RUN_PATH)
+            elif self._shell_depth >= _MAX_SHELL_DEPTH:
+                self.add_opaque(OPAQUE_NESTING_LIMIT)
+            elif command.form is CommandForm.SHELL:
+                self.run_source(command.words[0], Stdin(StdinKind.INHERITED))
+            else:
+                self._shell_depth += 1
+                try:
+                    argv = [Argument.literal(word) for word in command.words]
+                    self.dispatch(argv, Stdin(StdinKind.INHERITED), {})
+                finally:
+                    self._shell_depth -= 1
+        finally:
+            self._state = saved
+
+    def _child_state(self, environment: Mapping[str, str | None]) -> _State:
+        """Return the state a child shell starts with: only exported variables are passed on."""
+        variables = {name: self._state.variables.get(name) for name in self._state.exported}
+        variables.update(environment)
+        return _State(cwd=self._state.cwd, variables=variables, exported=set(variables))
+
+    # -- text ---------------------------------------------------------------------------
+
+    def _slice(self, start: int, end: int) -> str:
+        return self._source[start:end].decode("utf-8", errors="replace")
+
+    def _text(self, node: Node) -> str:
+        return self._slice(node.start_byte, node.end_byte)
+
+    # -- statements ---------------------------------------------------------------------
+
+    def _block(self, nodes: Iterable[Node], stdin: Stdin) -> None:
+        for node in nodes:
+            if node.is_named and node.type != "comment":
+                self._statement(node, stdin)
+
+    def _children(self, node: Node, stdin: Stdin) -> None:
+        self._block(node.children, stdin)
+
+    def _statement(self, node: Node, stdin: Stdin) -> None:
+        if node.is_error or node.is_missing:
+            return
+        handler = self._handlers.get(node.type)
+        if handler is None:
+            self.add_opaque(f"unmodelled:{node.type}")
+            return
+        self._statements += 1
+        if self._statements > _MAX_STATEMENTS:
+            self.add_opaque(OPAQUE_ANALYSIS_LIMIT)
+            return
+        if self._depth >= _MAX_DEPTH:
+            self.add_opaque(OPAQUE_NESTING_LIMIT)
+            return
+        self._depth += 1
+        try:
+            handler(node, stdin)
+        finally:
+            self._depth -= 1
+
+    def _run_isolated(self, nodes: Iterable[Node], stdin: Stdin) -> None:
+        """Analyse statements that run in a subshell: their state changes are discarded."""
+        saved = self._state
+        self._state = saved.fork()
+        try:
+            self._block(nodes, stdin)
+        finally:
+            self._state = saved
+
+    def _run_substitutions(self, node: Node) -> None:
+        """Analyse the command and process substitutions at or below `node`.
+
+        This is for a construct whose value the analyser does not compute, such as an
+        arithmetic expression. A command inside it still runs, so it is still analysed.
+        """
+        stack = [node]
+        while stack:
+            current = stack.pop()
+            if current.type in {"command_substitution", "process_substitution"}:
+                self._run_isolated(current.children, Stdin(StdinKind.INHERITED))
+            elif current.type in _RAW_PATTERN_TYPES and not current.children:
+                self._report_unparsed_command(self._text(current))
+            else:
+                stack.extend(reversed(current.children))
+
+    def _report_unparsed_command(self, raw: str) -> None:
+        """Report a command substitution that the grammar left in literal text.
+
+        The command runs, whatever reads the text, and the analyser cannot see it.
+        """
+        missed = _unparsed_expansion(raw, commands_only=True)
+        if missed is not None:
+            self.add_opaque(f"unresolved:{missed}")
+
+    def _branch(self, nodes: Iterable[Node], stdin: Stdin) -> _State:
+        """Analyse statements that may or may not run. Returns the state after them."""
+        saved = self._state
+        self._state = saved.fork()
+        try:
+            self._block(nodes, stdin)
+            return self._state
+        finally:
+            self._state = saved
+
+    def _command(self, node: Node, stdin: Stdin, extra: Sequence[Argument] = ()) -> None:
+        assignments: list[Node] = []
+        redirects: list[Node] = []
+        # Runs of word nodes. Between two runs stands a lone `-` that the grammar dropped.
+        runs: list[list[Node]] = [[]]
+        cursor = node.start_byte
+        for index, child in enumerate(node.children):
+            if self._is_dropped_dash(cursor, child.start_byte):
+                runs.append([])
+            cursor = child.end_byte
+            role = node.field_name_for_child(index)
+            if child.type == "variable_assignment":
+                assignments.append(child)
+            elif role == "name":
+                runs[-1].extend(child.children or [child])
+            elif role == "argument":
+                runs[-1].append(child)
+            elif role == "redirect":
+                redirects.append(child)
+            elif child.is_named and not child.is_error and child.type != "comment":
+                self.add_opaque(f"unmodelled:{child.type}")
+        redirection = self._redirections(redirects)
+        argv = self._arguments(runs[0])
+        for run in runs[1:]:
+            argv.append(Argument.literal("-"))
+            argv.extend(self._arguments(run))
+        argv.extend(redirection.arguments)
+        argv.extend(extra)
+        if not argv:
+            for assignment in assignments:
+                self._assign(assignment)
+            return
+        environment = {
+            name: value
+            for name, value in (self._assignment_parts(assignment) for assignment in assignments)
+            if name is not None
+        }
+        self.dispatch(argv, redirection.stdin or stdin, environment)
+        self._continue(redirection, stdin)
+
+    def dispatch(
+        self, argv: Sequence[Argument], stdin: Stdin, environment: Mapping[str, str | None]
+    ) -> None:
+        """Analyse one command given as its words after expansion."""
+        if not argv:
+            return
+        context = _Context(self, stdin, environment)
+        name, arguments = argv[0], argv[1:]
+        if name.value is None:
+            self.report_unresolved(name)
+            report_path_arguments(context, arguments, RULE_UNKNOWN_COMMAND_ARGUMENT)
+            return
+        if "/" in name.value:
+            launcher = self._find_launcher(name)
+            if launcher is not None:
+                path, command = launcher
+                self._run_launcher(path, command, context, arguments)
+                return
+            directory, base = posixpath.split(name.value)
+            model = find_model(base) if directory in SYSTEM_BINARY_DIRECTORIES else None
+            if model is None:
+                context.execute(name, arguments, RULE_DIRECT_EXECUTION)
+            else:
+                model(context, arguments)
+            return
+        function = self._state.functions.get(name.value)
+        if function is not None:
+            self._call_function(name.value, function, stdin)
+            return
+        self._run_named(name.value, context, arguments)
+
+    def _run_named(self, name: str, context: _Context, arguments: Sequence[Argument]) -> None:
+        """Analyse a command that is known only by its name."""
+        model = find_model(name)
+        if model is None:
+            self.add_opaque(f"unknown-command:{_brief(name)}")
+            report_path_arguments(context, arguments, RULE_UNKNOWN_COMMAND_ARGUMENT)
+        else:
+            model(context, arguments)
+
+    def _find_launcher(self, program: Argument) -> tuple[str, str] | None:
+        """Return the path of a declared launcher and the name of the command it starts."""
+        if not self._launchers or program.value is None or program.is_glob:
+            return None
+        path = self._absolute(program.value)
+        if path is None:
+            return None
+        for pattern, command in self._launchers:
+            if path_matches(pattern, path):
+                return path, command
+        return None
+
+    def _run_launcher(
+        self, path: str, command: str, context: _Context, arguments: Sequence[Argument]
+    ) -> None:
+        """Analyse a launcher: the launcher file runs, then the command it starts.
+
+        The command runs in a process of its own, so it cannot change the state of this shell.
+        """
+        if not _is_stream(path):
+            self._effects.setdefault(PathEffect(path, Effect.EXECUTE, RULE_LAUNCHER))
+        saved = self._state
+        self._state = saved.fork()
+        try:
+            self._run_named(command, context, arguments)
+        finally:
+            self._state = saved
+
+    def _call_function(self, name: str, function: _Function, stdin: Stdin) -> None:
+        if name in self._active_functions:
+            self.add_opaque(OPAQUE_RECURSION)
+            return
+        saved = self._source
+        self._source = function.source
+        self._active_functions.add(name)
+        try:
+            self._statement(function.body, stdin)
+        finally:
+            self._active_functions.discard(name)
+            self._source = saved
+
+    def _redirected(self, node: Node, stdin: Stdin) -> None:
+        body = node.child_by_field_name("body")
+        redirects = node.children_by_field_name("redirect")
+        redirection = self._redirections(redirects)
+        extra = list(redirection.arguments)
+        effective = redirection.stdin or stdin
+        if body is None:
+            pass
+        elif body.type == "command":
+            if redirects and self._is_dropped_dash(body.end_byte, redirects[0].start_byte):
+                extra.insert(0, Argument.literal("-"))
+            self._command(body, effective, extra)
+        elif body.type == "pipeline":
+            self._pipeline(body, stdin, last_stdin=redirection.stdin, last_extra=extra)
+        else:
+            if extra:
+                self.add_opaque("unmodelled:redirect-arguments")
+            self._statement(body, effective)
+        self._continue(redirection, stdin)
+
+    def _continue(self, redirection: _Redirection, stdin: Stdin) -> None:
+        """Analyse what follows a here-document on its first line."""
+        for node, relation in redirection.continuation:
+            if relation == "|":
+                self._run_isolated(node.children, Stdin(StdinKind.PIPE))
+                # The grammar puts the rest of the line inside this pipeline, also the part
+                # after `&&` that runs in the current shell. Its state changes are unknown.
+                self._weaken(self._mutations(node))
+            elif relation == "||":
+                self._conditionally(node, stdin)
+            else:
+                self._statement(node, stdin)
+
+    def _pipeline(
+        self,
+        node: Node,
+        stdin: Stdin,
+        *,
+        last_stdin: Stdin | None = None,
+        last_extra: Sequence[Argument] = (),
+    ) -> None:
+        elements = [child for child in node.children if child.is_named and child.type != "comment"]
+        for index, element in enumerate(elements):
+            is_last = index == len(elements) - 1
+            element_stdin = stdin if index == 0 else Stdin(StdinKind.PIPE)
+            if is_last and last_stdin is not None:
+                element_stdin = last_stdin
+            saved = self._state
+            self._state = saved.fork()
+            try:
+                if is_last and last_extra and element.type == "command":
+                    self._command(element, element_stdin, last_extra)
+                else:
+                    if is_last and last_extra:
+                        self.add_opaque("unmodelled:redirect-arguments")
+                    self._statement(element, element_stdin)
+            finally:
+                self._state = saved
+
+    def _list(self, node: Node, stdin: Stdin) -> None:
+        operator = ""
+        for child in node.children:
+            if not child.is_named:
+                operator = child.type
+            elif child.type == "comment":
+                continue
+            elif operator == "||":
+                self._conditionally(child, stdin)
+            else:
+                self._statement(child, stdin)
+
+    def _conditionally(self, node: Node, stdin: Stdin) -> None:
+        self._state = _merge_states([self._state, self._branch([node], stdin)])
+
+    def _subshell(self, node: Node, stdin: Stdin) -> None:
+        self._run_isolated(node.children, stdin)
+
+    def _compound(self, node: Node, stdin: Stdin) -> None:
+        if node.children and node.children[0].type == "((":
+            self._run_substitutions(node)
+            self._weaken(self._mutations(node))
+        else:
+            self._block(node.children, stdin)
+
+    def _if(self, node: Node, stdin: Stdin) -> None:
+        conditions: list[Node] = []
+        body: list[Node] = []
+        clauses: list[Node] = []
+        for index, child in enumerate(node.children):
+            if child.type in {"elif_clause", "else_clause"}:
+                clauses.append(child)
+            elif node.field_name_for_child(index) == "condition":
+                conditions.append(child)
+            else:
+                body.append(child)
+        self._block(conditions, stdin)
+        outcomes = [self._branch(body, stdin)]
+        has_else = False
+        for clause in clauses:
+            children = clause.children
+            if clause.type == "else_clause":
+                has_else = True
+                outcomes.append(self._branch(children, stdin))
+                continue
+            then = next((i for i, child in enumerate(children) if child.type == "then"), 0)
+            self._block(children[:then], stdin)
+            outcomes.append(self._branch(children[then:], stdin))
+        if not has_else:
+            outcomes.append(self._state)
+        self._state = _merge_states(outcomes)
+
+    def _while(self, node: Node, stdin: Stdin) -> None:
+        mutations = self._mutations(node)
+        self._weaken(mutations)
+        self._block(node.children_by_field_name("condition"), stdin)
+        body = node.child_by_field_name("body")
+        if body is not None:
+            self._block(body.children, stdin)
+        self._weaken(mutations)
+
+    def _for(self, node: Node, stdin: Stdin) -> None:
+        variable = node.child_by_field_name("variable")
+        body = node.child_by_field_name("body")
+        body_nodes = [] if body is None else body.children
+        mutations = self._mutations(node)
+        items = self._arguments(node.children_by_field_name("value"))
+        iterates_words = any(child.type == "in" for child in node.children)
+        is_select = bool(node.children) and node.children[0].type == "select"
+        known = (
+            variable is not None
+            and iterates_words
+            and not is_select
+            and len(items) <= _MAX_LOOP_ITEMS
+            and all(item.value is not None and not item.is_glob for item in items)
+        )
+        if known and variable is not None:
+            name = self._text(variable)
+            for item in items:
+                self._weaken(mutations)
+                self._state.variables[name] = item.value
+                self._block(body_nodes, stdin)
+        else:
+            self._weaken(mutations)
+            self._block(body_nodes, stdin)
+        self._weaken(mutations)
+
+    def _c_style_for(self, node: Node, stdin: Stdin) -> None:
+        mutations = self._mutations(node)
+        self._weaken(mutations)
+        body = node.child_by_field_name("body")
+        for child in node.children:
+            if body is None or child.id != body.id:
+                self._run_substitutions(child)
+        if body is not None:
+            self._statement(body, stdin)
+        self._weaken(mutations)
+
+    def _case(self, node: Node, stdin: Stdin) -> None:
+        subject = node.child_by_field_name("value")
+        if subject is not None:
+            self._fields([subject])
+        outcomes = [self._state]
+        for item in node.children:
+            if item.type != "case_item":
+                continue
+            for pattern in item.children_by_field_name("value"):
+                self._run_substitutions(pattern)
+            statements = [
+                child
+                for index, child in enumerate(item.children)
+                if item.field_name_for_child(index) is None
+            ]
+            outcomes.append(self._branch(statements, stdin))
+        self._state = _merge_states(outcomes)
+
+    def _function_definition(self, node: Node, stdin: Stdin) -> None:
+        del stdin
+        name = node.child_by_field_name("name")
+        body = node.child_by_field_name("body")
+        if name is not None and body is not None:
+            self._state.functions[self._text(name)] = _Function(self._source, body)
+
+    def _test_command(self, node: Node, stdin: Stdin) -> None:
+        """Model `[ ... ]` and `[[ ... ]]`: a file operator reads the metadata of its operand."""
+        stack = [node]
+        while stack:
+            current = stack.pop()
+            if current.type in {"command_substitution", "process_substitution"}:
+                self._run_isolated(current.children, stdin)
+                continue
+            operator = current.child_by_field_name("operator")
+            operator_text = "" if operator is None else self._text(operator)
+            operands: list[Node | None] = []
+            if current.type == "unary_expression" and operator_text in FILE_TEST_OPERATORS:
+                operands = [current.children[-1]]
+            elif current.type == "binary_expression" and operator_text in FILE_COMPARISON_OPERATORS:
+                operands = [
+                    current.child_by_field_name("left"),
+                    current.child_by_field_name("right"),
+                ]
+            for operand in operands:
+                while operand is not None and operand.type == "binary_expression":
+                    operand = operand.child_by_field_name("left")
+                if operand is not None and operand.is_named:
+                    self.record(self._single([operand]), Effect.READ, RULE_TEST_OPERAND)
+            stack.extend(reversed(current.children))
+
+    # -- variables ----------------------------------------------------------------------
+
+    def _assignment(self, node: Node, stdin: Stdin) -> None:
+        del stdin
+        self._assign(node)
+
+    def _assign(self, node: Node) -> str | None:
+        """Apply an assignment to the shell state. Returns the name of the variable."""
+        name, value = self._assignment_parts(node)
+        if name is not None:
+            self._state.variables[name] = value
+        return name
+
+    def _assignment_parts(self, node: Node) -> tuple[str | None, str | None]:
+        """Return the name and the new value of an assignment. The value can be unknown."""
+        target = node.child_by_field_name("name")
+        value_node = node.child_by_field_name("value")
+        if target is None:
+            return None, None
+        if target.type != "variable_name":
+            # An element of an array: `name[index]=value`.
+            base = target.child_by_field_name("name")
+            self._run_substitutions(target)
+            if value_node is not None:
+                self._fields([value_node])
+            return (None if base is None else self._text(base)), None
+        name = self._text(target)
+        value = self._assignment_value(value_node)
+        if any(child.type == "+=" for child in node.children):
+            previous = self._variable(name)
+            value = None if previous is None or value is None else previous + value
+        return name, value
+
+    def _assignment_value(self, node: Node | None) -> str | None:
+        if node is None:
+            return ""
+        if node.type == "array":
+            self._arguments([child for child in node.children if child.is_named])
+            return None
+        word = _Word()
+        self._expand(node, word, quoted=False)
+        if word.unresolved or _has_assignment_tilde(word.chars):
+            return None
+        return "".join(char for char, _ in word.chars)
+
+    def _declaration(self, node: Node, stdin: Stdin) -> None:
+        """Model `export`, `declare`, `typeset`, `local` and `readonly`."""
+        del stdin
+        children = node.children
+        keyword = children[0].type if children else ""
+        exports = keyword == "export"
+        for child in children[1:]:
+            if child.type == "variable_assignment":
+                name = self._assign(child)
+                if exports and name is not None:
+                    self._state.exported.add(name)
+            elif child.type == "variable_name":
+                name = self._text(child)
+                if exports:
+                    self._state.exported.add(name)
+                elif keyword == "local":
+                    self._state.variables[name] = None
+            elif child.type == "word" and self._text(child).startswith("-"):
+                exports = exports or "x" in self._text(child)
+            elif child.is_named:
+                # A computed declaration such as `export "$NAME=value"`.
+                for argument in self._fields([child]):
+                    if argument.value is None:
+                        self.forget_variables(None)
+                        continue
+                    name, separator, value = argument.value.partition("=")
+                    self._state.variables[name] = value if separator else None
+                    if exports:
+                        self._state.exported.add(name)
+
+    def _unset(self, node: Node, stdin: Stdin) -> None:
+        del stdin
+        removes_functions = False
+        for child in node.children[1:]:
+            text = self._text(child)
+            if child.type == "word" and text.startswith("-"):
+                removes_functions = "f" in text
+            elif child.type in {"variable_name", "word"}:
+                if removes_functions:
+                    self._state.functions.pop(text, None)
+                else:
+                    self._state.variables[text] = None
+            elif child.is_named:
+                self.forget_variables(None)
+
+    def _variable(self, name: str) -> str | None:
+        if name == "PWD":
+            return self._state.cwd
+        return self._state.variables.get(name)
+
+    def _mutations(self, node: Node) -> _Mutations:
+        """Find what the statements below `node` can change, without running them."""
+        mutations = _Mutations()
+        stack = [node]
+        while stack:
+            current = stack.pop()
+            stack.extend(current.children)
+            kind = current.type
+            if kind in {"variable_assignment", "for_statement"}:
+                target = current.child_by_field_name(
+                    "name" if kind != "for_statement" else "variable"
+                )
+                if target is not None and target.type != "variable_name":
+                    target = target.child_by_field_name("name")
+                if target is not None:
+                    mutations.names.add(self._text(target))
+            elif kind in {"unset_command", "declaration_command"}:
+                for child in current.children[1:]:
+                    if child.type == "variable_name":
+                        mutations.names.add(self._text(child))
+                    elif child.type not in {"variable_assignment", "word"}:
+                        mutations.all_variables = True
+            elif kind == "command":
+                self._command_mutations(current, mutations)
+            elif kind in {"postfix_expression", "unary_expression"}:
+                if any(child.type in {"++", "--"} for child in current.children):
+                    mutations.names.update(
+                        self._text(child) for child in current.children if child.is_named
+                    )
+            elif kind == "binary_expression":
+                operator = current.child_by_field_name("operator")
+                left = current.child_by_field_name("left")
+                if (
+                    operator is not None
+                    and left is not None
+                    and operator.type in _ASSIGNMENT_OPERATORS
+                    and left.type in {"variable_name", "word"}
+                ):
+                    mutations.names.add(self._text(left))
+            elif kind == "expansion" and any(
+                child.type in {":=", "="} for child in current.children
+            ):
+                mutations.names.update(
+                    self._text(child) for child in current.children if child.type == "variable_name"
+                )
+        return mutations
+
+    def _command_mutations(self, node: Node, mutations: _Mutations) -> None:
+        name_node = node.child_by_field_name("name")
+        if name_node is None:
+            return
+        name = self._text(name_node)
+        arguments = node.children_by_field_name("argument")
+        is_plain = name_node.child_count == 1 and name_node.children[0].type == "word"
+        if name in _DIRECTORY_COMMANDS:
+            mutations.directory = True
+        elif not is_plain or name in _ARBITRARY_COMMANDS or name in self._state.functions:
+            mutations.all_variables = True
+            mutations.directory = True
+        elif name in _VARIABLE_COMMANDS or name in _DECLARATION_COMMANDS:
+            mutations.all_variables = True
+        elif name == "read":
+            if all(argument.type == "word" for argument in arguments):
+                mutations.names.update(self._text(argument) for argument in arguments)
+                mutations.names.add("REPLY")
+            else:
+                mutations.all_variables = True
+        elif name == "printf" and any(self._text(argument) == "-v" for argument in arguments):
+            mutations.all_variables = True
+
+    def _weaken(self, mutations: _Mutations) -> None:
+        """Mark what `mutations` names as unknown."""
+        self.forget_variables(None if mutations.all_variables else mutations.names)
+        if mutations.directory:
+            self._state.cwd = None
+
+    # -- redirections -------------------------------------------------------------------
+
+    def _bare_redirect(self, node: Node, stdin: Stdin) -> None:
+        """A redirection without a command, such as the `< file` of `$(< file)`."""
+        self._continue(self._redirections([node]), stdin)
+
+    def _redirections(self, nodes: Sequence[Node]) -> _Redirection:
+        """Record the file effects of redirections and find where standard input comes from."""
+        redirection = _Redirection()
+        for node in nodes:
+            if node.type == "file_redirect":
+                self._file_redirect(node, redirection)
+            elif node.type == "heredoc_redirect":
+                self._heredoc_redirect(node, redirection)
+            elif node.type == "herestring_redirect":
+                content = self._single([child for child in node.children if child.is_named])
+                if content.value is not None:
+                    content = content.derive(content.value + "\n")
+                redirection.stdin = Stdin(StdinKind.TEXT, content)
+            else:
+                self.add_opaque(f"unmodelled:{node.type}")
+        return redirection
+
+    def _file_redirect(self, node: Node, redirection: _Redirection) -> None:
+        operator = next(
+            (child.type for child in node.children if not child.is_named and not child.is_error),
+            "",
+        )
+        destinations = node.children_by_field_name("destination")
+        if not destinations:
+            return
+        target_node = destinations[0]
+        # The grammar attaches the words after the target to the redirection. They are
+        # arguments of the command.
+        redirection.arguments.extend(self._arguments(destinations[1:]))
+        descriptor = node.child_by_field_name("descriptor")
+        is_descriptor = target_node.type == "number" or self._text(target_node) == "-"
+        if operator in _DUPLICATION_OPERATORS and (is_descriptor or operator == "<&"):
+            return
+        target = self._single([target_node])
+        if operator == "<":
+            self.record(target, Effect.READ, RULE_REDIRECT_IN)
+            if descriptor is None or self._text(descriptor) == "0":
+                redirection.stdin = Stdin(StdinKind.FILE, target)
+        elif operator in _OUTPUT_OPERATORS:
+            self.record(target, Effect.WRITE, RULE_REDIRECT_OUT)
+        elif operator in _APPEND_OPERATORS:
+            self.record(target, Effect.WRITE, RULE_REDIRECT_APPEND)
+        else:
+            self.add_opaque(f"unmodelled:redirect{operator}")
+
+    def _heredoc_redirect(self, node: Node, redirection: _Redirection) -> None:
+        start: Node | None = None
+        body: Node | None = None
+        strips_tabs = False
+        relation = ""
+        for index, child in enumerate(node.children):
+            role = node.field_name_for_child(index)
+            if child.type in {"<<", "<<-"}:
+                strips_tabs = child.type == "<<-"
+                if self._text(child).lstrip().startswith("-"):
+                    # The grammar reads `cmd -<<EOF` as one operator. The dash is an argument.
+                    redirection.arguments.append(Argument.literal("-"))
+            elif child.type == "heredoc_start":
+                start = child
+            elif child.type == "heredoc_body":
+                body = child
+            elif role == "argument":
+                redirection.arguments.extend(self._arguments([child]))
+            elif role == "redirect":
+                nested = self._redirections([child])
+                redirection.arguments.extend(nested.arguments)
+                redirection.continuation.extend(nested.continuation)
+            elif role == "operator":
+                relation = child.type
+            elif child.type == "pipeline":
+                redirection.continuation.append((child, "|"))
+            elif role == "right":
+                redirection.continuation.append((child, relation))
+            elif child.is_named and child.type not in {"heredoc_end", "comment", "ERROR"}:
+                self.add_opaque(f"unmodelled:{child.type}")
+        is_literal = start is not None and any(char in self._text(start) for char in "'\"\\")
+        content = self._heredoc_content(body, is_literal=is_literal)
+        if strips_tabs and content.value is not None:
+            lines = content.value.split("\n")
+            content = content.derive("\n".join(line.lstrip("\t") for line in lines))
+        redirection.stdin = Stdin(StdinKind.TEXT, content)
+
+    def _heredoc_content(self, body: Node | None, *, is_literal: bool) -> Argument:
+        """Return the text of a here-document as the command reads it."""
+        if body is None:
+            return Argument.literal("")
+        source = "<<here-document"
+        if is_literal:
+            return Argument(value=self._text(body), source=source)
+        word = _Word()
+        self._expand_quoted_region(
+            body.children, body.start_byte, body.end_byte, word, specials="$`\\\n"
+        )
+        if word.unresolved:
+            return Argument(value=None, source=source, unresolved=tuple(word.unresolved))
+        return Argument(value="".join(char for char, _ in word.chars), source=source)
+
+    # -- words --------------------------------------------------------------------------
+
+    def _arguments(self, nodes: Sequence[Node]) -> list[Argument]:
+        """Expand the word nodes of a command into its arguments.
+
+        Nodes with no blank between them are one word. The grammar splits a word at a line
+        continuation and in front of `$"..."`.
+        """
+        groups: list[list[Node]] = []
+        for node in nodes:
+            if groups and self._continues_word(groups[-1][-1], node):
+                groups[-1].append(node)
+            else:
+                groups.append([node])
+        return [argument for group in groups for argument in self._fields(group)]
+
+    def _is_dropped_dash(self, start: int, end: int) -> bool:
+        """True when the source between two nodes is a lone `-` word.
+
+        The grammar drops that word in front of some redirections and strings, for example
+        in `python3 - <<EOF`.
+        """
+        return self._source[start:end].replace(b"\\\n", b"").strip() == b"-"
+
+    def _continues_word(self, previous: Node, node: Node) -> bool:
+        if node.start_byte < previous.end_byte:
+            return False
+        return not self._source[previous.end_byte : node.start_byte].replace(b"\\\n", b"")
+
+    def _fields(self, nodes: Sequence[Node]) -> list[Argument]:
+        """Expand one word into the fields it becomes: none, one or several arguments."""
+        source = self._slice(nodes[0].start_byte, nodes[-1].end_byte)
+        word = _Word()
+        for index, node in enumerate(nodes):
+            is_locale_prefix = (
+                node.type == "$" and index + 1 < len(nodes) and nodes[index + 1].type == "string"
+            )
+            if not is_locale_prefix:
+                self._expand(node, word, quoted=False)
+        if word.unresolved:
+            unresolved = tuple(dict.fromkeys(word.unresolved))
+            return [Argument(value=None, source=source, unresolved=unresolved)]
+        if word.chars and word.chars[0] == ("~", _Kind.LITERAL):
+            return [Argument(value=None, source=source, unresolved=(source,))]
+        alternatives = _expand_braces(word.chars)
+        if alternatives is None:
+            return [Argument(value=None, source=source, unresolved=(source,))]
+        arguments: list[Argument] = []
+        for chars in alternatives:
+            fields = _split_fields(chars)
+            if not fields and word.quoted:
+                fields = [[]]
+            arguments.extend(_to_argument(field_chars, source) for field_chars in fields)
+        return arguments
+
+    def _single(self, nodes: Sequence[Node]) -> Argument:
+        """Expand a word that must be exactly one field, such as a redirection target."""
+        if not nodes:
+            return Argument.literal("")
+        fields = self._fields(nodes)
+        if len(fields) == 1:
+            return fields[0]
+        source = self._slice(nodes[0].start_byte, nodes[-1].end_byte)
+        return Argument(value=None, source=source, unresolved=(source,))
+
+    def _expand(self, node: Node, word: _Word, *, quoted: bool) -> None:
+        if self._depth >= _MAX_DEPTH:
+            self.add_opaque(OPAQUE_NESTING_LIMIT)
+            word.unresolved.append(_brief(self._text(node)))
+            return
+        self._depth += 1
+        try:
+            self._expand_node(node, word, quoted=quoted)
+        finally:
+            self._depth -= 1
+
+    def _expand_node(self, node: Node, word: _Word, *, quoted: bool) -> None:
+        kind = node.type
+        if node.has_error:
+            word.unresolved.append(_brief(self._text(node)))
+        elif kind in _LITERAL_TYPES:
+            text = self._text(node)
+            is_extended_glob = kind == "extglob_pattern" and "(" in text
+            if is_extended_glob or (kind != "brace_expression" and node.named_child_count):
+                self._run_substitutions(node)
+                word.unresolved.append(_brief(text))
+            elif quoted:
+                word.add(text, _Kind.QUOTED)
+            else:
+                word.chars.extend(_literal_chars(text))
+        elif kind == "$":
+            word.add("$", _Kind.QUOTED if quoted else _Kind.LITERAL)
+        elif kind == "raw_string":
+            word.quoted = True
+            word.add(self._text(node)[1:-1], _Kind.QUOTED)
+        elif kind == "ansi_c_string":
+            word.quoted = True
+            word.add(_decode_ansi_c(self._text(node)[2:-1]), _Kind.QUOTED)
+        elif kind == "string":
+            self._expand_string(node, word)
+        elif kind == "concatenation":
+            for child in node.children:
+                self._expand(child, word, quoted=quoted)
+        elif kind in {"simple_expansion", "expansion"}:
+            self._expand_parameter(node, word, quoted=quoted)
+        elif kind == "command_substitution":
+            self._expand_command_substitution(node, word, quoted=quoted)
+        elif kind == "arithmetic_expansion":
+            self._run_substitutions(node)
+            self._weaken(self._mutations(node))
+            word.unresolved.append(_brief(self._text(node)))
+        elif kind == "process_substitution":
+            self._run_isolated(node.children, Stdin(StdinKind.INHERITED))
+            word.add(_PROCESS_SUBSTITUTION_PATH, _Kind.QUOTED)
+        else:
+            self._run_substitutions(node)
+            word.unresolved.append(_brief(self._text(node)))
+
+    def _expand_string(self, node: Node, word: _Word) -> None:
+        """Expand a double-quoted string.
+
+        The literal text is everything between the quotes that is not inside an expansion
+        node. It is taken from the byte ranges of the children, because the grammar attaches
+        leading blanks to some tokens inside a string.
+        """
+        children = node.children
+        if len(children) < 2 or children[0].type != '"' or children[-1].type != '"':
+            self._run_substitutions(node)
+            word.unresolved.append(_brief(self._text(node)))
+            return
+        word.quoted = True
+        self._expand_quoted_region(
+            children[1:-1], children[0].end_byte, node.end_byte - 1, word, specials='$`"\\\n'
+        )
+
+    def _expand_quoted_region(
+        self, children: Sequence[Node], start: int, end: int, word: _Word, *, specials: str
+    ) -> None:
+        """Expand the text from `start` to `end`, in which only `$` and backquote are active.
+
+        `children` are the nodes inside the region. `specials` are the characters that a
+        backslash quotes there.
+        """
+        cursor = start
+        for child in children:
+            if child.type not in _EXPANSION_TYPES:
+                continue
+            raw = self._source[child.start_byte : child.end_byte]
+            leading_blanks = len(raw) - len(raw.lstrip())
+            self._add_quoted_literal(cursor, child.start_byte + leading_blanks, word, specials)
+            self._expand(child, word, quoted=True)
+            cursor = child.end_byte
+        self._add_quoted_literal(cursor, end, word, specials)
+
+    def _add_quoted_literal(self, start: int, end: int, word: _Word, specials: str) -> None:
+        raw = self._slice(start, end)
+        missed = _unparsed_expansion(raw)
+        if missed is not None:
+            word.unresolved.append(missed)
+            self._report_unparsed_command(raw)
+        word.add(_unescape(raw, specials), _Kind.QUOTED)
+
+    def _expand_parameter(self, node: Node, word: _Word, *, quoted: bool) -> None:
+        value = self._parameter_value(node)
+        # A changed IFS changes how an unquoted expansion is split into fields.
+        if value is None or (not quoted and "IFS" in self._state.variables):
+            word.unresolved.append(_brief(self._text(node)))
+        else:
+            word.add(value, _Kind.QUOTED if quoted else _Kind.EXPANDED)
+
+    def _parameter_value(self, node: Node) -> str | None:
+        """Return the value of `$name` or `${name...}`, or None when it is not known.
+
+        A command substitution inside the expansion is analysed exactly once: when the
+        operand is evaluated, or through `_run_substitutions` when it is not.
+        """
+        inner = [child for child in node.children if child.type not in {"$", "${", "}"}]
+        if not inner:
+            return None
+        first = inner[0]
+        if first.type == "#" and len(inner) == 2 and inner[1].type == "variable_name":
+            value = self._variable(self._text(inner[1]))
+            return None if value is None else str(len(value))
+        if first.type != "variable_name":
+            self._run_substitutions(node)
+            return None
+        name = self._text(first)
+        value = self._variable(name)
+        if len(inner) == 1:
+            return value
+        if node.type != "expansion":
+            return None
+        operator = inner[1].type
+        operands = inner[2:]
+        if operator in _DEFAULT_OPERATORS:
+            return self._parameter_default(name, value, operator, operands)
+        if operator in _REMOVAL_OPERATORS and value is not None:
+            if not operands:
+                return value
+            pattern = self._text(operands[0])
+            is_plain = (
+                len(operands) == 1
+                and operands[0].type in {"regex", "word"}
+                and not any(char in pattern for char in "\\'\"$`")
+            )
+            if is_plain and len(value) <= _MAX_PATTERN_SUBJECT:
+                return _remove_pattern(value, pattern, operator)
+        for operand in operands:
+            self._run_substitutions(operand)
+        return None
+
+    def _parameter_default(
+        self, name: str, value: str | None, operator: str, operands: Sequence[Node]
+    ) -> str | None:
+        """Evaluate `${name:-word}`, `${name:=word}`, `${name:+word}` and `${name:?word}`."""
+        assigns = operator in {":=", "="}
+        if value is None:
+            # The variable can come from the environment, so the result is not known. The
+            # operand can run commands, so it is analysed although it is not evaluated.
+            for operand in operands:
+                self._run_substitutions(operand)
+            if assigns:
+                self._state.variables[name] = None
+            return None
+        is_set = bool(value) or ":" not in operator
+        if operator in {":+", "+"}:
+            return self._operand_text(operands) if is_set else ""
+        if is_set:
+            return value
+        if operator in {":?", "?"}:
+            # The shell expands the operand for its error message and then stops.
+            for operand in operands:
+                self._run_substitutions(operand)
+            return None
+        default = self._operand_text(operands)
+        if assigns:
+            self._state.variables[name] = default
+        return default
+
+    def _operand_text(self, operands: Sequence[Node]) -> str | None:
+        word = _Word()
+        for operand in operands:
+            self._expand(operand, word, quoted=True)
+        if word.unresolved:
+            return None
+        return "".join(char for char, _ in word.chars)
+
+    def _expand_command_substitution(self, node: Node, word: _Word, *, quoted: bool) -> None:
+        statements = [child for child in node.children if child.is_named]
+        is_pwd = len(statements) == 1 and self._text(statements[0]).strip() == "pwd"
+        if is_pwd and self._state.cwd is not None:
+            word.add(self._state.cwd, _Kind.QUOTED if quoted else _Kind.EXPANDED)
+            return
+        self._run_isolated(node.children, Stdin(StdinKind.INHERITED))
+        word.unresolved.append(_brief(self._text(node)))
+
+
+class _Context:
+    """The `CommandContext` of one command: the analyser plus what belongs to the command."""
+
+    def __init__(
+        self, analyser: _Analyser, stdin: Stdin, environment: Mapping[str, str | None]
+    ) -> None:
+        self._analyser = analyser
+        self._stdin = stdin
+        self._environment = environment
+
+    @property
+    def stdin(self) -> Stdin:
+        return self._stdin
+
+    def effect(self, argument: Argument, effect: Effect, rule: str) -> None:
+        self._analyser.record(argument, effect, rule)
+
+    def execute(self, program: Argument, arguments: Sequence[Argument], rule: str) -> None:
+        self._analyser.record_execution(program, rule)
+        report_path_arguments(self, arguments, RULE_PROGRAM_ARGUMENT)
+
+    def opaque(self, reason: str) -> None:
+        self._analyser.add_opaque(reason)
+
+    def unresolved(self, argument: Argument) -> None:
+        self._analyser.report_unresolved(argument)
+
+    def contact(self, url: Argument) -> None:
+        self._analyser.record_host(url)
+
+    def change_directory(self, target: Argument | None) -> None:
+        self._analyser.change_directory(target)
+
+    def forget_variables(self, names: Sequence[str] | None) -> None:
+        self._analyser.forget_variables(names)
+
+    def run_argv(self, argv: Sequence[Argument]) -> None:
+        self._analyser.dispatch(argv, self._stdin, self._environment)
+
+    def run_shell(self, script: Argument, *, isolated: bool) -> None:
+        self._analyser.run_shell(
+            script, isolated=isolated, environment=self._environment, stdin=self._stdin
+        )
+
+    def run_python(self, source: Argument) -> None:
+        self._analyser.run_python(source, self._environment)

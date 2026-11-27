@@ -1,0 +1,1254 @@
+"""Static analysis of inline Python source for file, process and network effects.
+
+The analysis reads the source with the standard `ast` module and never runs it. It reports the
+file effects it can prove from constant paths and lists every construct it cannot follow as an
+opaque reason, so a caller can tell a complete result from a partial one.
+
+Paths are returned as written in the source. A relative path is relative to the working
+directory of the interpreter, which only the caller knows.
+
+Soundness rests on these rules:
+
+1. A module outside the allowlists below adds `python:import:<module>`, because its functions
+   can do anything.
+2. A call into a modelled module (`os`, `shutil`, `pathlib`, ...) is either modelled, known to
+   be free of effects, or reported as `python:unmodelled-call:<name>`.
+3. A file method (`read_text`, `unlink`, ...) on a value that is not a known path adds
+   `python:dynamic-path`.
+4. Dynamic execution (`exec`, `eval`, `__import__`) and reflection (`getattr`, `globals`, ...)
+   are reported, because they can hide any of the calls above.
+5. A function with an effect that is used as a value, as in `map(os.remove, names)`, adds
+   `python:indirect-call:<name>`, because the analyser does not see the call.
+6. A call that starts another program (`subprocess.run`, `os.system`, `runpy.run_path`, ...) is
+   returned as a `PythonCommand` when the program and its arguments are constant. The caller
+   analyses it, because only the caller knows the commands. Any other such call adds
+   `python:subprocess`, and a `runpy.run_path` of a path that is not constant adds
+   `python:dynamic-exec`.
+
+The source can change its own working directory and environment. The analyser does not follow
+the order of such changes. After an `os.chdir` call anywhere in the source, every relative
+path is unknown. When the source uses `os.environ`, `os.putenv` or `os.unsetenv`, or passes
+`env=`, the environment of a program it starts is unknown.
+"""
+
+from __future__ import annotations
+
+import ast
+import posixpath
+import re
+import warnings
+from dataclasses import dataclass, replace
+from enum import Enum
+from urllib.parse import urlsplit
+
+from fieldkit.model import Effect
+
+OPAQUE_SYNTAX_ERROR = "python:syntax-error"
+OPAQUE_DYNAMIC_PATH = "python:dynamic-path"
+OPAQUE_DYNAMIC_MODE = "python:dynamic-mode"
+OPAQUE_DYNAMIC_URL = "python:dynamic-url"
+OPAQUE_DYNAMIC_EXEC = "python:dynamic-exec"
+OPAQUE_REFLECTION = "python:reflection"
+OPAQUE_SUBPROCESS = "python:subprocess"
+OPAQUE_IMPORT_STAR = "python:import-star"
+
+RULE_RUN_PATH = "python.runpy.run_path"
+
+_MAX_DEPTH = 64
+
+
+@dataclass(frozen=True)
+class PythonEffect:
+    """One file effect. `path` is as written in the source and can be relative."""
+
+    path: str
+    effect: Effect
+    rule: str
+    is_glob: bool = False
+
+
+class CommandForm(Enum):
+    """How the source starts a program."""
+
+    # The words of one command, started without a shell.
+    ARGV = "argv"
+    # Shell source, started with `sh -c`.
+    SHELL = "shell"
+    # The path of a Python program file that runs inside the interpreter.
+    SCRIPT = "script"
+
+
+@dataclass(frozen=True)
+class PythonCommand:
+    """One program that the source starts. The caller analyses it.
+
+    `words` holds the argument vector for `ARGV`, and one item for the other forms: the shell
+    source for `SHELL`, the path as written for `SCRIPT`.
+
+    `cwd` is the directory the program starts in, as written in the source. None means the
+    directory of the interpreter. When `has_unknown_cwd` is set, the directory is not known and
+    `cwd` is None. `inherits_environment` is false when the program can see other variables
+    than the interpreter was started with.
+    """
+
+    form: CommandForm
+    words: tuple[str, ...]
+    cwd: str | None = None
+    has_unknown_cwd: bool = False
+    inherits_environment: bool = True
+
+
+@dataclass(frozen=True)
+class PythonAnalysis:
+    effects: tuple[PythonEffect, ...]
+    opaque: tuple[str, ...]
+    hosts: tuple[str, ...]
+    commands: tuple[PythonCommand, ...]
+
+
+def url_host(url: str) -> str | None:
+    """Return the host of a URL, or None when the text has no host.
+
+    A URL without a scheme is read the way curl and wget read it: the text up to the first
+    slash is the host.
+    """
+    candidate = url.strip()
+    if "://" not in candidate:
+        candidate = "//" + candidate
+    try:
+        host = urlsplit(candidate).hostname
+    except ValueError:
+        return None
+    return host or None
+
+
+def analyse_python(source: str) -> PythonAnalysis:
+    """Analyse Python source text. Never raises."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            tree = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return PythonAnalysis((), (OPAQUE_SYNTAX_ERROR,), (), ())
+    analyser = _Analyser(tree)
+    analyser.run()
+    return analyser.result()
+
+
+@dataclass(frozen=True)
+class _Text:
+    value: str
+
+
+@dataclass(frozen=True)
+class _PathObject:
+    value: str
+
+
+@dataclass(frozen=True)
+class _Request:
+    """A `urllib.request.Request` built from a constant URL. Its host is already recorded."""
+
+
+_Value = _Text | _PathObject | _Request | None
+
+# Modules whose functions have no file, process or network effects of their own. `json` and
+# `csv` work on file objects, so the effect is reported at the `open` call that made the object.
+_PURE_MODULES = frozenset(
+    {
+        "__future__",
+        "abc",
+        "argparse",
+        "array",
+        "ast",
+        "base64",
+        "binascii",
+        "bisect",
+        "calendar",
+        "cmath",
+        "collections",
+        "contextlib",
+        "copy",
+        "csv",
+        "dataclasses",
+        "datetime",
+        "decimal",
+        "difflib",
+        "enum",
+        "fnmatch",
+        "fractions",
+        "functools",
+        "graphlib",
+        "hashlib",
+        "heapq",
+        "hmac",
+        "html",
+        "io",
+        "ipaddress",
+        "itertools",
+        "json",
+        "keyword",
+        "locale",
+        "math",
+        "numbers",
+        "operator",
+        "platform",
+        "pprint",
+        "queue",
+        "random",
+        "re",
+        "reprlib",
+        "secrets",
+        "shlex",
+        "statistics",
+        "string",
+        "struct",
+        "sys",
+        "textwrap",
+        "time",
+        "traceback",
+        "types",
+        "typing",
+        "unicodedata",
+        "uuid",
+        "warnings",
+        "weakref",
+        "zlib",
+    }
+)
+
+# Modules with effects that this analyser models call by call.
+_MODELLED_MODULES = frozenset(
+    {
+        "glob",
+        "http",
+        "httpx",
+        "os",
+        "pathlib",
+        "requests",
+        "runpy",
+        "shutil",
+        "subprocess",
+        "urllib",
+    }
+)
+
+_PATH_CLASSES = frozenset(
+    {
+        "pathlib.Path",
+        "pathlib.PosixPath",
+        "pathlib.PurePath",
+        "pathlib.PurePosixPath",
+    }
+)
+_PATH_CWD_CALLS = frozenset(f"{name}.cwd" for name in _PATH_CLASSES)
+
+# Calls in modelled modules that have no file, process or network effect.
+_PURE_CALLS = frozenset(
+    {
+        "glob.escape",
+        "glob.has_magic",
+        "os.cpu_count",
+        "os.fsdecode",
+        "os.fsencode",
+        "os.fspath",
+        "os.get_terminal_size",
+        "os.getcwd",
+        "os.getegid",
+        "os.getenv",
+        "os.geteuid",
+        "os.getgid",
+        "os.getlogin",
+        "os.getpid",
+        "os.getppid",
+        "os.getuid",
+        "os.isatty",
+        "os.putenv",
+        "os.strerror",
+        "os.times",
+        "os.umask",
+        "os.uname",
+        "os.unsetenv",
+        "os.urandom",
+        "shutil.disk_usage",
+        "shutil.get_terminal_size",
+        "shutil.which",
+    }
+)
+_PURE_PREFIXES = (
+    "os.environ.",
+    "os.linesep.",
+    "os.path.",
+    "os.pathsep.",
+    "os.sep.",
+    "pathlib.",
+    "requests.exceptions.",
+    "urllib.error.",
+    "urllib.parse.",
+)
+
+# Names in modelled modules that are values, exception types or submodules, not functions with
+# an effect. A reference to one of them is not an indirect call.
+_PURE_VALUES = frozenset(
+    {
+        "http.HTTPStatus",
+        "http.client",
+        "httpx.HTTPError",
+        "httpx.HTTPStatusError",
+        "httpx.RequestError",
+        "httpx.TimeoutException",
+        "os.DirEntry",
+        "os.PathLike",
+        "os.altsep",
+        "os.curdir",
+        "os.devnull",
+        "os.environ",
+        "os.error",
+        "os.extsep",
+        "os.linesep",
+        "os.name",
+        "os.pardir",
+        "os.path",
+        "os.pathsep",
+        "os.sep",
+        "pathlib",
+        "requests.ConnectionError",
+        "requests.HTTPError",
+        "requests.RequestException",
+        "requests.Timeout",
+        "requests.codes",
+        "requests.exceptions",
+        "shutil.Error",
+        "shutil.SameFileError",
+        "subprocess.CalledProcessError",
+        "subprocess.CompletedProcess",
+        "subprocess.DEVNULL",
+        "subprocess.PIPE",
+        "subprocess.STDOUT",
+        "subprocess.SubprocessError",
+        "subprocess.TimeoutExpired",
+        "urllib.error",
+        "urllib.parse",
+        "urllib.request",
+    }
+)
+_OS_CONSTANT = re.compile(r"os\.[A-Z][A-Z0-9_]*")
+
+# qualified name -> (effect, rule) for calls whose first argument is the path.
+_ONE_PATH_CALLS: dict[str, tuple[Effect, str]] = {
+    "os.remove": (Effect.DELETE, "python.os.remove"),
+    "os.unlink": (Effect.DELETE, "python.os.unlink"),
+    "os.rmdir": (Effect.DELETE, "python.os.rmdir"),
+    "os.removedirs": (Effect.DELETE, "python.os.removedirs"),
+    "os.makedirs": (Effect.WRITE, "python.os.makedirs"),
+    "os.mkdir": (Effect.WRITE, "python.os.mkdir"),
+    "os.chmod": (Effect.WRITE, "python.os.chmod"),
+    "os.chown": (Effect.WRITE, "python.os.chown"),
+    "os.lchown": (Effect.WRITE, "python.os.chown"),
+    "os.utime": (Effect.WRITE, "python.os.utime"),
+    "os.truncate": (Effect.WRITE, "python.os.truncate"),
+    "os.listdir": (Effect.READ, "python.os.listdir"),
+    "os.scandir": (Effect.READ, "python.os.listdir"),
+    "os.walk": (Effect.READ, "python.os.walk"),
+    "os.stat": (Effect.READ, "python.os.stat"),
+    "os.lstat": (Effect.READ, "python.os.stat"),
+    "os.access": (Effect.READ, "python.os.stat"),
+    "os.path.exists": (Effect.READ, "python.os.stat"),
+    "os.path.lexists": (Effect.READ, "python.os.stat"),
+    "os.path.isfile": (Effect.READ, "python.os.stat"),
+    "os.path.isdir": (Effect.READ, "python.os.stat"),
+    "os.path.islink": (Effect.READ, "python.os.stat"),
+    "os.path.getsize": (Effect.READ, "python.os.stat"),
+    "os.path.getmtime": (Effect.READ, "python.os.stat"),
+    "os.path.getatime": (Effect.READ, "python.os.stat"),
+    "os.path.getctime": (Effect.READ, "python.os.stat"),
+    "shutil.rmtree": (Effect.DELETE, "python.shutil.rmtree"),
+    "shutil.chown": (Effect.WRITE, "python.shutil.chown"),
+}
+_DEFAULT_CURRENT_DIRECTORY = frozenset({"os.listdir", "os.scandir"})
+
+# qualified name -> effect on the first path, effect on the second path, rule prefix.
+_TWO_PATH_CALLS: dict[str, tuple[Effect | None, Effect, str]] = {
+    "os.rename": (Effect.DELETE, Effect.WRITE, "python.os.rename"),
+    "os.renames": (Effect.DELETE, Effect.WRITE, "python.os.rename"),
+    "os.replace": (Effect.DELETE, Effect.WRITE, "python.os.replace"),
+    "os.symlink": (None, Effect.WRITE, "python.os.symlink"),
+    "os.link": (None, Effect.WRITE, "python.os.link"),
+    "shutil.copy": (Effect.READ, Effect.WRITE, "python.shutil.copy"),
+    "shutil.copy2": (Effect.READ, Effect.WRITE, "python.shutil.copy"),
+    "shutil.copyfile": (Effect.READ, Effect.WRITE, "python.shutil.copy"),
+    "shutil.copytree": (Effect.READ, Effect.WRITE, "python.shutil.copytree"),
+    "shutil.copymode": (Effect.READ, Effect.WRITE, "python.shutil.copy"),
+    "shutil.copystat": (Effect.READ, Effect.WRITE, "python.shutil.copy"),
+    "shutil.move": (Effect.DELETE, Effect.WRITE, "python.shutil.move"),
+}
+
+_OPEN_CALLS = frozenset({"open", "io.open", "io.FileIO"})
+_SUBPROCESS_CALLS = frozenset({"os.system", "os.popen", "os.fork", "os.forkpty", "os.startfile"})
+_SUBPROCESS_PREFIXES = ("subprocess.", "os.exec", "os.spawn", "os.posix_spawn")
+# Calls that start the program of an argument vector, or shell source when `shell=True`.
+_PROCESS_CALLS = frozenset(
+    {
+        "subprocess.Popen",
+        "subprocess.call",
+        "subprocess.check_call",
+        "subprocess.check_output",
+        "subprocess.run",
+    }
+)
+# Calls whose first argument is always shell source.
+_SHELL_CALLS = frozenset(
+    {"os.popen", "os.system", "subprocess.getoutput", "subprocess.getstatusoutput"}
+)
+# Keywords of the process calls that decide which program starts, where, and with which
+# variables. The analyser reads them.
+_PROCESS_COMMAND_KEYWORDS = frozenset({"args", "cwd", "env", "shell"})
+# Keywords of the process calls that change none of these. A keyword outside both sets, such
+# as `executable` or `preexec_fn`, makes the call opaque.
+_PROCESS_PLAIN_KEYWORDS = frozenset(
+    {
+        "bufsize",
+        "capture_output",
+        "check",
+        "close_fds",
+        "encoding",
+        "errors",
+        "input",
+        "pass_fds",
+        "pipesize",
+        "restore_signals",
+        "start_new_session",
+        "stderr",
+        "stdin",
+        "stdout",
+        "text",
+        "timeout",
+        "universal_newlines",
+    }
+)
+# Names through which the source can change the environment of the programs it starts.
+_ENVIRONMENT_NAMES = frozenset({"os.environ", "os.environb", "os.putenv", "os.unsetenv"})
+# `sys.executable` is the interpreter that runs the source. As the program of a command it is
+# modelled as this command.
+_INTERPRETER_NAME = "sys.executable"
+_INTERPRETER_COMMAND = "python3"
+_HTTP_VERBS = frozenset({"get", "post", "put", "patch", "delete", "head", "options"})
+_HTTP_CLIENTS = frozenset({"requests", "httpx"})
+_HTTP_CONNECTIONS = frozenset({"http.client.HTTPConnection", "http.client.HTTPSConnection"})
+_DYNAMIC_EXEC_CALLS = frozenset({"exec", "eval", "__import__", "breakpoint"})
+_REFLECTION_CALLS = frozenset({"getattr", "setattr", "delattr", "globals", "locals", "vars"})
+
+# Path method -> (effect, rule) on the path itself.
+_PATH_METHODS: dict[str, tuple[Effect, str]] = {
+    "read_text": (Effect.READ, "python.path.read_text"),
+    "read_bytes": (Effect.READ, "python.path.read_bytes"),
+    "write_text": (Effect.WRITE, "python.path.write_text"),
+    "write_bytes": (Effect.WRITE, "python.path.write_bytes"),
+    "unlink": (Effect.DELETE, "python.path.unlink"),
+    "rmdir": (Effect.DELETE, "python.path.rmdir"),
+    "mkdir": (Effect.WRITE, "python.path.mkdir"),
+    "touch": (Effect.WRITE, "python.path.touch"),
+    "chmod": (Effect.WRITE, "python.path.chmod"),
+    "lchmod": (Effect.WRITE, "python.path.chmod"),
+    "symlink_to": (Effect.WRITE, "python.path.symlink_to"),
+    "hardlink_to": (Effect.WRITE, "python.path.hardlink_to"),
+    "iterdir": (Effect.READ, "python.path.iterdir"),
+    "glob": (Effect.READ, "python.path.glob"),
+    "rglob": (Effect.READ, "python.path.glob"),
+    "exists": (Effect.READ, "python.path.stat"),
+    "is_file": (Effect.READ, "python.path.stat"),
+    "is_dir": (Effect.READ, "python.path.stat"),
+    "is_symlink": (Effect.READ, "python.path.stat"),
+    "stat": (Effect.READ, "python.path.stat"),
+    "lstat": (Effect.READ, "python.path.stat"),
+    "samefile": (Effect.READ, "python.path.stat"),
+    "owner": (Effect.READ, "python.path.stat"),
+    "group": (Effect.READ, "python.path.stat"),
+}
+_PATH_MOVE_METHODS = frozenset({"rename", "replace"})
+_PATH_PURE_METHODS = frozenset(
+    {
+        "absolute",
+        "as_posix",
+        "as_uri",
+        "expanduser",
+        "is_absolute",
+        "is_relative_to",
+        "joinpath",
+        "match",
+        "relative_to",
+        "resolve",
+        "with_name",
+        "with_stem",
+        "with_suffix",
+    }
+)
+# Method names that mean a file effect when the receiver is not a known value. `replace` is
+# counted only with one argument, because `str.replace` takes two. `group` and `owner` are
+# left out, because they are common methods of other objects, such as a regular expression match.
+_FILE_METHOD_NAMES = (frozenset(_PATH_METHODS) - {"group", "owner"}) | _PATH_MOVE_METHODS | {"open"}
+_TEXT_METHODS = frozenset(
+    {
+        "format",
+        "lower",
+        "lstrip",
+        "removeprefix",
+        "removesuffix",
+        "replace",
+        "rstrip",
+        "strip",
+        "upper",
+    }
+)
+
+
+@dataclass
+class _Bindings:
+    """What the names of the source are bound to.
+
+    `constants` holds a name only when the whole source binds it once, with a plain assignment.
+    `imports` holds a name only when every binding of it is the same import. Any other name
+    has a value this analyser does not follow.
+    """
+
+    constants: dict[str, ast.expr]
+    imports: dict[str, str]
+    bound: frozenset[str]
+    opaque: list[str]
+
+
+def _collect_bindings(tree: ast.Module) -> _Bindings:
+    assigned: dict[str, list[ast.expr]] = {}
+    imported: dict[str, set[str]] = {}
+    other: set[str] = set()
+    opaque: list[str] = []
+    plain_targets: set[int] = set()
+
+    # `ast.walk` yields a parent before its children, so the target of a plain assignment is
+    # registered before the walk reaches the `Name` node itself.
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    assigned.setdefault(target.id, []).append(node.value)
+                    plain_targets.add(id(target))
+        elif isinstance(node, ast.AnnAssign):
+            if isinstance(node.target, ast.Name) and node.value is not None:
+                assigned.setdefault(node.target.id, []).append(node.value)
+                plain_targets.add(id(node.target))
+        elif isinstance(node, ast.Name):
+            if isinstance(node.ctx, ast.Store | ast.Del) and id(node) not in plain_targets:
+                other.add(node.id)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                top_level = alias.name.split(".")[0]
+                _check_module(top_level, opaque)
+                if alias.asname is None:
+                    imported.setdefault(top_level, set()).add(top_level)
+                else:
+                    imported.setdefault(alias.asname, set()).add(alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            if node.level > 0 or node.module is None:
+                opaque.append("python:import:.")
+                other.update(alias.asname or alias.name for alias in node.names)
+                continue
+            _check_module(node.module.split(".")[0], opaque)
+            for alias in node.names:
+                if alias.name == "*":
+                    opaque.append(OPAQUE_IMPORT_STAR)
+                else:
+                    qualified = f"{node.module}.{alias.name}"
+                    imported.setdefault(alias.asname or alias.name, set()).add(qualified)
+        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            other.add(node.name)
+        elif isinstance(node, ast.arg):
+            other.add(node.arg)
+        elif isinstance(node, ast.ExceptHandler | ast.MatchAs | ast.MatchStar):
+            if node.name is not None:
+                other.add(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest is not None:
+            other.add(node.rest)
+
+    constants = {
+        name: values[0]
+        for name, values in assigned.items()
+        if len(values) == 1 and name not in other and name not in imported
+    }
+    imports = {
+        name: next(iter(targets))
+        for name, targets in imported.items()
+        if len(targets) == 1 and name not in other and name not in assigned
+    }
+    return _Bindings(
+        constants=constants,
+        imports=imports,
+        bound=frozenset(assigned) | frozenset(imported) | frozenset(other),
+        opaque=opaque,
+    )
+
+
+def _check_module(top_level: str, opaque: list[str]) -> None:
+    if top_level not in _PURE_MODULES and top_level not in _MODELLED_MODULES:
+        opaque.append(f"python:import:{top_level}")
+
+
+def _mode_effects(mode: str) -> tuple[bool, bool]:
+    """Return (reads, writes) for an `open` mode string."""
+    creates = any(letter in mode for letter in "wax")
+    updates = "+" in mode
+    reads = "r" in mode or not creates or ("a" in mode and updates)
+    return reads, creates or updates
+
+
+def _has_dynamic_arguments(call: ast.Call) -> bool:
+    return any(isinstance(argument, ast.Starred) for argument in call.args) or any(
+        keyword.arg is None for keyword in call.keywords
+    )
+
+
+def _is_none(node: ast.expr) -> bool:
+    return isinstance(node, ast.Constant) and node.value is None
+
+
+def _flag(node: ast.expr | None) -> bool | None:
+    """Return the value of a flag argument, or None when it is not a constant.
+
+    A flag that is missing or None is off.
+    """
+    if node is None or _is_none(node):
+        return False
+    if isinstance(node, ast.Constant) and type(node.value) is bool:
+        return node.value
+    return None
+
+
+def _without_known_directory(command: PythonCommand) -> PythonCommand:
+    """Return the command as it is after an `os.chdir`: only an absolute directory is kept."""
+    if command.cwd is not None and command.cwd.startswith("/"):
+        return command
+    return replace(command, cwd=None, has_unknown_cwd=True)
+
+
+def _argument(call: ast.Call, index: int, name: str | None) -> ast.expr | None:
+    if index < len(call.args):
+        return call.args[index]
+    if name is not None:
+        for keyword in call.keywords:
+            if keyword.arg == name:
+                return keyword.value
+    return None
+
+
+class _Analyser:
+    def __init__(self, tree: ast.Module) -> None:
+        self._tree = tree
+        self._bindings = _collect_bindings(tree)
+        self._effects: dict[PythonEffect, None] = {}
+        self._opaque: dict[str, None] = dict.fromkeys(self._bindings.opaque)
+        self._hosts: dict[str, None] = {}
+        self._commands: dict[PythonCommand, None] = {}
+        self._changes_directory = False
+        self._changes_environment = False
+        self._rebinds_interpreter = False
+        # id of every `Name` node that reads a name, by name.
+        self._reads: dict[str, set[int]] = {}
+        # id of every node that is the command of a process call.
+        self._process_commands: set[int] = set()
+
+    def run(self) -> None:
+        nodes = list(ast.walk(self._tree))
+        calls = [node for node in nodes if isinstance(node, ast.Call)]
+        calls.sort(key=lambda call: (call.lineno, call.col_offset))
+        self._survey(nodes, calls)
+        for call in calls:
+            self._call(call)
+        self._indirect_references(nodes, calls)
+
+    def _survey(self, nodes: list[ast.AST], calls: list[ast.Call]) -> None:
+        """Collect the facts about the whole source that the model of a process call needs."""
+        for node in nodes:
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                self._reads.setdefault(node.id, set()).add(id(node))
+            if isinstance(node, ast.Attribute) and node.attr == "executable":
+                self._rebinds_interpreter |= not isinstance(node.ctx, ast.Load)
+            if isinstance(node, ast.Name | ast.Attribute):
+                self._changes_environment |= self._qualified_name(node) in _ENVIRONMENT_NAMES
+        for call in calls:
+            if self._qualified_name(call.func) in _PROCESS_CALLS:
+                command = _argument(call, 0, "args")
+                if command is not None:
+                    self._process_commands.add(id(command))
+
+    def _indirect_references(self, nodes: list[ast.AST], calls: list[ast.Call]) -> None:
+        """Report a function with an effect that is used as a value instead of being called.
+
+        Three kinds of reference are not reported: the function of a call, which `_call`
+        handles; the inner part of a dotted name; and the value of a plain assignment, because
+        a call through the assigned name is resolved to the function.
+        """
+        handled = {id(call.func) for call in calls}
+        handled.update(id(node.value) for node in nodes if isinstance(node, ast.Attribute))
+        handled.update(id(value) for value in self._bindings.constants.values())
+        for node in nodes:
+            if not isinstance(node, ast.Name | ast.Attribute) or id(node) in handled:
+                continue
+            if not isinstance(node.ctx, ast.Load):
+                continue
+            qualified = self._qualified_name(node)
+            if qualified is not None:
+                if self._has_effect(qualified):
+                    self._add_opaque(f"python:indirect-call:{qualified}")
+            elif (
+                isinstance(node, ast.Attribute)
+                and node.attr in _FILE_METHOD_NAMES
+                and not isinstance(self._evaluate(node.value), _Text)
+            ):
+                self._add_opaque(f"python:indirect-call:.{node.attr}")
+
+    def _has_effect(self, qualified: str) -> bool:
+        """True when calling this name can have an effect, modelled or not."""
+        if (
+            qualified in _DYNAMIC_EXEC_CALLS
+            or qualified in _REFLECTION_CALLS
+            or qualified in _OPEN_CALLS
+            or qualified in _ONE_PATH_CALLS
+            or qualified in _TWO_PATH_CALLS
+            or self._is_unbound_path_method(qualified)
+        ):
+            return True
+        if qualified.partition(".")[0] not in _MODELLED_MODULES:
+            return False
+        return not (
+            self._is_pure(qualified)
+            or qualified in _PURE_VALUES
+            or _OS_CONSTANT.fullmatch(qualified) is not None
+        )
+
+    def result(self) -> PythonAnalysis:
+        effects = list(self._effects)
+        commands = list(self._commands)
+        if self._changes_directory:
+            # After `os.chdir` a relative path no longer refers to the caller's directory.
+            if any(not effect.path.startswith("/") for effect in effects):
+                self._opaque.setdefault(OPAQUE_DYNAMIC_PATH)
+            effects = [effect for effect in effects if effect.path.startswith("/")]
+            commands = list(dict.fromkeys(map(_without_known_directory, commands)))
+        return PythonAnalysis(
+            effects=tuple(effects),
+            opaque=tuple(self._opaque),
+            hosts=tuple(self._hosts),
+            commands=tuple(commands),
+        )
+
+    # -- names and values ---------------------------------------------------------------
+
+    def _qualified_name(self, node: ast.expr, depth: int = 0) -> str | None:
+        """Resolve `os.path.join`, or an alias of it, to its dotted name."""
+        if depth > _MAX_DEPTH:
+            return None
+        if isinstance(node, ast.Name):
+            if node.id in self._bindings.imports:
+                return self._bindings.imports[node.id]
+            if node.id in self._bindings.constants:
+                return self._qualified_name(self._bindings.constants[node.id], depth + 1)
+            if node.id not in self._bindings.bound:
+                return node.id
+            return None
+        if isinstance(node, ast.Attribute):
+            base = self._qualified_name(node.value, depth + 1)
+            return None if base is None else f"{base}.{node.attr}"
+        return None
+
+    def _evaluate(self, node: ast.expr, depth: int = 0) -> _Value:
+        """Return the constant value of an expression, or None when it is not constant."""
+        if depth > _MAX_DEPTH:
+            return None
+        if isinstance(node, ast.Constant):
+            return _Text(node.value) if isinstance(node.value, str) else None
+        if isinstance(node, ast.Name):
+            bound = self._bindings.constants.get(node.id)
+            return None if bound is None else self._evaluate(bound, depth + 1)
+        if isinstance(node, ast.JoinedStr):
+            return self._evaluate_fstring(node, depth)
+        if isinstance(node, ast.BinOp):
+            return self._evaluate_operator(node, depth)
+        if isinstance(node, ast.Call):
+            return self._evaluate_call(node, depth)
+        if isinstance(node, ast.Attribute):
+            return self._evaluate_attribute(node, depth)
+        return None
+
+    def _evaluate_text(self, node: ast.expr, depth: int = 0) -> str | None:
+        """Return the text of a constant string or path expression."""
+        value = self._evaluate(node, depth)
+        if isinstance(value, _Text | _PathObject):
+            return value.value
+        return None
+
+    def _evaluate_fstring(self, node: ast.JoinedStr, depth: int) -> _Value:
+        parts: list[str] = []
+        for part in node.values:
+            if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                parts.append(part.value)
+                continue
+            if not isinstance(part, ast.FormattedValue):
+                return None
+            if part.conversion != -1 or part.format_spec is not None:
+                return None
+            inner = part.value
+            if isinstance(inner, ast.Constant) and type(inner.value) is int:
+                parts.append(str(inner.value))
+                continue
+            text = self._evaluate_text(inner, depth + 1)
+            if text is None:
+                return None
+            parts.append(text)
+        return _Text("".join(parts))
+
+    def _evaluate_operator(self, node: ast.BinOp, depth: int) -> _Value:
+        left = self._evaluate(node.left, depth + 1)
+        if isinstance(node.op, ast.Mod) and isinstance(left, _Text):
+            return self._evaluate_percent(left.value, node.right, depth)
+        right = self._evaluate(node.right, depth + 1)
+        if isinstance(node.op, ast.Add) and isinstance(left, _Text) and isinstance(right, _Text):
+            return _Text(left.value + right.value)
+        if (
+            isinstance(node.op, ast.Div)
+            and isinstance(left, _Text | _PathObject)
+            and isinstance(right, _Text | _PathObject)
+            and (isinstance(left, _PathObject) or isinstance(right, _PathObject))
+        ):
+            return _PathObject(posixpath.join(left.value, right.value))
+        return None
+
+    def _evaluate_percent(self, template: str, operand: ast.expr, depth: int) -> _Value:
+        items = operand.elts if isinstance(operand, ast.Tuple) else [operand]
+        values: list[str] = []
+        for item in items:
+            text = self._evaluate_text(item, depth + 1)
+            if text is None:
+                return None
+            values.append(text)
+        try:
+            return _Text(template % tuple(values))
+        except (TypeError, ValueError, KeyError):
+            return None
+
+    def _evaluate_attribute(self, node: ast.Attribute, depth: int) -> _Value:
+        receiver = self._evaluate(node.value, depth + 1)
+        if not isinstance(receiver, _PathObject):
+            return None
+        if node.attr == "parent":
+            return _PathObject(posixpath.dirname(receiver.value.rstrip("/")) or _anchor(receiver))
+        name = posixpath.basename(receiver.value.rstrip("/"))
+        stem, suffix = posixpath.splitext(name)
+        if node.attr == "name":
+            return _Text(name)
+        if node.attr == "stem":
+            return _Text(stem)
+        if node.attr == "suffix":
+            return _Text(suffix)
+        return None
+
+    def _evaluate_call(self, call: ast.Call, depth: int) -> _Value:
+        if _has_dynamic_arguments(call):
+            return None
+        qualified = self._qualified_name(call.func)
+        if qualified is not None:
+            return self._evaluate_function(qualified, call, depth)
+        if isinstance(call.func, ast.Attribute):
+            return self._evaluate_method(call.func, call, depth)
+        return None
+
+    def _evaluate_function(self, qualified: str, call: ast.Call, depth: int) -> _Value:
+        if qualified == "urllib.request.Request":
+            return _Request()
+        if call.keywords:
+            return None
+        if qualified == "os.getcwd" and not call.args:
+            return _Text(".")
+        if qualified in _PATH_CWD_CALLS and not call.args:
+            return _PathObject(".")
+        texts: list[str] = []
+        for argument in call.args:
+            text = self._evaluate_text(argument, depth + 1)
+            if text is None:
+                return None
+            texts.append(text)
+        if qualified in _PATH_CLASSES:
+            return _PathObject(posixpath.join(*texts) if texts else ".")
+        if qualified == "os.path.join" and texts:
+            return _Text(posixpath.join(*texts))
+        if len(texts) != 1:
+            return None
+        (text,) = texts
+        if qualified in {"str", "os.fspath"}:
+            return _Text(text)
+        if qualified in {"os.path.abspath", "os.path.normpath", "os.path.realpath"}:
+            return _Text(posixpath.normpath(text))
+        if qualified == "os.path.dirname":
+            return _Text(posixpath.dirname(text))
+        if qualified == "os.path.basename":
+            return _Text(posixpath.basename(text))
+        if qualified == "os.path.expanduser" and not text.startswith("~"):
+            return _Text(text)
+        return None
+
+    def _evaluate_method(self, function: ast.Attribute, call: ast.Call, depth: int) -> _Value:
+        receiver = self._evaluate(function.value, depth + 1)
+        if isinstance(receiver, _Text):
+            return self._evaluate_text_method(receiver.value, function.attr, call, depth)
+        if not isinstance(receiver, _PathObject) or call.keywords:
+            return None
+        texts: list[str] = []
+        for argument in call.args:
+            text = self._evaluate_text(argument, depth + 1)
+            if text is None:
+                return None
+            texts.append(text)
+        method = function.attr
+        if method == "joinpath":
+            return _PathObject(posixpath.join(receiver.value, *texts))
+        if method in {"resolve", "absolute"} and not texts:
+            return receiver
+        if method == "expanduser" and not texts and not receiver.value.startswith("~"):
+            return receiver
+        if method == "as_posix" and not texts:
+            return _Text(receiver.value)
+        if method == "with_name" and len(texts) == 1:
+            return _PathObject(posixpath.join(posixpath.dirname(receiver.value), texts[0]))
+        if method == "with_suffix" and len(texts) == 1:
+            return _PathObject(posixpath.splitext(receiver.value)[0] + texts[0])
+        return None
+
+    def _evaluate_text_method(
+        self, receiver: str, method: str, call: ast.Call, depth: int
+    ) -> _Value:
+        if method not in _TEXT_METHODS:
+            return None
+        positional: list[str] = []
+        for argument in call.args:
+            text = self._evaluate_text(argument, depth + 1)
+            if text is None:
+                return None
+            positional.append(text)
+        named: dict[str, str] = {}
+        for keyword in call.keywords:
+            text = self._evaluate_text(keyword.value, depth + 1)
+            if text is None or keyword.arg is None:
+                return None
+            named[keyword.arg] = text
+        try:
+            result = getattr(receiver, method)(*positional, **named)
+        except (TypeError, ValueError, KeyError, IndexError, AttributeError):
+            return None
+        return _Text(result) if isinstance(result, str) else None
+
+    # -- recording ----------------------------------------------------------------------
+
+    def _add_opaque(self, reason: str) -> None:
+        self._opaque.setdefault(reason)
+
+    def _add_effect(self, path: str, effect: Effect, rule: str, *, is_glob: bool = False) -> None:
+        if path:
+            self._effects.setdefault(PythonEffect(path, effect, rule, is_glob))
+
+    def _path(self, node: ast.expr | None) -> str | None:
+        """Return the constant path of an argument and report an argument that is not one."""
+        if node is None:
+            return None
+        text = self._evaluate_text(node)
+        if text is None:
+            self._add_opaque(OPAQUE_DYNAMIC_PATH)
+        return text
+
+    def _add_host(self, node: ast.expr | None) -> None:
+        if node is None:
+            return
+        value = self._evaluate(node)
+        if isinstance(value, _Request):
+            return
+        host = url_host(value.value) if isinstance(value, _Text) else None
+        if host is None:
+            self._add_opaque(OPAQUE_DYNAMIC_URL)
+        else:
+            self._hosts.setdefault(host)
+
+    # -- calls --------------------------------------------------------------------------
+
+    def _call(self, call: ast.Call) -> None:
+        qualified = self._qualified_name(call.func)
+        if qualified is not None:
+            self._function_call(qualified, call)
+        elif isinstance(call.func, ast.Attribute):
+            self._method_call(call.func, call)
+
+    def _function_call(self, qualified: str, call: ast.Call) -> None:
+        qualified = qualified.removesuffix(".__call__")
+        root, _, rest = qualified.partition(".")
+        if qualified in _DYNAMIC_EXEC_CALLS:
+            self._add_opaque(OPAQUE_DYNAMIC_EXEC)
+        elif qualified in _REFLECTION_CALLS:
+            self._add_opaque(OPAQUE_REFLECTION)
+        elif qualified in _OPEN_CALLS:
+            self._builtin_open(call)
+        elif qualified == "os.chdir":
+            self._changes_directory = True
+        elif qualified == "runpy.run_path":
+            self._run_path(call)
+        elif qualified in _SUBPROCESS_CALLS or qualified.startswith(_SUBPROCESS_PREFIXES):
+            self._subprocess(qualified, call)
+        elif qualified in _ONE_PATH_CALLS:
+            self._one_path_call(qualified, call)
+        elif qualified in _TWO_PATH_CALLS:
+            self._two_path_call(qualified, call)
+        elif qualified in {"glob.glob", "glob.iglob"}:
+            self._glob(call)
+        elif qualified in {"urllib.request.urlopen", "urllib.request.Request"}:
+            self._add_host(_argument(call, 0, "url"))
+        elif qualified == "urllib.request.urlretrieve":
+            self._add_host(_argument(call, 0, "url"))
+            filename = _argument(call, 1, "filename")
+            if filename is None:
+                self._add_opaque(OPAQUE_DYNAMIC_PATH)
+            else:
+                self._write(filename, "python.urllib.urlretrieve")
+        elif root in _HTTP_CLIENTS and rest in _HTTP_VERBS:
+            self._add_host(_argument(call, 0, "url"))
+        elif root in _HTTP_CLIENTS and rest in {"request", "stream"}:
+            self._add_host(_argument(call, 1, "url"))
+        elif qualified in _HTTP_CONNECTIONS:
+            self._add_host(_argument(call, 0, "host"))
+        elif self._is_unbound_path_method(qualified):
+            self._add_opaque(OPAQUE_DYNAMIC_PATH)
+        elif root in _MODELLED_MODULES and not self._is_pure(qualified):
+            self._add_opaque(f"python:unmodelled-call:{qualified}")
+
+    def _is_pure(self, qualified: str) -> bool:
+        return (
+            qualified in _PURE_CALLS
+            or qualified in _PATH_CLASSES
+            or qualified.startswith(_PURE_PREFIXES)
+        )
+
+    def _is_unbound_path_method(self, qualified: str) -> bool:
+        """True for `Path.read_text(p)`, where the path is an argument, not the receiver."""
+        owner, _, method = qualified.rpartition(".")
+        return owner in _PATH_CLASSES and method in _FILE_METHOD_NAMES
+
+    def _write(self, node: ast.expr, rule: str) -> None:
+        path = self._path(node)
+        if path is not None:
+            self._add_effect(path, Effect.WRITE, rule)
+
+    def _builtin_open(self, call: ast.Call) -> None:
+        if _has_dynamic_arguments(call):
+            self._add_opaque(OPAQUE_DYNAMIC_PATH)
+            return
+        target = _argument(call, 0, "file")
+        if isinstance(target, ast.Constant) and isinstance(target.value, int):
+            # An integer is an open file descriptor such as standard input, not a path.
+            return
+        self._open(call, self._path(target), mode_index=1, rule="python.open")
+
+    def _open(self, call: ast.Call, path: str | None, *, mode_index: int, rule: str) -> None:
+        """Record the effect of opening `path` with the mode argument of `call`."""
+        mode_node = _argument(call, mode_index, "mode")
+        if mode_node is None:
+            mode = "r"
+        elif isinstance(mode_node, ast.Constant) and isinstance(mode_node.value, str):
+            mode = mode_node.value
+        else:
+            self._add_opaque(OPAQUE_DYNAMIC_MODE)
+            return
+        if path is None:
+            return
+        reads, writes = _mode_effects(mode)
+        if reads:
+            self._add_effect(path, Effect.READ, f"{rule}.read")
+        if writes:
+            self._add_effect(path, Effect.WRITE, f"{rule}.write")
+
+    def _one_path_call(self, qualified: str, call: ast.Call) -> None:
+        effect, rule = _ONE_PATH_CALLS[qualified]
+        if _has_dynamic_arguments(call):
+            self._add_opaque(OPAQUE_DYNAMIC_PATH)
+            return
+        target = _argument(call, 0, "path") or _argument(call, 0, "top")
+        if target is None and qualified in _DEFAULT_CURRENT_DIRECTORY:
+            self._add_effect(".", effect, rule)
+            return
+        path = self._path(target)
+        if path is not None:
+            self._add_effect(path, effect, rule)
+
+    def _two_path_call(self, qualified: str, call: ast.Call) -> None:
+        first_effect, second_effect, rule = _TWO_PATH_CALLS[qualified]
+        if _has_dynamic_arguments(call):
+            self._add_opaque(OPAQUE_DYNAMIC_PATH)
+            return
+        source = _argument(call, 0, "src")
+        destination = _argument(call, 1, "dst")
+        if source is None or destination is None:
+            self._add_opaque(OPAQUE_DYNAMIC_PATH)
+            return
+        if first_effect is not None:
+            source_path = self._path(source)
+            if source_path is not None:
+                self._add_effect(source_path, first_effect, f"{rule}.source")
+        destination_path = self._path(destination)
+        if destination_path is not None:
+            self._add_effect(destination_path, second_effect, f"{rule}.dest")
+
+    def _glob(self, call: ast.Call) -> None:
+        if _has_dynamic_arguments(call) or any(
+            keyword.arg not in {"pathname", "recursive"} for keyword in call.keywords
+        ):
+            self._add_opaque(OPAQUE_DYNAMIC_PATH)
+            return
+        pattern = self._path(_argument(call, 0, "pathname"))
+        if pattern is not None:
+            self._add_effect(pattern, Effect.READ, "python.glob", is_glob=True)
+
+    def _subprocess(self, qualified: str, call: ast.Call) -> None:
+        command: PythonCommand | None = None
+        if qualified in _SHELL_CALLS:
+            command = self._shell_call(call)
+        elif qualified in _PROCESS_CALLS:
+            command = self._process_call(call)
+        if command is None:
+            self._add_opaque(OPAQUE_SUBPROCESS)
+        else:
+            self._commands.setdefault(command)
+
+    def _shell_call(self, call: ast.Call) -> PythonCommand | None:
+        """Return the command of `os.system` and the like, or None when it is not constant."""
+        if _has_dynamic_arguments(call):
+            return None
+        source = _argument(call, 0, "command") or _argument(call, 0, "cmd")
+        text = None if source is None else self._constant_string(source)
+        if text is None:
+            return None
+        return PythonCommand(
+            CommandForm.SHELL, (text,), inherits_environment=not self._changes_environment
+        )
+
+    def _process_call(self, call: ast.Call) -> PythonCommand | None:
+        """Return the command of `subprocess.run` and the like, or None when it is not known.
+
+        The call is known when its program and arguments are constant and nothing else in
+        the call can change which program starts.
+        """
+        if _has_dynamic_arguments(call) or len(call.args) > 1:
+            return None
+        keywords = {
+            keyword.arg: keyword.value for keyword in call.keywords if keyword.arg is not None
+        }
+        if not keywords.keys() <= _PROCESS_COMMAND_KEYWORDS | _PROCESS_PLAIN_KEYWORDS:
+            return None
+        target = _argument(call, 0, "args")
+        uses_shell = _flag(keywords.get("shell"))
+        if target is None or uses_shell is None:
+            return None
+        words: tuple[str, ...] | None
+        if uses_shell:
+            text = self._constant_string(target)
+            words = None if text is None else (text,)
+        else:
+            words = self._argv(target)
+        if not words:
+            return None
+        directory = keywords.get("cwd")
+        cwd = None if directory is None or _is_none(directory) else self._evaluate_text(directory)
+        environment = keywords.get("env")
+        return PythonCommand(
+            CommandForm.SHELL if uses_shell else CommandForm.ARGV,
+            words,
+            cwd=cwd,
+            has_unknown_cwd=cwd is None and directory is not None and not _is_none(directory),
+            inherits_environment=not self._changes_environment
+            and (environment is None or _is_none(environment)),
+        )
+
+    def _constant_string(self, node: ast.expr) -> str | None:
+        value = self._evaluate(node)
+        return value.value if isinstance(value, _Text) else None
+
+    def _argv(self, node: ast.expr, depth: int = 0) -> tuple[str, ...] | None:
+        """Return a constant argument vector: a list or tuple of words, or one word."""
+        if depth > _MAX_DEPTH:
+            return None
+        if isinstance(node, ast.Name) and node.id in self._bindings.constants:
+            bound = self._bindings.constants[node.id]
+            if isinstance(bound, ast.List) and not self._is_command_only(node.id):
+                return None
+            return self._argv(bound, depth + 1)
+        if not isinstance(node, ast.List | ast.Tuple):
+            word = self._evaluate_text(node)
+            return None if word is None else (word,)
+        words: list[str] = []
+        for index, element in enumerate(node.elts):
+            word = self._program(element) if index == 0 else self._evaluate_text(element)
+            if word is None:
+                return None
+            words.append(word)
+        return tuple(words)
+
+    def _is_command_only(self, name: str) -> bool:
+        """True when a name is read only as the command of process calls.
+
+        A list is mutable. Any other use of the name, such as `name.append(...)` or
+        `other = name`, can change the list before the call.
+        """
+        return self._reads.get(name, set()) <= self._process_commands
+
+    def _program(self, node: ast.expr) -> str | None:
+        """Return the first word of an argument vector."""
+        if self._qualified_name(node) == _INTERPRETER_NAME and not self._rebinds_interpreter:
+            return _INTERPRETER_COMMAND
+        return self._evaluate_text(node)
+
+    def _run_path(self, call: ast.Call) -> None:
+        target = None if _has_dynamic_arguments(call) else _argument(call, 0, "path_name")
+        path = None if target is None else self._evaluate_text(target)
+        if path:
+            self._commands.setdefault(PythonCommand(CommandForm.SCRIPT, (path,)))
+        else:
+            self._add_opaque(OPAQUE_DYNAMIC_EXEC)
+
+    def _method_call(self, function: ast.Attribute, call: ast.Call) -> None:
+        method = function.attr
+        receiver = self._evaluate(function.value)
+        if isinstance(receiver, _PathObject):
+            self._path_method(receiver.value, method, call)
+        elif receiver is None and self._is_file_method(method, call):
+            self._add_opaque(OPAQUE_DYNAMIC_PATH)
+
+    def _is_file_method(self, method: str, call: ast.Call) -> bool:
+        if method == "replace":
+            return len(call.args) == 1 and not call.keywords
+        return method in _FILE_METHOD_NAMES
+
+    def _path_method(self, path: str, method: str, call: ast.Call) -> None:
+        if method in _PATH_METHODS:
+            effect, rule = _PATH_METHODS[method]
+            self._add_effect(path, effect, rule)
+        elif method == "open":
+            if _has_dynamic_arguments(call):
+                self._add_opaque(OPAQUE_DYNAMIC_MODE)
+            else:
+                self._open(call, path, mode_index=0, rule="python.path.open")
+        elif method in _PATH_MOVE_METHODS:
+            self._add_effect(path, Effect.DELETE, f"python.path.{method}.source")
+            target = _argument(call, 0, "target")
+            if target is None or _has_dynamic_arguments(call):
+                self._add_opaque(OPAQUE_DYNAMIC_PATH)
+            else:
+                self._write(target, f"python.path.{method}.dest")
+        elif method not in _PATH_PURE_METHODS:
+            self._add_opaque(f"python:unmodelled-call:Path.{method}")
+
+
+def _anchor(path: _PathObject) -> str:
+    """Return what `Path.parent` gives when no directory part is left."""
+    return "/" if path.value.startswith("/") else "."

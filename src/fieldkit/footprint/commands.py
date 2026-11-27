@@ -1,0 +1,2104 @@
+"""Effect models for individual commands.
+
+A model receives the evaluated arguments of one command and reports, through a
+`CommandContext`, which files the command reads, writes, deletes or executes. A model reports
+only what the command line determines. It turns everything else into an opaque reason:
+
+- an argument whose value is not statically known: `unresolved:<text>`;
+- an option the model does not know, or one whose effect depends on data the analyser cannot
+  see (a list of file names in a file, the members of an archive): `unmodelled-option:...`;
+- a script in a small language that can name files itself (sed, awk): `sed:unmodelled-script`,
+  `awk:unmodelled-program`;
+- a program that runs other programs with arguments the analyser cannot see: `find:-exec`,
+  `xargs:<command>`.
+
+Option tables follow GNU coreutils. An option that is not in a table is reported, never
+guessed, because a guess about whether it takes a value would move every later operand.
+"""
+
+from __future__ import annotations
+
+import posixpath
+import re
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Protocol
+
+from fieldkit.model import Effect
+
+RULE_UNKNOWN_COMMAND_ARGUMENT = "arg.unknown-command"
+RULE_PROGRAM_ARGUMENT = "arg.exec"
+
+# Directories of system programs. A command given with one of these prefixes, such as
+# `/usr/bin/cat`, is modelled by its base name.
+SYSTEM_BINARY_DIRECTORIES = frozenset(
+    {"/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/local/bin", "/opt/homebrew/bin"}
+)
+
+# Operators of `test`, `[` and `[[` that look at a file.
+FILE_TEST_OPERATORS = frozenset(
+    {"-b", "-c", "-d", "-e", "-f", "-g", "-h", "-k", "-p", "-r", "-s", "-u", "-w", "-x"}
+    | {"-G", "-L", "-N", "-O", "-S"}
+)
+FILE_COMPARISON_OPERATORS = frozenset({"-nt", "-ot", "-ef"})
+RULE_TEST_OPERAND = "cmd.test.operand"
+
+_GLOB_CHARACTERS = "*?["
+
+
+def escape_glob(text: str) -> str:
+    """Quote glob characters so that `text` matches only itself inside a pattern."""
+    return "".join(f"[{char}]" if char in _GLOB_CHARACTERS else char for char in text)
+
+
+@dataclass(frozen=True)
+class Argument:
+    """One word of a command after shell expansion.
+
+    `value` is None when the word depends on something the analyser cannot know. `unresolved`
+    then names the unknown parts, such as `$OUT` or `$(date)`. When `is_glob` is set, `value`
+    is a pattern: its literal glob characters are quoted with `escape_glob`.
+    """
+
+    value: str | None
+    source: str
+    is_glob: bool = False
+    unresolved: tuple[str, ...] = ()
+
+    @classmethod
+    def literal(cls, value: str) -> Argument:
+        return cls(value=value, source=value)
+
+    def derive(self, value: str) -> Argument:
+        """Return an argument made from part of this one, such as the value of `--file=x`."""
+        return Argument(value=value, source=self.source, is_glob=self.is_glob)
+
+
+class StdinKind(Enum):
+    INHERITED = "inherited"
+    PIPE = "pipe"
+    TEXT = "text"
+    FILE = "file"
+
+
+@dataclass(frozen=True)
+class Stdin:
+    """Where the standard input of a command comes from.
+
+    `content` is the text of a here-document or here-string for `TEXT` and the path for `FILE`.
+    """
+
+    kind: StdinKind
+    content: Argument | None = None
+
+
+class CommandContext(Protocol):
+    """What a model can report and ask for. The shell analyser implements it."""
+
+    @property
+    def stdin(self) -> Stdin: ...
+
+    def effect(self, argument: Argument, effect: Effect, rule: str) -> None:
+        """Record an effect on the path named by `argument`."""
+
+    def execute(self, program: Argument, arguments: Sequence[Argument], rule: str) -> None:
+        """Record that a program file runs with these arguments."""
+
+    def opaque(self, reason: str) -> None: ...
+
+    def unresolved(self, argument: Argument) -> None:
+        """Report an argument whose value is unknown. Does nothing for a known argument."""
+
+    def contact(self, url: Argument) -> None:
+        """Record the host of a URL the command contacts."""
+
+    def change_directory(self, target: Argument | None) -> None:
+        """Change the working directory. None means the new directory is unknown."""
+
+    def forget_variables(self, names: Sequence[str] | None) -> None:
+        """Mark shell variables as unknown. None means all of them."""
+
+    def run_argv(self, argv: Sequence[Argument]) -> None:
+        """Analyse another command given as a list of words."""
+
+    def run_shell(self, script: Argument, *, isolated: bool) -> None:
+        """Analyse shell source. `isolated` is true when it runs in a child shell."""
+
+    def run_python(self, source: Argument) -> None:
+        """Analyse Python source."""
+
+
+CommandModel = Callable[[CommandContext, Sequence[Argument]], None]
+
+
+# -- helpers ----------------------------------------------------------------------------------
+
+
+def _join(directory: Argument, name: Argument) -> Argument:
+    """Return the path of `name` inside `directory`."""
+    if directory.value is None or name.value is None:
+        return Argument(
+            value=None,
+            source=f"{directory.source}/{name.source}",
+            unresolved=directory.unresolved + name.unresolved,
+        )
+    is_glob = directory.is_glob or name.is_glob
+    left = escape_glob(directory.value) if is_glob and not directory.is_glob else directory.value
+    right = escape_glob(name.value) if is_glob and not name.is_glob else name.value
+    return Argument(
+        value=posixpath.join(left, right),
+        source=f"{directory.source}/{name.source}",
+        is_glob=is_glob,
+    )
+
+
+def _base_name(argument: Argument) -> Argument:
+    if argument.value is None:
+        return argument
+    return argument.derive(posixpath.basename(argument.value.rstrip("/")))
+
+
+def _with_suffix(argument: Argument, suffix: str) -> Argument:
+    if argument.value is None:
+        return argument
+    return argument.derive(argument.value + (escape_glob(suffix) if argument.is_glob else suffix))
+
+
+def _names_directory(argument: Argument) -> bool:
+    """True when the text of a path can only name a directory."""
+    value = argument.value
+    return value is not None and (value.endswith("/") or posixpath.basename(value) in {".", ".."})
+
+
+def _is_path_like(argument: Argument) -> bool:
+    value = argument.value
+    if not value or "://" in value:
+        return False
+    return argument.is_glob or "/" in value or value in {".", ".."}
+
+
+def report_path_arguments(
+    context: CommandContext, arguments: Sequence[Argument], rule: str
+) -> None:
+    """Report the arguments of a program without a model that look like paths, as reads.
+
+    An argument looks like a path when it contains a slash, is `.` or `..`, or is a glob. The
+    value of `--option=value` is checked in the same way.
+    """
+    for argument in arguments:
+        if argument.value is None:
+            context.unresolved(argument)
+            continue
+        candidate = argument
+        if argument.value.startswith("-"):
+            _, separator, inline = argument.value.partition("=")
+            if not separator:
+                continue
+            candidate = argument.derive(inline)
+        if _is_path_like(candidate):
+            context.effect(candidate, Effect.READ, rule)
+
+
+def _unmodelled_option(context: CommandContext, command: str, option: str) -> None:
+    context.opaque(f"unmodelled-option:{command}:{option}")
+
+
+# -- option parsing ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Options:
+    """The options of one command.
+
+    `flags` and `values` are the short option letters without and with a value. `long_flags`
+    and `long_values` are the long option names without the dashes. A long flag can carry an
+    inline value (`--color=auto`); the tables list a long option as a flag only when that
+    value is not a path.
+    """
+
+    flags: str = ""
+    values: str = ""
+    long_flags: frozenset[str] = frozenset()
+    long_values: frozenset[str] = frozenset()
+    digits: bool = False
+
+
+def _options(
+    flags: str = "",
+    values: str = "",
+    long_flags: str = "",
+    long_values: str = "",
+    *,
+    digits: bool = False,
+) -> _Options:
+    return _Options(
+        flags=flags,
+        values=values,
+        long_flags=frozenset(long_flags.split()),
+        long_values=frozenset(long_values.split()),
+        digits=digits,
+    )
+
+
+@dataclass
+class _Parsed:
+    flags: set[str] = field(default_factory=set)
+    values: dict[str, list[Argument]] = field(default_factory=dict)
+    operands: list[Argument] = field(default_factory=list)
+
+    def has(self, *options: str) -> bool:
+        return any(option in self.flags or option in self.values for option in options)
+
+    def values_of(self, *options: str) -> list[Argument]:
+        return [value for option in options for value in self.values.get(option, [])]
+
+
+def _parse(
+    context: CommandContext,
+    command: str,
+    arguments: Sequence[Argument],
+    options: _Options,
+    *,
+    stop_at_operand: bool = False,
+    operand_pattern: re.Pattern[str] | None = None,
+) -> _Parsed:
+    """Split arguments into options and operands.
+
+    An argument with an unknown value is reported and kept as an operand. An option that is
+    not in `options` is reported. With `stop_at_operand`, everything from the first operand on
+    is an operand, which is how commands that run another command read their arguments.
+    """
+    parsed = _Parsed()
+    index = 0
+    while index < len(arguments):
+        argument = arguments[index]
+        index += 1
+        text = argument.value
+        if text is None:
+            context.unresolved(argument)
+        is_operand = (
+            text is None
+            or text == "-"
+            or not text.startswith("-")
+            or (operand_pattern is not None and operand_pattern.fullmatch(text) is not None)
+        )
+        if text is None or is_operand:
+            parsed.operands.append(argument)
+            if stop_at_operand:
+                parsed.operands.extend(arguments[index:])
+                break
+            continue
+        if text == "--":
+            parsed.operands.extend(arguments[index:])
+            break
+        if text.startswith("--"):
+            name, separator, inline = text[2:].partition("=")
+            option = f"--{name}"
+            if name in options.long_values:
+                if separator:
+                    parsed.values.setdefault(option, []).append(argument.derive(inline))
+                elif index < len(arguments):
+                    parsed.values.setdefault(option, []).append(arguments[index])
+                    index += 1
+            elif name in options.long_flags:
+                parsed.flags.add(option)
+            else:
+                _unmodelled_option(context, command, option)
+            continue
+        if options.digits and text[1:].isdigit():
+            continue
+        position = 1
+        while position < len(text):
+            letter = text[position]
+            position += 1
+            option = f"-{letter}"
+            if letter in options.values:
+                attached = text[position:]
+                if attached:
+                    parsed.values.setdefault(option, []).append(argument.derive(attached))
+                elif index < len(arguments):
+                    parsed.values.setdefault(option, []).append(arguments[index])
+                    index += 1
+                break
+            if letter in options.flags:
+                parsed.flags.add(option)
+            else:
+                _unmodelled_option(context, command, option)
+    for value in (value for values in parsed.values.values() for value in values):
+        context.unresolved(value)
+    return parsed
+
+
+# -- table-driven models ----------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Simple:
+    """A command whose operands are paths that all get the same effect.
+
+    `reads` and `writes` map an option to the rule suffix for the file its value names.
+    `opaque_options` are options that make the effects depend on data the analyser cannot see.
+    """
+
+    options: _Options
+    effect: Effect | None = Effect.READ
+    role: str = "file"
+    skip: int = 0
+    reads: Mapping[str, str] = field(default_factory=dict)
+    writes: Mapping[str, str] = field(default_factory=dict)
+    opaque_options: tuple[str, ...] = ()
+    default_current_directory: bool = False
+    plus_operands: bool = False
+    dash_is_stdin: bool = True
+
+
+def _run_simple(
+    context: CommandContext, name: str, spec: _Simple, arguments: Sequence[Argument]
+) -> None:
+    parsed = _parse(context, name, arguments, spec.options)
+    for option in spec.opaque_options:
+        if parsed.has(option):
+            _unmodelled_option(context, name, option)
+    for option, role in spec.reads.items():
+        for value in parsed.values_of(option):
+            context.effect(value, Effect.READ, f"cmd.{name}.{role}")
+    for option, role in spec.writes.items():
+        for value in parsed.values_of(option):
+            context.effect(value, Effect.WRITE, f"cmd.{name}.{role}")
+    if spec.effect is None:
+        return
+    operands = parsed.operands[spec.skip :]
+    if spec.plus_operands:
+        operands = [
+            operand
+            for operand in operands
+            if operand.value is None or not operand.value.startswith("+")
+        ]
+    if not operands and spec.default_current_directory:
+        context.effect(Argument.literal("."), spec.effect, f"cmd.{name}.{spec.role}")
+    for operand in operands:
+        if operand.value != "-" or not spec.dash_is_stdin:
+            context.effect(operand, spec.effect, f"cmd.{name}.{spec.role}")
+
+
+_CHECKSUM_OPTIONS = _options(
+    "bctwz",
+    "al",
+    "binary check text tag zero ignore-missing quiet status strict warn",
+    "algorithm length",
+)
+
+_SIMPLE_MODELS: dict[str, _Simple] = {
+    "cat": _Simple(
+        _options(
+            "AbeEnstTuv",
+            long_flags="show-all number-nonblank show-ends number squeeze-blank show-tabs "
+            "show-nonprinting",
+        )
+    ),
+    "tac": _Simple(_options("br", "s", "before regex", "separator")),
+    "head": _Simple(
+        _options("qvz", "nc", "quiet silent verbose zero-terminated", "lines bytes", digits=True)
+    ),
+    "tail": _Simple(
+        _options(
+            "fFqvzr",
+            "ncs",
+            "follow retry quiet silent verbose zero-terminated",
+            "lines bytes pid sleep-interval max-unchanged-stats",
+            digits=True,
+        )
+    ),
+    "more": _Simple(
+        _options("dflpcsu", "n", "silent logical no-pause print-over clean-print squeeze plain"),
+        plus_operands=True,
+    ),
+    "less": _Simple(
+        _options("aBcCdeEfFgGiIJKLmMnNqQrRsSuUVwWX", "bhjkoOpPtTxyz", "", "log-file LOG-FILE"),
+        writes={"-o": "log", "-O": "log", "--log-file": "log", "--LOG-FILE": "log"},
+        plus_operands=True,
+    ),
+    "wc": _Simple(
+        _options("clmwL", "", "bytes chars lines words max-line-length", "files0-from total"),
+        reads={"--files0-from": "name-list"},
+        opaque_options=("--files0-from",),
+    ),
+    "nl": _Simple(
+        _options(
+            "p",
+            "bdfhilnsvw",
+            "no-renumber",
+            "body-numbering section-delimiter footer-numbering header-numbering line-increment "
+            "join-blank-lines number-format number-separator starting-line-number number-width",
+        )
+    ),
+    "cut": _Simple(
+        _options(
+            "nsz",
+            "bcdf",
+            "complement only-delimited zero-terminated",
+            "bytes characters delimiter fields output-delimiter",
+        )
+    ),
+    "sort": _Simple(
+        _options(
+            "bdfgiMhnRrVcCmsuz",
+            "kotST",
+            "ignore-leading-blanks dictionary-order ignore-case general-numeric-sort "
+            "ignore-nonprinting month-sort human-numeric-sort numeric-sort random-sort reverse "
+            "version-sort check merge stable unique zero-terminated debug",
+            "key output field-separator buffer-size temporary-directory parallel batch-size "
+            "sort files0-from random-source compress-program",
+        ),
+        reads={"--files0-from": "name-list", "--random-source": "random-source"},
+        writes={"-o": "output", "--output": "output"},
+        opaque_options=("--files0-from", "--compress-program"),
+    ),
+    "diff": _Simple(
+        _options(
+            "abBcdEeilNnpqrsTtuwyZ",
+            "CDFILSUWxX",
+            "brief report-identical-files side-by-side recursive new-file ignore-case "
+            "ignore-all-space ignore-space-change ignore-blank-lines ignore-tab-expansion "
+            "ignore-trailing-space text minimal strip-trailing-cr normal suppress-common-lines "
+            "expand-tabs initial-tab show-c-function no-dereference unified context color "
+            "ed rcs left-column speed-large-files",
+            "label exclude exclude-from ignore-matching-lines width from-file to-file "
+            "starting-file show-function-line tabsize",
+        ),
+        reads={
+            "-X": "exclude-list",
+            "--exclude-from": "exclude-list",
+            "--from-file": "file",
+            "--to-file": "file",
+        },
+    ),
+    "ls": _Simple(
+        _options(
+            "aAbBcCdfFgGhHiklLmnNopqQrRsStuUvxXZ1",
+            "IwT",
+            "all almost-all escape ignore-backups directory classify file-type full-time "
+            "group-directories-first no-group human-readable si dereference-command-line "
+            "dereference inode kibibytes numeric-uid-gid literal hide-control-chars "
+            "show-control-chars quote-name reverse recursive size context color format "
+            "indicator-style quoting-style sort time time-style hyperlink author zero",
+            "block-size hide ignore tabsize width",
+        ),
+        role="path",
+        default_current_directory=True,
+    ),
+    "stat": _Simple(
+        _options("Lft", "c", "dereference file-system terse", "format printf cached"),
+        role="path",
+    ),
+    "file": _Simple(
+        _options(
+            "bchikLNnprsSzZ0",
+            "eFfmP",
+            "brief checking-printout no-dereference mime mime-type mime-encoding keep-going "
+            "dereference no-buffer no-pad preserve-date raw special-files uncompress print0 "
+            "extension apple",
+            "exclude separator files-from magic-file parameter",
+        ),
+        role="path",
+        reads={
+            "-f": "name-list",
+            "--files-from": "name-list",
+            "-m": "magic-file",
+            "--magic-file": "magic-file",
+        },
+        opaque_options=("-f", "--files-from"),
+    ),
+    "du": _Simple(
+        _options(
+            "abcDhHkLlmPsSx0",
+            "dBt",
+            "all apparent-size bytes total dereference-args human-readable si summarize "
+            "separate-dirs one-file-system dereference no-dereference count-links null time "
+            "inodes",
+            "max-depth block-size threshold exclude exclude-from time-style files0-from",
+        ),
+        role="path",
+        reads={"--exclude-from": "exclude-list", "--files0-from": "name-list"},
+        opaque_options=("--files0-from",),
+        default_current_directory=True,
+    ),
+    "rm": _Simple(
+        _options(
+            "dfiIrRv",
+            "",
+            "dir force interactive recursive verbose one-file-system no-preserve-root "
+            "preserve-root",
+        ),
+        effect=Effect.DELETE,
+        role="path",
+        dash_is_stdin=False,
+    ),
+    "rmdir": _Simple(
+        _options("pv", "", "parents verbose ignore-fail-on-non-empty"),
+        effect=Effect.DELETE,
+        role="path",
+        dash_is_stdin=False,
+    ),
+    "mkdir": _Simple(
+        _options("pvZ", "m", "parents verbose", "mode context"),
+        effect=Effect.WRITE,
+        role="path",
+        dash_is_stdin=False,
+    ),
+    "touch": _Simple(
+        _options("acfhm", "drt", "no-create no-dereference", "date reference time"),
+        effect=Effect.WRITE,
+        role="path",
+        reads={"-r": "reference", "--reference": "reference"},
+        dash_is_stdin=False,
+    ),
+    "realpath": _Simple(
+        _options(
+            "eLmPqsz",
+            "",
+            "canonicalize-existing canonicalize-missing logical physical quiet strip "
+            "no-symlinks zero",
+            "relative-to relative-base",
+        ),
+        role="path",
+    ),
+    "readlink": _Simple(
+        _options(
+            "efmnqsvz",
+            "",
+            "canonicalize canonicalize-existing canonicalize-missing no-newline quiet silent "
+            "verbose zero",
+        ),
+        role="path",
+    ),
+    "date": _Simple(
+        _options(
+            "ujRI",
+            "dfrs",
+            "utc universal debug rfc-email iso-8601 rfc-3339",
+            "date file reference set",
+        ),
+        effect=None,
+        reads={"-f": "file", "--file": "file", "-r": "reference", "--reference": "reference"},
+    ),
+}
+for _checksum in (
+    "md5sum",
+    "sha1sum",
+    "sha224sum",
+    "sha256sum",
+    "sha384sum",
+    "sha512sum",
+    "b2sum",
+    "cksum",
+    "shasum",
+):
+    _SIMPLE_MODELS[_checksum] = _Simple(
+        _CHECKSUM_OPTIONS, opaque_options=("-c", "--check"), role="file"
+    )
+
+# Commands whose arguments name no files. Their arguments can have any value.
+_PURE_COMMANDS = frozenset(
+    {
+        ":",
+        "basename",
+        "bg",
+        "break",
+        "clear",
+        "continue",
+        "dirname",
+        "disown",
+        "echo",
+        "exit",
+        "expr",
+        "false",
+        "fg",
+        "hash",
+        "hostname",
+        "id",
+        "jobs",
+        "kill",
+        "logout",
+        "nproc",
+        "printenv",
+        "pwd",
+        "return",
+        "seq",
+        "set",
+        "shift",
+        "shopt",
+        "sleep",
+        "times",
+        "tr",
+        "true",
+        "tty",
+        "type",
+        "ulimit",
+        "umask",
+        "uname",
+        "wait",
+        "which",
+        "whoami",
+        "yes",
+    }
+)
+
+
+def _pure(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    del context, arguments
+
+
+# -- text tools -------------------------------------------------------------------------------
+
+_GREP_OPTIONS = _options(
+    "EFGPivwxcLlqsobHhnRrTUZzIa",
+    "efmABCdD",
+    "extended-regexp fixed-strings basic-regexp perl-regexp ignore-case no-ignore-case "
+    "invert-match word-regexp line-regexp count files-without-match files-with-matches quiet "
+    "silent no-messages only-matching byte-offset with-filename no-filename line-number "
+    "recursive dereference-recursive initial-tab null null-data text line-buffered color "
+    "colour binary",
+    "regexp file max-count after-context before-context context include exclude exclude-dir "
+    "exclude-from directories devices binary-files label",
+    digits=True,
+)
+
+
+def _grep(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    parsed = _parse(context, "grep", arguments, _GREP_OPTIONS)
+    for value in parsed.values_of("-f", "--file", "--exclude-from"):
+        context.effect(value, Effect.READ, "cmd.grep.pattern-file")
+    operands = parsed.operands
+    if not parsed.has("-e", "--regexp", "-f", "--file"):
+        operands = operands[1:]
+    for operand in operands:
+        if operand.value != "-":
+            context.effect(operand, Effect.READ, "cmd.grep.file")
+    if not operands and parsed.has("-r", "-R", "--recursive", "--dereference-recursive"):
+        context.effect(Argument.literal("."), Effect.READ, "cmd.grep.file")
+
+
+_RIPGREP_OPTIONS = _options(
+    "ivwxclnNHIFSsUuzLpPaoq",
+    "efgtTABCmMjEr",
+    "ignore-case smart-case case-sensitive invert-match word-regexp line-regexp count "
+    "count-matches files-with-matches files-without-match line-number no-line-number "
+    "with-filename no-filename fixed-strings hidden no-ignore no-ignore-vcs no-ignore-parent "
+    "follow multiline multiline-dotall pcre2 text only-matching quiet json files no-heading "
+    "heading vimgrep column trim stats null no-messages unrestricted search-zip no-config "
+    "pretty glob-case-insensitive color colors",
+    "regexp file glob iglob type type-not after-context before-context context max-count "
+    "max-columns threads encoding replace max-depth max-filesize sort sortr path-separator "
+    "ignore-file pre pre-glob",
+)
+
+
+def _ripgrep(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    parsed = _parse(context, "rg", arguments, _RIPGREP_OPTIONS)
+    if parsed.has("--pre"):
+        _unmodelled_option(context, "rg", "--pre")
+    for value in parsed.values_of("-f", "--file", "--ignore-file"):
+        context.effect(value, Effect.READ, "cmd.rg.pattern-file")
+    operands = parsed.operands
+    if not parsed.has("-e", "--regexp", "-f", "--file", "--files"):
+        operands = operands[1:]
+    for operand in operands:
+        if operand.value != "-":
+            context.effect(operand, Effect.READ, "cmd.rg.file")
+    if not operands and context.stdin.kind is StdinKind.INHERITED:
+        context.effect(Argument.literal("."), Effect.READ, "cmd.rg.file")
+
+
+_SED_OPTIONS = _options(
+    "nErsuz",
+    "efl",
+    "quiet silent regexp-extended separate unbuffered null-data posix debug sandbox "
+    "follow-symlinks",
+    "expression file line-length",
+)
+_SED_IN_PLACE_SHORT = re.compile(r"-([nErsuz]*)i(.*)", re.DOTALL)
+_SED_ARGUMENT_FREE_COMMANDS = frozenset("dDgGhHlnNpPqQxz=")
+_SED_SUBSTITUTE_FLAGS = frozenset("gpiImM0123456789 \t")
+
+
+def _skip_delimited(text: str, position: int, delimiter: str, *, regex: bool) -> int:
+    """Return the index after the next unescaped `delimiter`, or -1 when there is none.
+
+    In a regular expression a delimiter inside a bracket expression does not end the section.
+    """
+    while position < len(text):
+        char = text[position]
+        if char == "\\":
+            position += 2
+            continue
+        if regex and char == "[":
+            closing = text.find("]", position + 2)
+            if closing < 0:
+                return -1
+            position = closing + 1
+            continue
+        if char == delimiter:
+            return position + 1
+        position += 1
+    return -1
+
+
+def _skip_blanks(text: str, position: int) -> int:
+    while position < len(text) and text[position] in " \t":
+        position += 1
+    return position
+
+
+def _skip_digits(text: str, position: int) -> int:
+    while position < len(text) and text[position].isdigit():
+        position += 1
+    return position
+
+
+def _skip_sed_address(text: str, position: int) -> int:
+    """Skip one sed address (a line number, `$` or a regular expression). -1 on a bad one."""
+    if position >= len(text):
+        return position
+    char = text[position]
+    if char.isdigit():
+        position = _skip_digits(text, position)
+        if position < len(text) and text[position] == "~":
+            position = _skip_digits(text, position + 1)
+        return position
+    if char == "$":
+        return position + 1
+    if char == "/":
+        position = _skip_delimited(text, position + 1, "/", regex=True)
+    elif char == "\\" and position + 1 < len(text):
+        position = _skip_delimited(text, position + 2, text[position + 1], regex=True)
+    else:
+        return position
+    while 0 <= position < len(text) and text[position] in "IM":
+        position += 1
+    return position
+
+
+def _skip_sed_addresses(text: str, position: int) -> int:
+    position = _skip_sed_address(text, position)
+    if position < 0:
+        return -1
+    position = _skip_blanks(text, position)
+    if position < len(text) and text[position] == ",":
+        position = _skip_blanks(text, position + 1)
+        if position < len(text) and text[position] in "+~":
+            position += 1
+        position = _skip_sed_address(text, position)
+        if position < 0:
+            return -1
+        position = _skip_blanks(text, position)
+    while position < len(text) and text[position] in "! \t":
+        position += 1
+    return position
+
+
+def _line_end(text: str, position: int) -> int:
+    end = text.find("\n", position)
+    return len(text) if end < 0 else end
+
+
+def _sed_script_is_plain(script: str) -> bool:
+    """True when no command of a sed script reads, writes or runs anything by itself.
+
+    The commands `r`, `R`, `w`, `W` and `e`, and the `w` and `e` flags of `s`, name files or
+    run programs. A script that has one of them, or that this scanner cannot read, is not
+    plain.
+    """
+    position = 0
+    while position < len(script):
+        char = script[position]
+        if char in " \t\n;{}":
+            position += 1
+            continue
+        if char == "#":
+            position = _line_end(script, position)
+            continue
+        position = _skip_sed_addresses(script, position)
+        if position < 0 or position >= len(script):
+            return False
+        command = script[position]
+        position += 1
+        if command in "{}":
+            continue
+        if command in _SED_ARGUMENT_FREE_COMMANDS:
+            position = _skip_digits(script, _skip_blanks(script, position))
+        elif command in "sy":
+            if position >= len(script):
+                return False
+            delimiter = script[position]
+            position = _skip_delimited(script, position + 1, delimiter, regex=command == "s")
+            if position < 0:
+                return False
+            position = _skip_delimited(script, position, delimiter, regex=False)
+            if position < 0:
+                return False
+            while position < len(script) and script[position] not in ";\n}":
+                if script[position] not in _SED_SUBSTITUTE_FLAGS:
+                    return False
+                position += 1
+        elif command in "aic":
+            position = _line_end(script, position)
+            while position < len(script) and script[position - 1] == "\\":
+                position = _line_end(script, position + 1)
+        elif command in "btT:":
+            while position < len(script) and script[position] not in ";\n":
+                position += 1
+        else:
+            return False
+    return True
+
+
+def _sed(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    in_place = False
+    backup_suffix = ""
+    remaining: list[Argument] = []
+    index = 0
+    while index < len(arguments):
+        argument = arguments[index]
+        index += 1
+        text = argument.value
+        short = None if text is None else _SED_IN_PLACE_SHORT.fullmatch(text)
+        if text is not None and (text == "--in-place" or text.startswith("--in-place=")):
+            in_place = True
+            backup_suffix = text.partition("=")[2]
+        elif short is not None:
+            in_place = True
+            backup_suffix = short.group(2)
+            if short.group(1):
+                remaining.append(argument.derive(f"-{short.group(1)}"))
+            # BSD sed takes the backup suffix as a separate word, and `-i ''` means no backup.
+            if not backup_suffix and index < len(arguments) and arguments[index].value == "":
+                index += 1
+        else:
+            remaining.append(argument)
+
+    parsed = _parse(context, "sed", remaining, _SED_OPTIONS)
+    scripts = parsed.values_of("-e", "--expression")
+    operands = parsed.operands
+    for script_file in parsed.values_of("-f", "--file"):
+        context.effect(script_file, Effect.READ, "cmd.sed.script-file")
+        context.opaque("sed:script-file")
+    if not parsed.has("-e", "--expression", "-f", "--file"):
+        scripts = operands[:1]
+        operands = operands[1:]
+    if any(
+        script.value is not None and not _sed_script_is_plain(script.value) for script in scripts
+    ):
+        context.opaque("sed:unmodelled-script")
+    if "*" in backup_suffix or "/" in backup_suffix:
+        _unmodelled_option(context, "sed", "-i")
+        backup_suffix = ""
+    for operand in operands:
+        if operand.value == "-":
+            continue
+        context.effect(operand, Effect.READ, "cmd.sed.file")
+        if in_place:
+            context.effect(operand, Effect.WRITE, "cmd.sed.in-place")
+            if backup_suffix:
+                backup = _with_suffix(operand, backup_suffix)
+                context.effect(backup, Effect.WRITE, "cmd.sed.backup")
+
+
+_AWK_OPTIONS = _options("", "Fvf", "posix traditional", "field-separator assign file")
+_AWK_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.DOTALL)
+_AWK_REGEX_PRECEDERS = frozenset("(,{};~!&|=\n")
+_AWK_EFFECT_WORDS = ("system", "getline", "@include", "@load")
+
+
+def _awk_code(program: str) -> str | None:
+    """Return an awk program without its string, regular expression and comment text.
+
+    Returns None when a string or regular expression does not end. A slash starts a regular
+    expression only where an operand can start; everywhere else it is a division and is kept.
+    """
+    code: list[str] = []
+    previous = "\n"
+    position = 0
+    while position < len(program):
+        char = program[position]
+        if char == '"':
+            position = _skip_delimited(program, position + 1, '"', regex=False)
+            if position < 0:
+                return None
+            previous = '"'
+            continue
+        if char == "/" and previous in _AWK_REGEX_PRECEDERS:
+            position = _skip_delimited(program, position + 1, "/", regex=True)
+            if position < 0:
+                return None
+            previous = "/"
+            continue
+        if char == "#":
+            position = _line_end(program, position)
+            continue
+        code.append(char)
+        if char == "\n" or not char.isspace():
+            previous = char
+        position += 1
+    return "".join(code)
+
+
+def _awk_program_is_plain(program: str) -> bool:
+    """True when an awk program has no redirection, pipe, `getline` or `system`.
+
+    A `>` comparison counts as a redirection, because telling the two apart needs a full awk
+    parser. Such a program is reported as not plain, which is the safe direction.
+    """
+    code = _awk_code(program)
+    if code is None or any(word in code for word in _AWK_EFFECT_WORDS):
+        return False
+    code = code.replace("||", "").replace(">=", "")
+    return ">" not in code and "|" not in code
+
+
+def _awk(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    parsed = _parse(context, "awk", arguments, _AWK_OPTIONS)
+    operands = parsed.operands
+    program_files = parsed.values_of("-f", "--file")
+    for program_file in program_files:
+        context.effect(program_file, Effect.READ, "cmd.awk.program-file")
+        context.opaque("awk:program-file")
+    if not program_files:
+        program = operands[0].value if operands else None
+        if program is not None and not _awk_program_is_plain(program):
+            context.opaque("awk:unmodelled-program")
+        operands = operands[1:]
+    for operand in operands:
+        if operand.value is not None and (
+            operand.value == "-" or _AWK_ASSIGNMENT.fullmatch(operand.value)
+        ):
+            continue
+        context.effect(operand, Effect.READ, "cmd.awk.file")
+
+
+_JQ_OPTIONS = _options(
+    "nrjaCMSsecRhV",
+    "fL",
+    "null-input raw-input slurp compact-output raw-output raw-output0 join-output ascii-output "
+    "sort-keys color-output monochrome-output exit-status tab stream stream-errors seq "
+    "unbuffered help version",
+    "from-file indent",
+)
+_JQ_NAMED_VALUE_OPTIONS = frozenset({"--arg", "--argjson"})
+_JQ_NAMED_FILE_OPTIONS = frozenset({"--slurpfile", "--rawfile"})
+_JQ_POSITIONAL_OPTIONS = frozenset({"--args", "--jsonargs"})
+
+
+def _jq(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    remaining: list[Argument] = []
+    operands_are_values = False
+    index = 0
+    while index < len(arguments):
+        argument = arguments[index]
+        text = argument.value
+        if text in _JQ_NAMED_VALUE_OPTIONS:
+            index += 3
+        elif text in _JQ_NAMED_FILE_OPTIONS:
+            if index + 2 < len(arguments):
+                context.effect(arguments[index + 2], Effect.READ, "cmd.jq.data-file")
+            index += 3
+        elif text in _JQ_POSITIONAL_OPTIONS:
+            operands_are_values = True
+            index += 1
+        else:
+            remaining.append(argument)
+            index += 1
+
+    parsed = _parse(context, "jq", remaining, _JQ_OPTIONS)
+    operands = parsed.operands
+    filter_files = parsed.values_of("-f", "--from-file")
+    for filter_file in filter_files:
+        context.effect(filter_file, Effect.READ, "cmd.jq.filter-file")
+        context.opaque("jq:filter-file")
+    if not filter_files:
+        program = operands[0].value if operands else None
+        if program is not None and ("import " in program or "include " in program):
+            context.opaque("jq:module-import")
+        operands = operands[1:]
+    if operands_are_values:
+        return
+    for operand in operands:
+        context.effect(operand, Effect.READ, "cmd.jq.file")
+
+
+_UNIQ_OPTIONS = _options(
+    "cdDiuz",
+    "fsw",
+    "count repeated all-repeated ignore-case unique zero-terminated group",
+    "skip-fields skip-chars check-chars",
+)
+
+
+def _uniq(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    operands = _parse(context, "uniq", arguments, _UNIQ_OPTIONS).operands
+    if operands and operands[0].value != "-":
+        context.effect(operands[0], Effect.READ, "cmd.uniq.file")
+    if len(operands) > 1 and operands[1].value != "-":
+        context.effect(operands[1], Effect.WRITE, "cmd.uniq.output")
+
+
+_CMP_OPTIONS = _options("bls", "in", "print-bytes verbose quiet silent", "ignore-initial bytes")
+
+
+def _cmp(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    operands = _parse(context, "cmp", arguments, _CMP_OPTIONS).operands
+    for operand in operands[:2]:
+        if operand.value != "-":
+            context.effect(operand, Effect.READ, "cmd.cmp.file")
+
+
+_TEE_OPTIONS = _options("aip", "", "append ignore-interrupts output-error")
+
+
+def _tee(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    parsed = _parse(context, "tee", arguments, _TEE_OPTIONS)
+    rule = "cmd.tee.append" if parsed.has("-a", "--append") else "cmd.tee.file"
+    for operand in parsed.operands:
+        if operand.value != "-":
+            context.effect(operand, Effect.WRITE, rule)
+
+
+# -- file management --------------------------------------------------------------------------
+
+_COPY_OPTIONS = _options(
+    "abdfHiLlnPpRrsTuvxZ",
+    "tS",
+    "archive force interactive link dereference no-dereference no-clobber preserve "
+    "no-preserve parents recursive symbolic-link no-target-directory update verbose "
+    "one-file-system backup reflink sparse strip-trailing-slashes attributes-only "
+    "remove-destination debug",
+    "target-directory suffix",
+)
+_MOVE_OPTIONS = _options(
+    "bfinTuvZ",
+    "tS",
+    "force interactive no-clobber no-target-directory update verbose backup "
+    "strip-trailing-slashes debug",
+    "target-directory suffix",
+)
+
+
+def _transfer(
+    context: CommandContext,
+    arguments: Sequence[Argument],
+    *,
+    name: str,
+    options: _Options,
+    source_effect: Effect,
+) -> None:
+    """Model `cp` and `mv`.
+
+    With one source and a destination that is not written as a directory, the destination
+    operand itself is reported. When that operand is an existing directory the file lands
+    inside it; the command line does not say which case applies.
+    """
+    parsed = _parse(context, name, arguments, options)
+    if parsed.has("--parents"):
+        _unmodelled_option(context, name, "--parents")
+    targets = parsed.values_of("-t", "--target-directory")
+    operands = parsed.operands
+    if targets:
+        sources, destination = operands, targets[-1]
+    elif len(operands) >= 2:
+        sources, destination = operands[:-1], operands[-1]
+    else:
+        return
+    for source in sources:
+        context.effect(source, source_effect, f"cmd.{name}.source")
+    if targets or len(sources) > 1 or _names_directory(destination):
+        for source in sources:
+            context.effect(_join(destination, _base_name(source)), Effect.WRITE, f"cmd.{name}.dest")
+    else:
+        context.effect(destination, Effect.WRITE, f"cmd.{name}.dest")
+
+
+def _cp(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    _transfer(context, arguments, name="cp", options=_COPY_OPTIONS, source_effect=Effect.READ)
+
+
+def _mv(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    _transfer(context, arguments, name="mv", options=_MOVE_OPTIONS, source_effect=Effect.DELETE)
+
+
+_LN_OPTIONS = _options(
+    "bfinLPrsTv",
+    "tS",
+    "backup force interactive no-dereference logical physical relative symbolic "
+    "no-target-directory verbose",
+    "target-directory suffix",
+)
+
+
+def _ln(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    parsed = _parse(context, "ln", arguments, _LN_OPTIONS)
+    targets = parsed.values_of("-t", "--target-directory")
+    operands = parsed.operands
+    if not operands:
+        return
+    if targets:
+        links = [_join(targets[-1], _base_name(operand)) for operand in operands]
+    elif len(operands) == 1:
+        links = [_base_name(operands[0])]
+    elif len(operands) == 2 and not _names_directory(operands[1]):
+        links = [operands[1]]
+    else:
+        links = [_join(operands[-1], _base_name(operand)) for operand in operands[:-1]]
+    for link in links:
+        context.effect(link, Effect.WRITE, "cmd.ln.link")
+
+
+_CHMOD_OPTIONS = _options(
+    "cfhRv",
+    "",
+    "changes silent quiet verbose recursive preserve-root no-preserve-root no-dereference",
+    "reference",
+)
+_CHMOD_MODE = re.compile(r"-[rwxXstugo,+=-]+")
+
+
+def _change_attributes(context: CommandContext, arguments: Sequence[Argument], name: str) -> None:
+    """Model `chmod`, `chown` and `chgrp`: the first operand is the mode or the owner."""
+    parsed = _parse(context, name, arguments, _CHMOD_OPTIONS, operand_pattern=_CHMOD_MODE)
+    references = parsed.values_of("--reference")
+    for reference in references:
+        context.effect(reference, Effect.READ, f"cmd.{name}.reference")
+    paths = parsed.operands if references else parsed.operands[1:]
+    for path in paths:
+        context.effect(path, Effect.WRITE, f"cmd.{name}.path")
+
+
+def _chmod(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    _change_attributes(context, arguments, "chmod")
+
+
+def _chown(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    _change_attributes(context, arguments, "chown")
+
+
+_FIND_GLOBAL_OPTIONS = frozenset({"-H", "-L", "-P"})
+_FIND_EXEC_ACTIONS = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
+_FIND_OUTPUT_ACTIONS = frozenset({"-fprint", "-fprint0", "-fls"})
+_FIND_REFERENCE_TESTS = frozenset({"-newer", "-anewer", "-cnewer", "-samefile"})
+_FIND_NEWER_FILE = re.compile(r"-newer[aBcm][aBcm]")
+_FIND_NEWER_TIME = re.compile(r"-newer[aBcm]t")
+_FIND_VALUE_PRIMARIES = frozenset(
+    {
+        "-amin",
+        "-atime",
+        "-cmin",
+        "-context",
+        "-ctime",
+        "-fstype",
+        "-gid",
+        "-group",
+        "-ilname",
+        "-iname",
+        "-inum",
+        "-ipath",
+        "-iregex",
+        "-iwholename",
+        "-links",
+        "-lname",
+        "-maxdepth",
+        "-mindepth",
+        "-mmin",
+        "-mtime",
+        "-name",
+        "-path",
+        "-perm",
+        "-printf",
+        "-regex",
+        "-regextype",
+        "-size",
+        "-type",
+        "-uid",
+        "-used",
+        "-user",
+        "-wholename",
+        "-xtype",
+    }
+)
+_FIND_PLAIN_PRIMARIES = frozenset(
+    {
+        "!",
+        "(",
+        ")",
+        ",",
+        "-a",
+        "-and",
+        "-d",
+        "-daystart",
+        "-depth",
+        "-empty",
+        "-executable",
+        "-false",
+        "-follow",
+        "-ignore_readdir_race",
+        "-ls",
+        "-mount",
+        "-nogroup",
+        "-noignore_readdir_race",
+        "-noleaf",
+        "-not",
+        "-nouser",
+        "-nowarn",
+        "-o",
+        "-or",
+        "-print",
+        "-print0",
+        "-prune",
+        "-quit",
+        "-readable",
+        "-true",
+        "-warn",
+        "-writable",
+        "-xdev",
+    }
+)
+
+
+def _tree_pattern(root: Argument) -> Argument:
+    """Return the pattern `root/**`, which stands for `root` and every path below it."""
+    if root.value is None:
+        return root
+    base = root.value if root.is_glob else escape_glob(root.value)
+    return Argument(value=posixpath.join(base, "**"), source=root.source, is_glob=True)
+
+
+def _find(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    index = 0
+    roots: list[Argument] = []
+    while index < len(arguments):
+        text = arguments[index].value
+        if text in _FIND_GLOBAL_OPTIONS:
+            index += 1
+        elif text == "-D":
+            index += 2
+        elif text is not None and (text in {"(", ")", "!"} or text.startswith("-")):
+            break
+        else:
+            roots.append(arguments[index])
+            index += 1
+    if not roots:
+        roots = [Argument.literal(".")]
+    for root in roots:
+        context.effect(root, Effect.READ, "cmd.find.root")
+
+    while index < len(arguments):
+        argument = arguments[index]
+        text = argument.value
+        index += 1
+        if text is None:
+            context.unresolved(argument)
+        elif text == "-delete":
+            for root in roots:
+                context.effect(_tree_pattern(root), Effect.DELETE, "cmd.find.delete")
+        elif text in _FIND_EXEC_ACTIONS:
+            context.opaque("find:-exec")
+            while index < len(arguments) and arguments[index].value not in {";", "+"}:
+                index += 1
+            index += 1
+        elif text in _FIND_OUTPUT_ACTIONS or text == "-fprintf":
+            if index < len(arguments):
+                context.effect(arguments[index], Effect.WRITE, "cmd.find.output")
+            index += 2 if text == "-fprintf" else 1
+        elif text in _FIND_REFERENCE_TESTS or _FIND_NEWER_FILE.fullmatch(text):
+            if index < len(arguments):
+                context.effect(arguments[index], Effect.READ, "cmd.find.reference")
+            index += 1
+        elif text in _FIND_VALUE_PRIMARIES or _FIND_NEWER_TIME.fullmatch(text):
+            if index < len(arguments):
+                context.unresolved(arguments[index])
+            index += 1
+        elif text not in _FIND_PLAIN_PRIMARIES:
+            _unmodelled_option(context, "find", text)
+
+
+# -- archives ---------------------------------------------------------------------------------
+
+_TAR_OPTIONS = _options(
+    "cxtruzjJvpkmOhaZ",
+    "fCTXI",
+    "create extract get list append update gzip gunzip bzip2 xz zstd lzip lzma lzop "
+    "auto-compress verbose preserve-permissions same-permissions keep-old-files touch "
+    "to-stdout dereference no-same-owner no-same-permissions numeric-owner overwrite totals "
+    "remove-files",
+    "file directory files-from exclude exclude-from use-compress-program strip-components",
+)
+_TAR_BUNDLE = re.compile(r"[A-Za-z]+")
+_TAR_OPAQUE_OPTIONS = ("-T", "--files-from", "-I", "--use-compress-program")
+
+
+def _unbundle_tar(arguments: Sequence[Argument]) -> list[Argument]:
+    """Rewrite the traditional form `tar czf a.tar x` into `tar -c -z -f a.tar x`.
+
+    In the traditional form the values of the bundled options follow the bundle in order.
+    """
+    if not arguments:
+        return []
+    first = arguments[0].value
+    if first is None or _TAR_BUNDLE.fullmatch(first) is None:
+        return list(arguments)
+    rest = list(arguments[1:])
+    rewritten: list[Argument] = []
+    for letter in first:
+        rewritten.append(Argument.literal(f"-{letter}"))
+        if letter in _TAR_OPTIONS.values and rest:
+            rewritten.append(rest.pop(0))
+    return rewritten + rest
+
+
+def _tar(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    parsed = _parse(context, "tar", _unbundle_tar(arguments), _TAR_OPTIONS)
+    for option in _TAR_OPAQUE_OPTIONS:
+        if parsed.has(option):
+            _unmodelled_option(context, "tar", option)
+    for value in parsed.values_of("-T", "--files-from", "-X", "--exclude-from"):
+        context.effect(value, Effect.READ, "cmd.tar.name-list")
+    archives = [
+        archive for archive in parsed.values_of("-f", "--file")[-1:] if archive.value != "-"
+    ]
+    members = parsed.operands
+    creates = parsed.has("-c", "--create")
+    appends = parsed.has("-r", "--append", "-u", "--update")
+    lists = parsed.has("-t", "--list")
+    extracts = parsed.has("-x", "--extract", "--get")
+    if creates or appends:
+        if parsed.has("-C", "--directory"):
+            # `-C` applies to the members that follow it, and the parser does not keep the order.
+            _unmodelled_option(context, "tar", "-C")
+        else:
+            for member in members:
+                context.effect(member, Effect.READ, "cmd.tar.member")
+                if parsed.has("--remove-files"):
+                    context.effect(member, Effect.DELETE, "cmd.tar.member")
+        for archive in archives:
+            if appends:
+                context.effect(archive, Effect.READ, "cmd.tar.archive")
+            context.effect(archive, Effect.WRITE, "cmd.tar.archive")
+    elif lists or extracts:
+        for archive in archives:
+            context.effect(archive, Effect.READ, "cmd.tar.archive")
+        if extracts and not parsed.has("-O", "--to-stdout"):
+            context.opaque("tar:extracted-members")
+    else:
+        context.opaque("tar:unmodelled-mode")
+
+
+_ZIP_OPTIONS = _options("rqjv0123456789uyXDTm", "bntPO", "", "output-file")
+
+
+def _zip(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    parsed = _parse(context, "zip", arguments, _ZIP_OPTIONS)
+    operands = parsed.operands
+    if not operands:
+        return
+    archive = operands[0]
+    if archive.value is not None and "." not in posixpath.basename(archive.value):
+        archive = _with_suffix(archive, ".zip")
+    outputs = parsed.values_of("-O", "--output-file")
+    if outputs:
+        context.effect(archive, Effect.READ, "cmd.zip.archive")
+    for output in outputs or [archive]:
+        context.effect(output, Effect.WRITE, "cmd.zip.archive")
+    for member in operands[1:]:
+        context.effect(member, Effect.READ, "cmd.zip.member")
+        if parsed.has("-m"):
+            context.effect(member, Effect.DELETE, "cmd.zip.member")
+
+
+_UNZIP_OPTIONS = _options("lptvzZTcfnouqjaCLMVX", "dPx")
+_UNZIP_READ_ONLY = ("-l", "-t", "-p", "-c", "-v", "-z", "-Z")
+
+
+def _unzip(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    parsed = _parse(context, "unzip", arguments, _UNZIP_OPTIONS)
+    if parsed.operands:
+        context.effect(parsed.operands[0], Effect.READ, "cmd.unzip.archive")
+        if not parsed.has(*_UNZIP_READ_ONLY):
+            context.opaque("unzip:extracted-members")
+
+
+_GZIP_OPTIONS = _options(
+    "cdfhklLnNqrtvV123456789",
+    "S",
+    "stdout to-stdout decompress uncompress force keep list no-name name quiet recursive test "
+    "verbose fast best",
+    "suffix",
+)
+_GZIP_SUFFIXES = {".gz": "", ".tgz": ".tar", ".taz": ".tar", ".z": "", ".Z": ""}
+
+
+def _gzip(context: CommandContext, arguments: Sequence[Argument], *, decompress: bool) -> None:
+    parsed = _parse(context, "gzip", arguments, _GZIP_OPTIONS)
+    if parsed.has("-r", "--recursive"):
+        _unmodelled_option(context, "gzip", "-r")
+        return
+    decompress = decompress or parsed.has("-d", "--decompress", "--uncompress")
+    read_only = parsed.has("-c", "--stdout", "--to-stdout", "-l", "--list", "-t", "--test")
+    keeps = parsed.has("-k", "--keep")
+    custom_suffixes = [suffix.value for suffix in parsed.values_of("-S", "--suffix")]
+    for operand in parsed.operands:
+        if operand.value == "-":
+            continue
+        context.effect(operand, Effect.READ, "cmd.gzip.file")
+        if read_only or operand.value is None:
+            continue
+        if custom_suffixes:
+            _unmodelled_option(context, "gzip", "-S")
+            continue
+        if decompress:
+            suffix = next((s for s in _GZIP_SUFFIXES if operand.value.endswith(s)), None)
+            if suffix is None:
+                context.opaque("gzip:unknown-suffix")
+                continue
+            stem = operand.value[: -len(suffix)] + _GZIP_SUFFIXES[suffix]
+            context.effect(operand.derive(stem), Effect.WRITE, "cmd.gzip.output")
+        else:
+            context.effect(_with_suffix(operand, ".gz"), Effect.WRITE, "cmd.gzip.output")
+        if not keeps:
+            context.effect(operand, Effect.DELETE, "cmd.gzip.file")
+
+
+def _gzip_compress(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    _gzip(context, arguments, decompress=False)
+
+
+def _gunzip(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    _gzip(context, arguments, decompress=True)
+
+
+def _zcat(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    for operand in _parse(context, "zcat", arguments, _GZIP_OPTIONS).operands:
+        if operand.value != "-":
+            context.effect(operand, Effect.READ, "cmd.zcat.file")
+
+
+# -- network ----------------------------------------------------------------------------------
+
+_CURL_OPTIONS = _options(
+    "sSLfkIivgGOJNRq#046Z",
+    "odHXAeuxmwbcDFTKErCyYzQ",
+    "silent show-error location fail insecure head include verbose compressed progress-bar "
+    "globoff get remote-name remote-header-name no-buffer remote-time fail-with-body http1.0 "
+    "http1.1 http2 ipv4 ipv6 create-dirs no-progress-meter location-trusted path-as-is tlsv1 "
+    "tlsv1.2 tlsv1.3 no-keepalive tcp-nodelay parallel remote-name-all fail-early ssl-reqd "
+    "disable",
+    "output data data-raw data-binary data-urlencode data-ascii json header request "
+    "user-agent referer user proxy max-time connect-timeout write-out cookie cookie-jar "
+    "dump-header form form-string upload-file config cert key cacert capath retry "
+    "retry-delay retry-max-time range continue-at speed-time speed-limit time-cond url "
+    "output-dir trace trace-ascii stderr resolve connect-to limit-rate max-redirs proto "
+    "interface netrc-file oauth2-bearer max-filesize etag-save etag-compare quote "
+    "unix-socket",
+)
+_CURL_WRITE_OPTIONS = {
+    "-c": "cookie-jar",
+    "--cookie-jar": "cookie-jar",
+    "-D": "dump-header",
+    "--dump-header": "dump-header",
+    "--trace": "trace",
+    "--trace-ascii": "trace",
+    "--stderr": "stderr",
+    "--etag-save": "etag",
+}
+_CURL_READ_OPTIONS = {
+    "-K": "config",
+    "--config": "config",
+    "-T": "upload-file",
+    "--upload-file": "upload-file",
+    "--cert": "credential",
+    "-E": "credential",
+    "--key": "credential",
+    "--cacert": "credential",
+    "--netrc-file": "credential",
+    "--etag-compare": "etag",
+}
+# Options whose value is `@file` when the data comes from a file.
+_CURL_DATA_OPTIONS = (
+    "-d",
+    "--data",
+    "--data-binary",
+    "--data-ascii",
+    "--json",
+    "-H",
+    "--header",
+    "-w",
+    "--write-out",
+)
+_CURL_OPAQUE_OPTIONS = ("-K", "--config", "-J", "--remote-header-name")
+
+
+def _curl_named_files(parsed: _Parsed) -> list[Argument]:
+    """Return the files named inside form fields, URL-encoded data and cookie options."""
+    files: list[Argument] = []
+    for value in parsed.values_of("-F", "--form"):
+        content = (value.value or "").partition("=")[2]
+        if content[:1] in {"@", "<"}:
+            files.append(value.derive(content[1:].split(";")[0]))
+    for value in parsed.values_of("--data-urlencode"):
+        text = value.value or ""
+        if "=" not in text and "@" in text:
+            files.append(value.derive(text.partition("@")[2]))
+    for value in parsed.values_of("-b", "--cookie"):
+        # curl reads a cookie argument without `=` as the name of a cookie file.
+        if value.value is not None and "=" not in value.value:
+            files.append(value)
+    return files
+
+
+def _remote_name(url: Argument) -> Argument | None:
+    """Return the file name curl and wget derive from a URL, or None when it is not plain."""
+    if url.value is None:
+        return None
+    remainder = url.value.split("://", 1)[-1]
+    if any(char in remainder for char in "?#%") or "/" not in remainder:
+        return None
+    name = remainder.rsplit("/", 1)[1]
+    return Argument.literal(name) if name else None
+
+
+def _curl(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    parsed = _parse(context, "curl", arguments, _CURL_OPTIONS)
+    for option in _CURL_OPAQUE_OPTIONS:
+        if parsed.has(option):
+            _unmodelled_option(context, "curl", option)
+    urls = parsed.operands + parsed.values_of("--url")
+    for url in urls + parsed.values_of("-x", "--proxy"):
+        context.contact(url)
+    for option, role in _CURL_WRITE_OPTIONS.items():
+        for value in parsed.values_of(option):
+            context.effect(value, Effect.WRITE, f"cmd.curl.{role}")
+    for option, role in _CURL_READ_OPTIONS.items():
+        for value in parsed.values_of(option):
+            if value.value != "-":
+                context.effect(value, Effect.READ, f"cmd.curl.{role}")
+    for value in parsed.values_of(*_CURL_DATA_OPTIONS):
+        if value.value is not None and value.value.startswith("@") and value.value != "@-":
+            context.effect(value.derive(value.value[1:]), Effect.READ, "cmd.curl.data-file")
+    for named_file in _curl_named_files(parsed):
+        context.effect(named_file, Effect.READ, "cmd.curl.data-file")
+
+    directories = parsed.values_of("--output-dir")
+    for output in parsed.values_of("-o", "--output"):
+        if output.value == "-":
+            continue
+        if output.value is not None and "#" in output.value:
+            _unmodelled_option(context, "curl", "--output")
+            continue
+        target = _join(directories[-1], output) if directories else output
+        context.effect(target, Effect.WRITE, "cmd.curl.output")
+    if parsed.has("-O", "--remote-name", "--remote-name-all"):
+        for url in urls:
+            name = _remote_name(url)
+            if name is None:
+                context.opaque("curl:remote-name")
+            else:
+                target = _join(directories[-1], name) if directories else name
+                context.effect(target, Effect.WRITE, "cmd.curl.remote-name")
+
+
+_WGET_OPTIONS = _options(
+    "qvcNSx46bd",
+    "OoaPitTwUelARDIXQB",
+    "quiet verbose no-verbose continue timestamping server-response force-directories "
+    "no-check-certificate no-clobber no-directories no-host-directories no-parent spider "
+    "show-progress no-cache no-cookies inet4-only inet6-only retry-connrefused random-wait "
+    "no-config https-only background debug recursive mirror page-requisites convert-links "
+    "content-disposition trust-server-names delete-after",
+    "output-document output-file append-output directory-prefix input-file tries timeout wait "
+    "user-agent header post-data post-file body-data body-file method user password "
+    "http-user http-password level accept reject domains progress limit-rate load-cookies "
+    "save-cookies ca-certificate certificate private-key execute cut-dirs max-redirect "
+    "waitretry read-timeout dns-timeout connect-timeout bind-address config referer",
+)
+_WGET_TWO_LETTER_FLAGS = frozenset({"-nv", "-nc", "-nd", "-nH", "-np"})
+_WGET_WRITE_OPTIONS = {
+    "-o": "log",
+    "--output-file": "log",
+    "-a": "log",
+    "--append-output": "log",
+    "--save-cookies": "cookie-jar",
+}
+_WGET_READ_OPTIONS = {
+    "-i": "url-list",
+    "--input-file": "url-list",
+    "--post-file": "data-file",
+    "--body-file": "data-file",
+    "--load-cookies": "cookie-jar",
+    "--config": "config",
+    "--ca-certificate": "credential",
+    "--certificate": "credential",
+    "--private-key": "credential",
+}
+_WGET_OPAQUE_OPTIONS = (
+    "-i",
+    "--input-file",
+    "-r",
+    "--recursive",
+    "-m",
+    "--mirror",
+    "-p",
+    "--page-requisites",
+    "--content-disposition",
+    "--trust-server-names",
+    "-b",
+    "--background",
+    "-x",
+    "--force-directories",
+    "--config",
+    "-e",
+    "--execute",
+)
+
+
+def _wget(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    plain = [argument for argument in arguments if argument.value not in _WGET_TWO_LETTER_FLAGS]
+    parsed = _parse(context, "wget", plain, _WGET_OPTIONS)
+    for option in _WGET_OPAQUE_OPTIONS:
+        if parsed.has(option):
+            _unmodelled_option(context, "wget", option)
+    for url in parsed.operands:
+        context.contact(url)
+    for option, role in _WGET_WRITE_OPTIONS.items():
+        for value in parsed.values_of(option):
+            context.effect(value, Effect.WRITE, f"cmd.wget.{role}")
+    for option, role in _WGET_READ_OPTIONS.items():
+        for value in parsed.values_of(option):
+            if value.value != "-":
+                context.effect(value, Effect.READ, f"cmd.wget.{role}")
+
+    documents = parsed.values_of("-O", "--output-document")
+    if documents:
+        for document in documents:
+            if document.value != "-":
+                context.effect(document, Effect.WRITE, "cmd.wget.output")
+        return
+    if parsed.has("--spider", "--delete-after"):
+        return
+    prefixes = parsed.values_of("-P", "--directory-prefix")
+    for url in parsed.operands:
+        name = _remote_name(url)
+        if name is None:
+            context.opaque("wget:default-name")
+        else:
+            target = _join(prefixes[-1], name) if prefixes else name
+            context.effect(target, Effect.WRITE, "cmd.wget.default-name")
+
+
+# -- interpreters -----------------------------------------------------------------------------
+
+_PYTHON_NAME = re.compile(r"python(\d(\.\d+)?)?")
+_PYTHON_FLAGS = frozenset("bBdEhiIOPqRsSuvVx")
+_PYTHON_VALUE_OPTIONS = frozenset("WX")
+
+
+def _script_from_stdin(context: CommandContext, name: str, *, python: bool) -> None:
+    """Model an interpreter that reads its program from standard input."""
+    stdin = context.stdin
+    if stdin.kind is StdinKind.TEXT and stdin.content is not None:
+        if python:
+            context.run_python(stdin.content)
+        else:
+            context.run_shell(stdin.content, isolated=True)
+    elif stdin.kind is StdinKind.FILE and stdin.content is not None:
+        context.execute(stdin.content, (), f"cmd.{name}.script")
+    else:
+        context.opaque("exec:stdin")
+
+
+def _python_module(
+    context: CommandContext, module: Argument, arguments: Sequence[Argument]
+) -> None:
+    if module.value is None:
+        context.unresolved(module)
+        return
+    if module.value == "json.tool":
+        operands = [argument for argument in arguments if argument.value != "-"]
+        paths = [
+            operand
+            for operand in operands
+            if operand.value is None or not operand.value.startswith("-")
+        ]
+        if paths:
+            context.effect(paths[0], Effect.READ, "cmd.python.json-tool.input")
+        if len(paths) > 1:
+            context.effect(paths[1], Effect.WRITE, "cmd.python.json-tool.output")
+        return
+    context.opaque(f"python:module:{module.value}")
+    report_path_arguments(context, arguments, RULE_PROGRAM_ARGUMENT)
+
+
+def _python(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    index = 0
+    while index < len(arguments):
+        argument = arguments[index]
+        index += 1
+        text = argument.value
+        if text is None:
+            context.unresolved(argument)
+            return
+        if text == "-":
+            _script_from_stdin(context, "python", python=True)
+            return
+        if text.startswith("--"):
+            if text not in {"--version", "--help"}:
+                _unmodelled_option(context, "python", text)
+            return
+        if not text.startswith("-"):
+            context.execute(argument, arguments[index:], "cmd.python.script")
+            return
+        for position in range(1, len(text)):
+            letter = text[position]
+            attached = text[position + 1 :]
+            if letter in "cm" or letter in _PYTHON_VALUE_OPTIONS:
+                if attached:
+                    value: Argument | None = argument.derive(attached)
+                elif index < len(arguments):
+                    value = arguments[index]
+                    index += 1
+                else:
+                    value = None
+                if letter == "c" and value is not None:
+                    context.run_python(value)
+                if letter == "m" and value is not None:
+                    _python_module(context, value, arguments[index:])
+                if letter in "cm":
+                    return
+                break
+            if letter not in _PYTHON_FLAGS:
+                _unmodelled_option(context, "python", f"-{letter}")
+    _script_from_stdin(context, "python", python=True)
+
+
+_SHELL_FLAGS = frozenset("abefhiklmnprtuvxBCDEHPT")
+_SHELL_LONG_FLAGS = frozenset(
+    {"--login", "--norc", "--noprofile", "--posix", "--restricted", "--verbose", "--noediting"}
+)
+
+
+def _shell(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    index = 0
+    while index < len(arguments):
+        argument = arguments[index]
+        index += 1
+        text = argument.value
+        if text is None:
+            context.unresolved(argument)
+            return
+        if text in {"--rcfile", "--init-file"}:
+            if index < len(arguments):
+                context.execute(arguments[index], (), "cmd.sh.script")
+            index += 1
+        elif text in {"-o", "+o", "-O", "+O"}:
+            index += 1
+        elif text in {"--", "-"} or text in _SHELL_LONG_FLAGS:
+            continue
+        elif text.startswith("--"):
+            _unmodelled_option(context, "sh", text)
+        elif len(text) > 1 and text[0] in "-+":
+            letters = text[1:]
+            for letter in letters:
+                if letter not in _SHELL_FLAGS and letter not in "cs":
+                    _unmodelled_option(context, "sh", f"-{letter}")
+            if text[0] == "-" and "c" in letters:
+                if index < len(arguments):
+                    context.run_shell(arguments[index], isolated=True)
+                return
+            if text[0] == "-" and "s" in letters:
+                break
+        else:
+            context.execute(argument, arguments[index:], "cmd.sh.script")
+            return
+    _script_from_stdin(context, "sh", python=False)
+
+
+# -- shell builtins and commands that run other commands --------------------------------------
+
+
+def _cd(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    operands = [argument for argument in arguments if argument.value not in {"-L", "-P", "-e"}]
+    if not operands or operands[0].value == "-":
+        # `cd` goes to $HOME and `cd -` to $OLDPWD. The analyser knows neither.
+        context.change_directory(None)
+    else:
+        context.change_directory(operands[0])
+
+
+def _popd(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    del arguments
+    context.change_directory(None)
+
+
+_READ_OPTIONS = _options("ers", "adnNptui")
+
+
+def _read(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    parsed = _parse(context, "read", arguments, _READ_OPTIONS)
+    names = [operand.value for operand in [*parsed.operands, *parsed.values_of("-a")]]
+    if any(name is None for name in names):
+        context.forget_variables(None)
+    else:
+        context.forget_variables([name for name in names if name is not None] or ["REPLY"])
+
+
+def _forget_all(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    del arguments
+    context.forget_variables(None)
+
+
+def _printf(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    if arguments and arguments[0].value == "-v":
+        name = arguments[1].value if len(arguments) > 1 else None
+        context.forget_variables(None if name is None else [name])
+
+
+def _declare(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    """Model `export`, `declare` and friends when they are reached through another command."""
+    names: list[str] = []
+    for argument in arguments:
+        if argument.value is None:
+            context.forget_variables(None)
+            return
+        if not argument.value.startswith("-"):
+            names.append(argument.value.partition("=")[0])
+    context.forget_variables(names)
+
+
+def _eval(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    if not arguments:
+        return
+    unknown = [argument for argument in arguments if argument.value is None]
+    source = " ".join(argument.source for argument in arguments)
+    if unknown:
+        script = Argument(
+            value=None,
+            source=source,
+            unresolved=tuple(text for argument in unknown for text in argument.unresolved),
+        )
+    else:
+        script = Argument(
+            value=" ".join(argument.value or "" for argument in arguments), source=source
+        )
+    context.run_shell(script, isolated=False)
+
+
+def _source(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    if arguments:
+        context.execute(arguments[0], arguments[1:], "cmd.source.script")
+        context.forget_variables(None)
+
+
+def _trap(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    operands = [
+        argument
+        for argument in arguments
+        if argument.value is None or not argument.value.startswith("-") or argument.value == "-"
+    ]
+    if len(operands) >= 2 and operands[0].value not in {"", "-"}:
+        context.run_shell(operands[0], isolated=True)
+
+
+_ENV_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.DOTALL)
+
+
+def _env(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    index = 0
+    while index < len(arguments):
+        text = arguments[index].value
+        if text is None:
+            context.unresolved(arguments[index])
+            return
+        if text in {"-i", "-", "--ignore-environment"} or text.startswith("--unset="):
+            index += 1
+        elif text in {"-u", "--unset"}:
+            index += 2
+        elif text == "--":
+            index += 1
+            break
+        elif text.startswith("-"):
+            _unmodelled_option(context, "env", text)
+            return
+        elif _ENV_ASSIGNMENT.fullmatch(text):
+            index += 1
+        else:
+            break
+    if index < len(arguments):
+        context.run_argv(arguments[index:])
+
+
+@dataclass(frozen=True)
+class _Wrapper:
+    """A command that runs the command given after its own options and leading operands."""
+
+    options: _Options
+    leading_operands: int = 0
+    opaque_options: tuple[str, ...] = ()
+
+
+_WRAPPERS: dict[str, _Wrapper] = {
+    "time": _Wrapper(_options("p")),
+    "nohup": _Wrapper(_options()),
+    "builtin": _Wrapper(_options()),
+    "exec": _Wrapper(_options("cl", "a")),
+    "setsid": _Wrapper(_options("cfw", "", "ctty fork wait")),
+    "nice": _Wrapper(_options("", "n", "", "adjustment")),
+    "timeout": _Wrapper(
+        _options("v", "ks", "preserve-status foreground verbose", "kill-after signal"),
+        leading_operands=1,
+    ),
+    "stdbuf": _Wrapper(_options("", "ioe", "", "input output error")),
+    "sudo": _Wrapper(
+        _options("AbEHiKknPSs", "CDghprTtUu", "login non-interactive preserve-env", "user group"),
+        opaque_options=("-D", "-i", "-s", "--login"),
+    ),
+}
+
+
+def _run_wrapper(
+    context: CommandContext, name: str, wrapper: _Wrapper, arguments: Sequence[Argument]
+) -> None:
+    parsed = _parse(context, name, arguments, wrapper.options, stop_at_operand=True)
+    for option in wrapper.opaque_options:
+        if parsed.has(option):
+            _unmodelled_option(context, name, option)
+    command = parsed.operands[wrapper.leading_operands :]
+    if command:
+        context.run_argv(command)
+
+
+_COMMAND_OPTIONS = _options("pvV")
+
+
+def _command(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    parsed = _parse(context, "command", arguments, _COMMAND_OPTIONS, stop_at_operand=True)
+    if parsed.operands and not parsed.has("-v", "-V"):
+        context.run_argv(parsed.operands)
+
+
+_XARGS_OPTIONS = _options(
+    "0eilrtpxo",
+    "IEnPsdLa",
+    "null no-run-if-empty verbose interactive exit open-tty show-limits",
+    "arg-file delimiter max-args max-procs replace max-lines max-chars eof process-slot-var",
+)
+
+
+def _xargs(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    parsed = _parse(context, "xargs", arguments, _XARGS_OPTIONS, stop_at_operand=True)
+    for value in parsed.values_of("-a", "--arg-file"):
+        context.effect(value, Effect.READ, "cmd.xargs.arg-file")
+    command = parsed.operands[0].value if parsed.operands else "echo"
+    context.opaque(f"xargs:{command if command is not None else '?'}")
+
+
+def _test(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    """Model `test` and `[`: a file operator reads the metadata of its operand."""
+    for index, argument in enumerate(arguments):
+        if argument.value in FILE_TEST_OPERATORS and index + 1 < len(arguments):
+            context.effect(arguments[index + 1], Effect.READ, RULE_TEST_OPERAND)
+        elif argument.value in FILE_COMPARISON_OPERATORS and 0 < index < len(arguments) - 1:
+            context.effect(arguments[index - 1], Effect.READ, RULE_TEST_OPERAND)
+            context.effect(arguments[index + 1], Effect.READ, RULE_TEST_OPERAND)
+
+
+# -- registry ---------------------------------------------------------------------------------
+
+
+def _simple_model(name: str, spec: _Simple) -> CommandModel:
+    def model(context: CommandContext, arguments: Sequence[Argument]) -> None:
+        _run_simple(context, name, spec, arguments)
+
+    return model
+
+
+def _wrapper_model(name: str, wrapper: _Wrapper) -> CommandModel:
+    def model(context: CommandContext, arguments: Sequence[Argument]) -> None:
+        _run_wrapper(context, name, wrapper, arguments)
+
+    return model
+
+
+def _build_models() -> dict[str, CommandModel]:
+    models: dict[str, CommandModel] = dict.fromkeys(_PURE_COMMANDS, _pure)
+    models.update({name: _simple_model(name, spec) for name, spec in _SIMPLE_MODELS.items()})
+    models.update({name: _wrapper_model(name, spec) for name, spec in _WRAPPERS.items()})
+    custom: dict[str, CommandModel] = {
+        "grep": _grep,
+        "egrep": _grep,
+        "fgrep": _grep,
+        "rg": _ripgrep,
+        "sed": _sed,
+        "awk": _awk,
+        "gawk": _awk,
+        "mawk": _awk,
+        "jq": _jq,
+        "uniq": _uniq,
+        "cmp": _cmp,
+        "tee": _tee,
+        "cp": _cp,
+        "mv": _mv,
+        "ln": _ln,
+        "chmod": _chmod,
+        "chown": _chown,
+        "chgrp": _chown,
+        "find": _find,
+        "tar": _tar,
+        "zip": _zip,
+        "unzip": _unzip,
+        "gzip": _gzip_compress,
+        "gunzip": _gunzip,
+        "zcat": _zcat,
+        "gzcat": _zcat,
+        "curl": _curl,
+        "wget": _wget,
+        "python": _python,
+        "sh": _shell,
+        "bash": _shell,
+        "zsh": _shell,
+        "dash": _shell,
+        "ksh": _shell,
+        "cd": _cd,
+        "pushd": _cd,
+        "popd": _popd,
+        "read": _read,
+        "mapfile": _forget_all,
+        "readarray": _forget_all,
+        "getopts": _forget_all,
+        "let": _forget_all,
+        "printf": _printf,
+        "export": _declare,
+        "declare": _declare,
+        "typeset": _declare,
+        "local": _declare,
+        "readonly": _declare,
+        "unset": _declare,
+        "eval": _eval,
+        "source": _source,
+        ".": _source,
+        "trap": _trap,
+        "env": _env,
+        "command": _command,
+        "xargs": _xargs,
+        "test": _test,
+        "[": _test,
+    }
+    models.update(custom)
+    return models
+
+
+_MODELS = _build_models()
+
+
+def find_model(name: str) -> CommandModel | None:
+    """Return the model for a command name, or None when the command has no model."""
+    model = _MODELS.get(name)
+    if model is None and _PYTHON_NAME.fullmatch(name) is not None:
+        return _python
+    return model
