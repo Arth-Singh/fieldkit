@@ -4,13 +4,16 @@ A model receives the evaluated arguments of one command and reports, through a
 `CommandContext`, which files the command reads, writes, deletes or executes. A model reports
 only what the command line determines. It turns everything else into an opaque reason:
 
-- an argument whose value is not statically known: `unresolved:<text>`;
+- an argument whose value is not statically known: `unresolved:<text>`. This includes a word
+  that stands for a matched path and is used as text. Such a reason names the part that
+  stands for the path: `$f`, `{}`, or `xargs-input` for a path that `xargs` reads;
 - an option the model does not know, or one whose effect depends on data the analyser cannot
   see (a list of file names in a file, the members of an archive): `unmodelled-option:...`;
 - a script in a small language that can name files itself (sed, awk): `sed:unmodelled-script`,
   `awk:unmodelled-program`;
 - a program that runs other programs with arguments the analyser cannot see: `find:-exec`,
-  `xargs:<command>`.
+  `xargs:<command>`. `find -exec CMD {} ;` and `find | xargs CMD` are analysed when the paths
+  that CMD gets can be stated as a pattern.
 
 Option tables follow GNU coreutils. An option that is not in a table is reported, never
 guessed, because a guess about whether it takes a value would move every later operand.
@@ -18,6 +21,7 @@ guessed, because a guess about whether it takes a value would move every later o
 
 from __future__ import annotations
 
+import fnmatch
 import posixpath
 import re
 from collections.abc import Callable, Mapping, Sequence
@@ -59,6 +63,11 @@ class Argument:
     `value` is None when the word depends on something the analyser cannot know. `unresolved`
     then names the unknown parts, such as `$OUT` or `$(date)`. When `is_glob` is set, `value`
     is a pattern: its literal glob characters are quoted with `escape_glob`.
+
+    A word can stand for one of the paths a pattern matches: a word with the variable of
+    `for f in *.csv`, the `{}` of `find -exec`, a path that `xargs` reads. The word is then a
+    pattern with a `value`, and `unresolved` names the part that stands for the path. Such a
+    word names paths, but its text is not known.
     """
 
     value: str | None
@@ -70,9 +79,25 @@ class Argument:
     def literal(cls, value: str) -> Argument:
         return cls(value=value, source=value)
 
+    @property
+    def text(self) -> str | None:
+        """The word as a command reads it that takes it as text, or None when that is unknown."""
+        return None if self.unresolved else self.value
+
     def derive(self, value: str) -> Argument:
         """Return an argument made from part of this one, such as the value of `--file=x`."""
-        return Argument(value=value, source=self.source, is_glob=self.is_glob)
+        return Argument(
+            value=value, source=self.source, is_glob=self.is_glob, unresolved=self.unresolved
+        )
+
+    def as_matched(self, name: str) -> Argument:
+        """Return this path or pattern as a word that stands for one path it names.
+
+        `name` is the part of the command that stands for the path.
+        """
+        if self.value is None:
+            return self
+        return Argument(value=self.value, source=name, is_glob=self.is_glob, unresolved=(name,))
 
 
 class StdinKind(Enum):
@@ -83,14 +108,24 @@ class StdinKind(Enum):
 
 
 @dataclass(frozen=True)
+class PathList:
+    """A list of paths that a command prints: one in each line, or each one ended by NUL."""
+
+    paths: tuple[Argument, ...]
+    is_null_terminated: bool = False
+
+
+@dataclass(frozen=True)
 class Stdin:
     """Where the standard input of a command comes from.
 
     `content` is the text of a here-document or here-string for `TEXT` and the path for `FILE`.
+    `paths` is set for a `PIPE` that carries a list of paths and nothing else.
     """
 
     kind: StdinKind
     content: Argument | None = None
+    paths: PathList | None = None
 
 
 class CommandContext(Protocol):
@@ -110,8 +145,14 @@ class CommandContext(Protocol):
     def unresolved(self, argument: Argument) -> None:
         """Report an argument whose value is unknown. Does nothing for a known argument."""
 
+    def text(self, argument: Argument) -> str | None:
+        """Return `argument.text`. Reports the argument when the text is not known."""
+
     def contact(self, url: Argument) -> None:
         """Record the host of a URL the command contacts."""
+
+    def print_paths(self, paths: PathList) -> None:
+        """Record that the standard output of the command is this list of paths, and no more."""
 
     def change_directory(self, target: Argument | None) -> None:
         """Change the working directory. None means the new directory is unknown."""
@@ -119,8 +160,11 @@ class CommandContext(Protocol):
     def forget_variables(self, names: Sequence[str] | None) -> None:
         """Mark shell variables as unknown. None means all of them."""
 
-    def run_argv(self, argv: Sequence[Argument]) -> None:
-        """Analyse another command given as a list of words."""
+    def run_argv(self, argv: Sequence[Argument], *, stdin: Stdin | None = None) -> None:
+        """Analyse another command given as a list of words.
+
+        The command reads the standard input of this command, or `stdin` when that is given.
+        """
 
     def run_shell(self, script: Argument, *, isolated: bool) -> None:
         """Analyse shell source. `isolated` is true when it runs in a child shell."""
@@ -887,9 +931,8 @@ def _sed(context: CommandContext, arguments: Sequence[Argument]) -> None:
     if not parsed.has("-e", "--expression", "-f", "--file"):
         scripts = operands[:1]
         operands = operands[1:]
-    if any(
-        script.value is not None and not _sed_script_is_plain(script.value) for script in scripts
-    ):
+    texts = [context.text(script) for script in scripts]
+    if any(text is not None and not _sed_script_is_plain(text) for text in texts):
         context.opaque("sed:unmodelled-script")
     if "*" in backup_suffix or "/" in backup_suffix:
         _unmodelled_option(context, "sed", "-i")
@@ -965,7 +1008,7 @@ def _awk(context: CommandContext, arguments: Sequence[Argument]) -> None:
         context.effect(program_file, Effect.READ, "cmd.awk.program-file")
         context.opaque("awk:program-file")
     if not program_files:
-        program = operands[0].value if operands else None
+        program = context.text(operands[0]) if operands else None
         if program is not None and not _awk_program_is_plain(program):
             context.opaque("awk:unmodelled-program")
         operands = operands[1:]
@@ -1184,6 +1227,13 @@ def _chown(context: CommandContext, arguments: Sequence[Argument]) -> None:
 _FIND_GLOBAL_OPTIONS = frozenset({"-H", "-L", "-P"})
 _FIND_EXEC_ACTIONS = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
 _FIND_OUTPUT_ACTIONS = frozenset({"-fprint", "-fprint0", "-fls"})
+# After one of these, a test in front of it does not have to hold for the paths that reach
+# a later action.
+_FIND_ALTERNATIVES = frozenset({",", "-o", "-or"})
+_FIND_NEGATIONS = frozenset({"!", "-not"})
+# Actions that print something else than the paths `-print` and `-print0` print.
+_FIND_OTHER_OUTPUT = frozenset({"-ls", "-printf"})
+_FIND_PLACEHOLDER = "{}"
 _FIND_REFERENCE_TESTS = frozenset({"-newer", "-anewer", "-cnewer", "-samefile"})
 _FIND_NEWER_FILE = re.compile(r"-newer[aBcm][aBcm]")
 _FIND_NEWER_TIME = re.compile(r"-newer[aBcm]t")
@@ -1271,6 +1321,57 @@ def _tree_pattern(root: Argument) -> Argument:
     return Argument(value=posixpath.join(base, "**"), source=root.source, is_glob=True)
 
 
+def _find_targets(root: Argument, name: Argument | None) -> list[Argument]:
+    """Return patterns for the paths under `root` that reach an action of `find`.
+
+    `name` is the pattern of a `-name` test that every such path passed. The result is then
+    `root/**/name`, and `root` itself when its own name matches. Without `name`, or when the
+    narrower pattern cannot be stated, the result is `root/**`.
+    """
+    pattern = None if name is None else name.value
+    # `find` and the users of a pattern read `*` and `?` in the same way. They do not agree
+    # on each form of a bracket expression and of a backslash.
+    if root.value is None or root.is_glob or not pattern or any(c in pattern for c in "/[\\"):
+        return [_tree_pattern(root)]
+    below = posixpath.join(escape_glob(root.value), "**", pattern)
+    targets = [Argument(value=below, source=root.source, is_glob=True)]
+    own_name = posixpath.basename(root.value.rstrip("/")) or root.value
+    if fnmatch.fnmatchcase(own_name, pattern):
+        targets.append(root)
+    return targets
+
+
+def _find_exec_end(arguments: Sequence[Argument], start: int) -> int | None:
+    """Return the index of the `;` or `+` that ends the command of `-exec`, or None."""
+    for index in range(start, len(arguments)):
+        text = arguments[index].value
+        follows_placeholder = index > start and arguments[index - 1].value == _FIND_PLACEHOLDER
+        if text == ";" or (text == "+" and follows_placeholder):
+            return index
+    return None
+
+
+def _find_exec(
+    context: CommandContext, words: Sequence[Argument], targets: Sequence[Argument]
+) -> None:
+    """Analyse the command of `find -exec`, in which `{}` stands for each path that is found."""
+    values = [word.value for word in words]
+    is_inside_word = any(
+        value is not None and value != _FIND_PLACEHOLDER and _FIND_PLACEHOLDER in value
+        for value in values
+    )
+    if is_inside_word:
+        # `{}` inside a longer word gives a path that is not one of the paths found.
+        context.opaque("find:-exec")
+        return
+    if _FIND_PLACEHOLDER not in values:
+        context.run_argv(words)
+        return
+    for target in targets:
+        path = target.as_matched(_FIND_PLACEHOLDER)
+        context.run_argv([path if word.value == _FIND_PLACEHOLDER else word for word in words])
+
+
 def _find(context: CommandContext, arguments: Sequence[Argument]) -> None:
     index = 0
     roots: list[Argument] = []
@@ -1290,21 +1391,49 @@ def _find(context: CommandContext, arguments: Sequence[Argument]) -> None:
     for root in roots:
         context.effect(root, Effect.READ, "cmd.find.root")
 
+    # `name` is the pattern of a `-name` test that every path passed which reaches the current
+    # point of the expression. It narrows the paths of the next action.
+    name: Argument | None = None
+    is_negated = False
+    has_alternatives = False
+    printed: list[Argument] = []
+    terminators: set[bool] = set()
+    prints_only_paths = True
+
+    def targets() -> list[Argument]:
+        return [target for root in roots for target in _find_targets(root, name)]
+
     while index < len(arguments):
         argument = arguments[index]
         text = argument.value
         index += 1
+        negates, is_negated = is_negated, text in _FIND_NEGATIONS
         if text is None:
+            # The word can be an operator, so the tests in front of it can be optional.
             context.unresolved(argument)
+            name = None
+            has_alternatives = True
+            prints_only_paths = False
+        elif text in _FIND_ALTERNATIVES or text == ")":
+            name = None
+            has_alternatives = has_alternatives or text in _FIND_ALTERNATIVES
+        elif text in {"-print", "-print0"}:
+            printed.extend(targets())
+            terminators.add(text == "-print0")
         elif text == "-delete":
-            for root in roots:
-                context.effect(_tree_pattern(root), Effect.DELETE, "cmd.find.delete")
+            prints_only_paths = False
+            for target in targets():
+                context.effect(target, Effect.DELETE, "cmd.find.delete")
         elif text in _FIND_EXEC_ACTIONS:
-            context.opaque("find:-exec")
-            while index < len(arguments) and arguments[index].value not in {";", "+"}:
-                index += 1
-            index += 1
+            prints_only_paths = False
+            end = _find_exec_end(arguments, index)
+            if text == "-exec" and end is not None:
+                _find_exec(context, arguments[index:end], targets())
+            else:
+                context.opaque("find:-exec")
+            index = len(arguments) if end is None else end + 1
         elif text in _FIND_OUTPUT_ACTIONS or text == "-fprintf":
+            prints_only_paths = False
             if index < len(arguments):
                 context.effect(arguments[index], Effect.WRITE, "cmd.find.output")
             index += 2 if text == "-fprintf" else 1
@@ -1313,11 +1442,25 @@ def _find(context: CommandContext, arguments: Sequence[Argument]) -> None:
                 context.effect(arguments[index], Effect.READ, "cmd.find.reference")
             index += 1
         elif text in _FIND_VALUE_PRIMARIES or _FIND_NEWER_TIME.fullmatch(text):
-            if index < len(arguments):
-                context.unresolved(arguments[index])
+            value = arguments[index] if index < len(arguments) else None
+            if value is not None:
+                context.unresolved(value)
+            if text == "-name" and name is None and not negates and value is not None:
+                name = None if value.text is None or value.is_glob else value
+            prints_only_paths = prints_only_paths and text not in _FIND_OTHER_OUTPUT
             index += 1
         elif text not in _FIND_PLAIN_PRIMARIES:
             _unmodelled_option(context, "find", text)
+            prints_only_paths = False
+        elif text in _FIND_OTHER_OUTPUT:
+            prints_only_paths = False
+
+    if prints_only_paths and len(terminators) <= 1:
+        if not terminators:
+            # Without an action, `find` prints each path for which the whole expression holds.
+            name = None if has_alternatives else name
+            printed = targets()
+        context.print_paths(PathList(tuple(printed), is_null_terminated=True in terminators))
 
 
 # -- archives ---------------------------------------------------------------------------------
@@ -1399,13 +1542,17 @@ def _zip(context: CommandContext, arguments: Sequence[Argument]) -> None:
     operands = parsed.operands
     if not operands:
         return
-    archive = operands[0]
-    if archive.value is not None and "." not in posixpath.basename(archive.value):
-        archive = _with_suffix(archive, ".zip")
+    archives = [operands[0]]
+    if archives[0].value is not None and "." not in posixpath.basename(archives[0].value):
+        # `zip` adds `.zip` to a name without an extension. A path that a pattern matches can
+        # have an extension that the pattern does not show.
+        with_suffix = _with_suffix(archives[0], ".zip")
+        archives = [*archives, with_suffix] if archives[0].is_glob else [with_suffix]
     outputs = parsed.values_of("-O", "--output-file")
     if outputs:
-        context.effect(archive, Effect.READ, "cmd.zip.archive")
-    for output in outputs or [archive]:
+        for archive in archives:
+            context.effect(archive, Effect.READ, "cmd.zip.archive")
+    for output in outputs or archives:
         context.effect(output, Effect.WRITE, "cmd.zip.archive")
     for member in operands[1:]:
         context.effect(member, Effect.READ, "cmd.zip.member")
@@ -1574,7 +1721,8 @@ def _curl(context: CommandContext, arguments: Sequence[Argument]) -> None:
         context.contact(url)
     for option, role in _CURL_WRITE_OPTIONS.items():
         for value in parsed.values_of(option):
-            context.effect(value, Effect.WRITE, f"cmd.curl.{role}")
+            if value.value != "-":
+                context.effect(value, Effect.WRITE, f"cmd.curl.{role}")
     for option, role in _CURL_READ_OPTIONS.items():
         for value in parsed.values_of(option):
             if value.value != "-":
@@ -1841,7 +1989,7 @@ _READ_OPTIONS = _options("ers", "adnNptui")
 
 def _read(context: CommandContext, arguments: Sequence[Argument]) -> None:
     parsed = _parse(context, "read", arguments, _READ_OPTIONS)
-    names = [operand.value for operand in [*parsed.operands, *parsed.values_of("-a")]]
+    names = [context.text(operand) for operand in [*parsed.operands, *parsed.values_of("-a")]]
     if any(name is None for name in names):
         context.forget_variables(None)
     else:
@@ -1855,7 +2003,7 @@ def _forget_all(context: CommandContext, arguments: Sequence[Argument]) -> None:
 
 def _printf(context: CommandContext, arguments: Sequence[Argument]) -> None:
     if arguments and arguments[0].value == "-v":
-        name = arguments[1].value if len(arguments) > 1 else None
+        name = context.text(arguments[1]) if len(arguments) > 1 else None
         context.forget_variables(None if name is None else [name])
 
 
@@ -1863,18 +2011,19 @@ def _declare(context: CommandContext, arguments: Sequence[Argument]) -> None:
     """Model `export`, `declare` and friends when they are reached through another command."""
     names: list[str] = []
     for argument in arguments:
-        if argument.value is None:
+        text = argument.text
+        if text is None:
             context.forget_variables(None)
             return
-        if not argument.value.startswith("-"):
-            names.append(argument.value.partition("=")[0])
+        if not text.startswith("-"):
+            names.append(text.partition("=")[0])
     context.forget_variables(names)
 
 
 def _eval(context: CommandContext, arguments: Sequence[Argument]) -> None:
     if not arguments:
         return
-    unknown = [argument for argument in arguments if argument.value is None]
+    unknown = [argument for argument in arguments if argument.text is None]
     source = " ".join(argument.source for argument in arguments)
     if unknown:
         script = Argument(
@@ -1990,12 +2139,33 @@ _XARGS_OPTIONS = _options(
 )
 
 
+# Options with which the words that `xargs` gives its command are not the paths it reads.
+_XARGS_OPAQUE_OPTIONS = ("-I", "-i", "--replace", "-a", "--arg-file", "-d", "--delimiter")
+# The name of a path that `xargs` reads, in a reason.
+_XARGS_INPUT = "xargs-input"
+
+
 def _xargs(context: CommandContext, arguments: Sequence[Argument]) -> None:
     parsed = _parse(context, "xargs", arguments, _XARGS_OPTIONS, stop_at_operand=True)
     for value in parsed.values_of("-a", "--arg-file"):
         context.effect(value, Effect.READ, "cmd.xargs.arg-file")
-    command = parsed.operands[0].value if parsed.operands else "echo"
-    context.opaque(f"xargs:{command if command is not None else '?'}")
+    printed = context.stdin.paths
+    if (
+        printed is None
+        or parsed.has(*_XARGS_OPAQUE_OPTIONS)
+        or parsed.has("-0", "--null") != printed.is_null_terminated
+    ):
+        command = parsed.operands[0].value if parsed.operands else "echo"
+        context.opaque(f"xargs:{command if command is not None else '?'}")
+        return
+    words = parsed.operands or [Argument.literal("echo")]
+    paths = [path.as_matched(_XARGS_INPUT) for path in printed.paths]
+    # The command does not read the list of paths: `xargs` reads all of it.
+    stdin = Stdin(StdinKind.PIPE)
+    if not parsed.has("-r", "--no-run-if-empty"):
+        # Without input, GNU `xargs` runs the command one time with no path.
+        context.run_argv(words, stdin=stdin)
+    context.run_argv([*words, *paths], stdin=stdin)
 
 
 def _test(context: CommandContext, arguments: Sequence[Argument]) -> None:

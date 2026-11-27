@@ -6,6 +6,7 @@ should not be there fail the same way, and so does a missing or a spurious opaqu
 """
 
 import posixpath
+import re
 
 import pytest
 from hypothesis import given, settings
@@ -100,8 +101,8 @@ STRUCTURE_CASES: list[Row] = [
     (
         "for-over-glob",
         'for f in *.txt; do cat "$f"; done; cat after.txt',
-        "R /work/after.txt",
-        ["unresolved:$f"],
+        "R /work/*.txt, R /work/after.txt",
+        [],
     ),
     ("for-over-unknown-list", 'for f in $(ls); do rm "$f"; done', "R /work", ["unresolved:$f"]),
     (
@@ -413,8 +414,8 @@ COMMAND_CASES: list[Row] = [
     ("ls", "ls -la /a b", "R /a, R /work/b", []),
     ("find", "find /srv -maxdepth 2 -name '*.log' -type f", "R /srv", []),
     ("find-default-root", "find -name x", "R /work", []),
-    ("find-delete", "find logs -name '*.tmp' -delete", "R /work/logs, D /work/logs/**", []),
-    ("find-exec", "find . -type f -exec head -n 3 {} +", "R /work", ["find:-exec"]),
+    ("find-delete", "find logs -name '*.tmp' -delete", "R /work/logs, D /work/logs/**/*.tmp", []),
+    ("find-exec", "find . -type f -exec head -n 3 {} +", "R /work, R /work/**", []),
     (
         "find-files",
         "find . -newer ref.txt -fprint out.txt",
@@ -957,6 +958,610 @@ EDGE_CASES: list[Row] = [
     ("unfinished-if", "if true; then cat a.txt", "", ["parse-error"]),
 ]
 
+# A word with two references and text after the second one, in each place a word can stand.
+REFERENCE_CASES: list[Row] = [
+    ("two-references-then-text", "d=a; f=b; cat $d/$f.csv", "R /work/a/b.csv", []),
+    ("reference-after-a-dash", "id=R1; v=2; cat $id-v$v.md", "R /work/R1-v2.md", []),
+    ("three-references", "a=1; b=2; c=3; cat $a/$b/$c.txt", "R /work/1/2/3.txt", []),
+    ("references-in-an-assignment", "i=1; v=2; f=R-0$i-$v.md; cat $f", "R /work/R-01-2.md", []),
+    ("references-in-an-export", "a=x; b=y; export X=$a/$b.csv; cat $X", "R /work/x/y.csv", []),
+    ("references-in-a-command-assignment", "a=x; b=y; A=1 X=$a/$b.csv cat y", "R /work/y", []),
+    ("references-in-a-redirect-target", "o=out; p=q; echo hi > $o/$p.txt", "W /work/out/q.txt", []),
+    ("references-in-a-glob-word", "d=x; f=y; ls $d/$f*", "R /work/x/y*", []),
+    ("references-in-an-array", "a=x; b=y; arr=($a/$b.c); cat y", "R /work/y", []),
+    ("unknown-references", "cat $a/$b.csv", "", ["unresolved:$a", "unresolved:$b"]),
+    ("one-unknown-reference", "a=x; cat $a/$b.csv", "", ["unresolved:$b"]),
+    (
+        "reason-shows-the-command-as-written",
+        "cat $(ls $a/$b.csv)",
+        "",
+        ["unresolved:$a", "unresolved:$b", "unresolved:$(ls $a/$b.csv)"],
+    ),
+    (
+        "loop-in-a-function",
+        "f() { for a in p q; do for b in r s; do cat $a/$b.txt; done; done; }; f",
+        "R /work/p/r.txt, R /work/p/s.txt, R /work/q/r.txt, R /work/q/s.txt",
+        [],
+    ),
+    (
+        "while-read-loop",
+        "while read l; do for b in r s; do cat $l/$b.txt; done; done < list",
+        "R /work/list",
+        ["unresolved:$l"],
+    ),
+    (
+        "case-arm",
+        "d=a; case x in x) for b in r s; do cat $d/$b.txt; done;; esac",
+        "R /work/a/r.txt, R /work/a/s.txt",
+        [],
+    ),
+    ("while-loop", "d=a; b=c; while true; do cat $d/$b.txt; done", "R /work/a/c.txt", []),
+    ("until-loop", "d=a; b=c; until false; do cat $d/$b.txt; done", "R /work/a/c.txt", []),
+    ("if-body", "d=a; b=c; if true; then cat $d/$b.txt; fi", "R /work/a/c.txt", []),
+    (
+        "c-style-loop",
+        "d=a; b=c; for ((i=0; i<2; i++)); do cat $d/$b.txt; done",
+        "R /work/a/c.txt",
+        [],
+    ),
+    (
+        "subshell-and-group",
+        "d=a; b=c; (cat $d/$b.one); { cat $d/$b.two; }",
+        "R /work/a/c.one, R /work/a/c.two",
+        [],
+    ),
+    (
+        "command-substitution",
+        "for a in p q; do echo $(cat $a/$a.txt); done",
+        "R /work/p/p.txt, R /work/q/q.txt",
+        [],
+    ),
+    (
+        "here-document",
+        "for a in p q; do cat <<EOF > $a/$a.out\n$a/$a.in\nEOF\ndone",
+        "W /work/p/p.out, W /work/q/q.out",
+        [],
+    ),
+    (
+        "here-document-script",
+        "for a in p q; do bash <<EOF\ncat $a/$a.in\nEOF\ndone",
+        "R /work/p/p.in, R /work/q/q.in",
+        [],
+    ),
+    (
+        "script-in-a-string",
+        'for a in p; do for b in q; do bash -c "cat $a/$b.sh"; done; done',
+        "R /work/p/q.sh",
+        [],
+    ),
+    (
+        "process-substitution",
+        "d=a; b=c; diff <(cat $d/$b.one) <(cat $d/$b.two)",
+        "R /work/a/c.one, R /work/a/c.two",
+        [],
+    ),
+    (
+        "parse-error-keeps-the-reference-unknown",
+        "n=08; v=2; echo $((10#$n)); cat $n/$v.md",
+        "",
+        ["parse-error", "unresolved:$v"],
+    ),
+    ("translated-string-in-a-word", 'cat a$"b"', "R /work/ab", []),
+    ("positional-reference", "cat $1/$2.txt", "", ["unresolved:$1", "unresolved:$2"]),
+    (
+        "special-parameters",
+        "cat $a/$$.txt $a/$?.txt",
+        "",
+        ["unresolved:$a", "unresolved:$$", "unresolved:$?"],
+    ),
+    ("dollar-from-a-brace-expansion", "b=x; cat {a,$}b", "", ["unresolved:{a,$}b"]),
+]
+
+# A `$` that the command quotes is a character of the file name.
+LITERAL_DOLLAR_CASES: list[Row] = [
+    ("single-quoted", "cat '$f.csv'", "R /work/$f.csv", []),
+    ("single-quoted-part", "f=a; cat $f/'$g'.csv", "R /work/a/$g.csv", []),
+    ("escaped", "cat \\$f", "R /work/$f", []),
+    ("escaped-in-double-quotes", 'cat "\\$f"', "R /work/$f", []),
+    ("from-a-variable", "X='$Y'; cat $X", "R /work/$Y", []),
+    ("at-the-end-of-a-word", "cat a$", "R /work/a$", []),
+    ("ansi-c-string", "cat $'$f'", "R /work/$f", []),
+    ("python-string", "python3 - <<'PY'\nopen('$HOME/x')\nPY", "R /work/$HOME/x", []),
+]
+
+# The variable of a loop over a pattern stands for one of the paths the pattern matches.
+MATCHED_PATH_CASES: list[Row] = [
+    ("unquoted-and-braced", "for f in /reg/*.csv; do cat $f; head ${f}; done", "R /reg/*.csv", []),
+    (
+        "mixed-word-list",
+        'for f in a.csv /x/*.csv b.csv; do cat "$f"; done',
+        "R /work/a.csv, R /x/*.csv, R /work/b.csv",
+        [],
+    ),
+    (
+        "two-patterns",
+        "cd /srv; for f in *.md sub/*.json; do cat $f; done",
+        "R /srv/*.md, R /srv/sub/*.json",
+        [],
+    ),
+    (
+        "suffix-and-prefix",
+        'for f in *.csv; do cp "$f" "$f.bak"; mv "$f" out/$f; done',
+        "R /work/*.csv, W /work/*.csv.bak, D /work/*.csv, W /work/out/*.csv",
+        [],
+    ),
+    (
+        "pattern-after-the-variable",
+        'for d in /reg/*/; do for f in "$d"*.csv "$d"/sub/*.txt; do cat "$f"; done; done',
+        "R /reg/*/*.csv, R /reg/*/sub/*.txt",
+        [],
+    ),
+    (
+        "removed-suffix-is-unknown",
+        'for f in *.csv; do cat "${f%.csv}.txt"; done',
+        "",
+        ["unresolved:${f%.csv}"],
+    ),
+    (
+        "removed-prefix-is-unknown",
+        'for f in d/*.csv; do cat "out/${f##*/}"; done',
+        "",
+        ["unresolved:${f##*/}"],
+    ),
+    (
+        "basename-is-unknown",
+        'for f in d/*.csv; do cat "out/$(basename "$f")"; done',
+        "",
+        ['unresolved:$(basename "$f")'],
+    ),
+    (
+        "default-and-length-are-unknown",
+        'for f in *.csv; do cat "${f:-x}" "${#f}"; done',
+        "",
+        ["unresolved:${f:-x}", "unresolved:${#f}"],
+    ),
+    (
+        "assignment-keeps-the-pattern",
+        'for f in /reg/*.csv; do g="$f"; h=$f.bak; cat "$g" "$h"; done',
+        "R /reg/*.csv, R /reg/*.csv.bak",
+        [],
+    ),
+    (
+        "appended-assignment-is-unknown",
+        'for f in /reg/*.csv; do n=$f; n+=x; cat "$n"; done',
+        "",
+        ["unresolved:$n"],
+    ),
+    (
+        "unknown-after-the-loop",
+        'for f in /reg/*.csv; do cat "$f"; done; cat "$f"',
+        "R /reg/*.csv",
+        ["unresolved:$f"],
+    ),
+    (
+        "reassigned-in-the-body",
+        'for f in /reg/*.csv; do f=other; cat "$f"; done',
+        "R /work/other",
+        [],
+    ),
+    ("unset-in-the-body", 'for f in /reg/*.csv; do unset f; cat "$f"; done', "", ["unresolved:$f"]),
+    ("quoted-pattern-is-one-name", 'for f in "/reg/*.csv"; do cat "$f"; done', "R /reg/*.csv", []),
+    (
+        "delete-and-redirects",
+        'for f in *.log; do wc -l < "$f"; sort "$f" > "$f.sorted"; rm "$f"; done',
+        "R /work/*.log, W /work/*.log.sorted, D /work/*.log",
+        [],
+    ),
+    (
+        "test-and-case",
+        'for f in /reg/*.csv; do case "$f" in *a*) [ -s "$f" ] && cat "$f";; esac; done',
+        "R /reg/*.csv",
+        [],
+    ),
+    (
+        "inline-python-is-unknown",
+        "for f in /reg/*.csv; do python3 -c \"print(open('$f').read())\"; done",
+        "",
+        ["unresolved:$f"],
+    ),
+    (
+        "shell-string-is-unknown",
+        "for f in /reg/*.csv; do bash -c \"cat '$f'\"; done",
+        "",
+        ["unresolved:$f"],
+    ),
+    (
+        "here-document-script-is-unknown",
+        'for f in /reg/*.csv; do python3 - <<EOF\nopen("$f")\nEOF\ndone',
+        "",
+        ["unresolved:$f"],
+    ),
+    (
+        "here-document-text-has-no-effect",
+        'for f in /reg/*.csv; do cat <<EOF > "$f.out"\nname $f\nEOF\ndone',
+        "W /reg/*.csv.out",
+        [],
+    ),
+    ("eval-is-unknown", 'for f in /reg/*.csv; do eval "cat $f"; done', "", ["unresolved:$f"]),
+    (
+        "sed-script-is-unknown",
+        'for f in /reg/*.sed; do sed "$f" x; done',
+        "R /work/x",
+        ["unresolved:$f"],
+    ),
+    (
+        "awk-program-is-unknown",
+        'for f in /reg/*.awk; do awk "$f" y; done',
+        "R /work/y",
+        ["unresolved:$f"],
+    ),
+    (
+        "url-is-unknown",
+        'for f in *.csv; do curl "http://h.example/$f" -o "$f.dl"; done',
+        "W /work/*.csv.dl",
+        ["unresolved:$f"],
+    ),
+    (
+        "read-name-is-unknown",
+        'for f in *; do read "$f"; cat "$X"; done',
+        "",
+        ["unresolved:$f", "unresolved:$X"],
+    ),
+    (
+        "directory-change-is-unknown",
+        'for d in /reg/*/; do cd "$d"; cat x; done; cat y',
+        "",
+        ['unresolved:"$d"', "unresolved:x", "unresolved:y"],
+    ),
+    ("program-file", 'for f in /reg/*.sh; do bash "$f"; done', "X /reg/*.sh", ["exec:/reg/*.sh"]),
+    ("sourced-file", 'for f in /reg/*.sh; do . "$f"; done', "X /reg/*.sh", ["exec:/reg/*.sh"]),
+    ("direct-execution", 'for f in /reg/*.sh; do "$f" x; done', "X /reg/*.sh", ["exec:/reg/*.sh"]),
+    (
+        "changed-field-separator",
+        'IFS=,; for f in /reg/*.csv; do cat $f; cat "$f"; done',
+        "R /reg/*.csv",
+        ["unresolved:$f"],
+    ),
+    (
+        "exported-to-a-child-shell",
+        "export f; for f in /reg/*.csv; do bash -c 'cat \"$f\"'; done",
+        "R /reg/*.csv",
+        [],
+    ),
+    (
+        "command-substitution-list-is-unknown",
+        'for f in $(ls d); do cat "$f"; done',
+        "R /work/d",
+        ["unresolved:$f"],
+    ),
+    (
+        "find-list-is-unknown",
+        "for f in $(find d -name '*.csv'); do cat \"$f\"; done",
+        "R /work/d",
+        ["unresolved:$f"],
+    ),
+    (
+        "zip-archive-name",
+        "for f in data/*; do zip $f src; done",
+        "W /work/data/*, W /work/data/*.zip, R /work/src",
+        [],
+    ),
+    (
+        "option-value",
+        'for f in *.tar; do tar -xf "$f" -C out; tar --file="$f" -t; done',
+        "R /work/*.tar",
+        ["tar:extracted-members"],
+    ),
+    (
+        "nested-glob-loops",
+        "for d in a/*; do for f in $d/*.c; do cat $f; done; done",
+        "R /work/a/*/*.c",
+        [],
+    ),
+    (
+        "glob-and-known-variable",
+        "d=/reg; for f in $d/*.csv; do cat $d/x/$f; done",
+        "R /reg/x/reg/*.csv",
+        [],
+    ),
+]
+
+# `find -exec` and `find | xargs`: the command gets a pattern for the paths that are found.
+FIND_CASES: list[Row] = [
+    ("find-delete-all", "find logs -type f -delete", "R /work/logs, D /work/logs/**", []),
+    (
+        "find-exec-each",
+        "find /registry -maxdepth 2 -type f -exec cat {} \\;",
+        "R /registry, R /registry/**",
+        [],
+    ),
+    (
+        "find-exec-name",
+        "find /registry -name '*.csv' -exec cat {} \\;",
+        "R /registry, R /registry/**/*.csv",
+        [],
+    ),
+    (
+        "find-exec-escaped-name",
+        "find d -name \\*.c -exec cat {} \\;",
+        "R /work/d, R /work/d/**/*.c",
+        [],
+    ),
+    (
+        "find-exec-name-after-type",
+        "find d -type f -name 'a?.c' -exec wc -l {} +",
+        "R /work/d, R /work/d/**/a?.c",
+        [],
+    ),
+    (
+        "find-exec-name-matches-the-root",
+        "find x.c -name '*.c' -exec cat {} \\;",
+        "R /work/x.c, R /work/x.c/**/*.c",
+        [],
+    ),
+    (
+        "find-exec-two-roots",
+        "find a b -type f -exec grep -l x {} + -exec rm {} \\;",
+        "R /work/a, R /work/b, R /work/a/**, R /work/b/**, D /work/a/**, D /work/b/**",
+        [],
+    ),
+    (
+        "find-exec-glob-root",
+        "find d/*/ -name '*.c' -exec cat {} \\;",
+        "R /work/d/*, R /work/d/*/**",
+        [],
+    ),
+    (
+        "find-exec-two-paths",
+        "find d -type f -exec cp {} /backup/ \\;",
+        "R /work/d, R /work/d/**, W /backup/**",
+        [],
+    ),
+    (
+        "find-exec-without-placeholder",
+        "find d -exec touch found.txt \\;",
+        "R /work/d, W /work/found.txt",
+        [],
+    ),
+    (
+        "find-exec-print-then-exec",
+        "find d -type f -print -exec cat {} \\;",
+        "R /work/d, R /work/d/**",
+        [],
+    ),
+    (
+        "find-exec-name-after-the-action",
+        "find d -exec cat {} \\; -name '*.c'",
+        "R /work/d, R /work/d/**",
+        [],
+    ),
+    (
+        "find-exec-name-with-or",
+        "find d -name '*.c' -o -exec cat {} \\;",
+        "R /work/d, R /work/d/**",
+        [],
+    ),
+    (
+        "find-exec-name-after-or",
+        "find d -name 'a*' -o -name 'b*' -exec cat {} \\;",
+        "R /work/d, R /work/d/**/b*",
+        [],
+    ),
+    (
+        "find-exec-negated-name",
+        "find d ! -name '*.c' -exec cat {} \\;",
+        "R /work/d, R /work/d/**",
+        [],
+    ),
+    (
+        "find-exec-not-name",
+        "find d -not -name '*.c' -exec cat {} \\;",
+        "R /work/d, R /work/d/**",
+        [],
+    ),
+    (
+        "find-exec-name-in-parentheses",
+        "find d \\( -name 'a*' -o -name 'b*' \\) -exec cat {} \\;",
+        "R /work/d, R /work/d/**",
+        [],
+    ),
+    ("find-exec-iname", "find d -iname '*.c' -exec cat {} \\;", "R /work/d, R /work/d/**", []),
+    (
+        "find-exec-path-test",
+        "find d -path '*/x/*.c' -exec cat {} \\;",
+        "R /work/d, R /work/d/**",
+        [],
+    ),
+    (
+        "find-exec-name-with-brackets",
+        "find d -name '*.[ch]' -exec cat {} \\;",
+        "R /work/d, R /work/d/**",
+        [],
+    ),
+    ("find-exec-unquoted-name", "find d -name *.c -exec cat {} \\;", "R /work/d, R /work/d/**", []),
+    (
+        "find-exec-unknown-name",
+        'find d -name "$P" -exec cat {} \\;',
+        "R /work/d, R /work/d/**",
+        ["unresolved:$P"],
+    ),
+    (
+        "find-exec-unknown-word",
+        "find d -name 'a*' $X -exec cat {} \\;",
+        "R /work/d, R /work/d/**",
+        ["unresolved:$X"],
+    ),
+    ("find-exec-unknown-root", "find $D -name '*.c' -exec cat {} \\;", "", ["unresolved:$D"]),
+    (
+        "find-exec-unknown-command",
+        "find d -exec frobnicate {} \\;",
+        "R /work/d, R /work/d/**",
+        ["unknown-command:frobnicate"],
+    ),
+    (
+        "find-exec-program-file",
+        "find d -exec ./tool.sh {} \\;",
+        "R /work/d, X /work/tool.sh, R /work/d/**",
+        ["exec:/work/tool.sh"],
+    ),
+    (
+        "find-exec-shell-script",
+        "find d -exec sh -c 'cat \"$1\"' _ {} \\;",
+        "R /work/d",
+        ["unresolved:$1"],
+    ),
+    (
+        "find-exec-placeholder-as-script",
+        "find d -exec sh -c {} \\;",
+        "R /work/d",
+        ["unresolved:{}"],
+    ),
+    (
+        "find-exec-placeholder-in-a-word",
+        "find d -exec cp {} {}.bak \\;",
+        "R /work/d",
+        ["find:-exec"],
+    ),
+    ("find-exec-without-end", "find d -exec cat {}", "R /work/d", ["find:-exec"]),
+    (
+        "find-exec-plus-is-an-argument",
+        "find d -exec expr 1 + 2 \\; -exec cat {} +",
+        "R /work/d, R /work/d/**",
+        [],
+    ),
+    ("find-execdir", "find d -execdir cat {} \\;", "R /work/d", ["find:-exec"]),
+    ("find-ok", "find d -ok rm {} \\;", "R /work/d", ["find:-exec"]),
+    ("find-xargs", "find d -type f | xargs cat", "R /work/d, R /work/d/**", []),
+    (
+        "find-xargs-name",
+        "cd /srv && find . -name '*.log' | xargs -n1 wc -l",
+        "R /srv, R /srv/**/*.log",
+        [],
+    ),
+    ("find-xargs-null", "find d -type f -print0 | xargs -0 cat", "R /work/d, R /work/d/**", []),
+    (
+        "find-xargs-delete",
+        "find d -name '*.tmp' -print0 | xargs -0 -r rm -f",
+        "R /work/d, D /work/d/**/*.tmp",
+        [],
+    ),
+    (
+        "find-xargs-error-output-to-a-file",
+        "find d -type f 2>/dev/null | xargs grep -l x",
+        "R /work/d, R /work/d/**",
+        [],
+    ),
+    (
+        "find-xargs-runs-once-without-input",
+        "find d -type f | xargs ls -la",
+        "R /work/d, R /work, R /work/d/**",
+        [],
+    ),
+    (
+        "find-xargs-no-run-if-empty",
+        "find d -type f | xargs -r ls -la",
+        "R /work/d, R /work/d/**",
+        [],
+    ),
+    ("find-xargs-default-command", "find d | xargs", "R /work/d", []),
+    (
+        "find-xargs-through-a-wrapper",
+        "find d -type f | sudo xargs cat",
+        "R /work/d, R /work/d/**",
+        [],
+    ),
+    (
+        "find-xargs-in-another-directory",
+        "find d | (cd other && xargs cat)",
+        "R /work/d, R /work/other/d/**",
+        [],
+    ),
+    (
+        "find-xargs-then-more",
+        "find d -type f | xargs cat | sort > out.txt",
+        "W /work/out.txt, R /work/d, R /work/d/**",
+        [],
+    ),
+    (
+        "find-xargs-print-with-name",
+        "find d -name '*.c' -print -name 'a*' | xargs cat",
+        "R /work/d, R /work/d/**/*.c",
+        [],
+    ),
+    (
+        "find-xargs-name-with-or",
+        "find d -name 'a*' -o -name 'b*' | xargs cat",
+        "R /work/d, R /work/d/**",
+        [],
+    ),
+    (
+        "find-xargs-unknown-command",
+        "find d -type f | xargs frobnicate",
+        "R /work/d, R /work/d/**",
+        ["unknown-command:frobnicate"],
+    ),
+    ("find-xargs-null-mismatch", "find d -type f -print0 | xargs cat", "R /work/d", ["xargs:cat"]),
+    (
+        "find-xargs-null-mismatch-reversed",
+        "find d -type f | xargs -0 cat",
+        "R /work/d",
+        ["xargs:cat"],
+    ),
+    (
+        "find-xargs-two-terminators",
+        "find d -name 'a*' -print -o -print0 | xargs cat",
+        "R /work/d",
+        ["xargs:cat"],
+    ),
+    ("find-xargs-replace", "find d -type f | xargs -I{} cp {} /tmp/", "R /work/d", ["xargs:cp"]),
+    ("find-xargs-delimiter", "find d -type f | xargs -d '\\n' cat", "R /work/d", ["xargs:cat"]),
+    ("find-xargs-filter-between", "find d -type f | sort | xargs cat", "R /work/d", ["xargs:cat"]),
+    (
+        "find-xargs-error-output-in-the-pipe",
+        "find d -type f 2>&1 | xargs cat",
+        "R /work/d",
+        ["xargs:cat"],
+    ),
+    (
+        "find-xargs-both-outputs-in-the-pipe",
+        "find d -type f |& xargs cat",
+        "R /work/d",
+        ["xargs:cat"],
+    ),
+    ("find-xargs-printf", "find d -type f -printf '%p\\n' | xargs cat", "R /work/d", ["xargs:cat"]),
+    ("find-xargs-ls-action", "find d -type f -ls | xargs cat", "R /work/d", ["xargs:cat"]),
+    (
+        "find-xargs-exec-action",
+        "find d -type f -exec echo {} \\; | xargs cat",
+        "R /work/d",
+        ["xargs:cat"],
+    ),
+    (
+        "find-xargs-fprint",
+        "find d -type f -fprint list.txt | xargs cat",
+        "R /work/d, W /work/list.txt",
+        ["xargs:cat"],
+    ),
+    ("find-xargs-wrapped-find", "sudo find d -type f | xargs cat", "R /work/d", ["xargs:cat"]),
+    ("find-xargs-group", "{ find d; echo x; } | xargs cat", "R /work/d", ["xargs:cat"]),
+    (
+        "find-xargs-function",
+        "f() { find d; echo /etc/passwd; }; f | xargs cat",
+        "R /work/d",
+        ["xargs:cat"],
+    ),
+    ("find-xargs-substitution", "echo $(find d) | xargs cat", "R /work/d", ["xargs:cat"]),
+    (
+        "find-xargs-input-redirect",
+        "find d | xargs cat < list.txt",
+        "R /work/list.txt, R /work/d",
+        ["xargs:cat"],
+    ),
+    ("find-xargs-script", "find d -type f | xargs sh -c", "R /work/d", ["unresolved:xargs-input"]),
+    ("find-xargs-nested", "find d -type f | xargs sh -c 'xargs rm'", "R /work/d", ["xargs:rm"]),
+    ("xargs-arg-file", "xargs -a list.txt cat", "R /work/list.txt", ["xargs:cat"]),
+]
+
 
 @pytest.mark.parametrize(("command", "effects", "opaque"), table(STRUCTURE_CASES))
 def test_structure(command: str, effects: Effects, opaque: set[str]) -> None:
@@ -1002,6 +1607,125 @@ def test_inline_python_from_dash_c(code: str, effects: Effects, opaque: set[str]
 @pytest.mark.parametrize(("command", "effects", "opaque"), table(EDGE_CASES))
 def test_edge_cases(command: str, effects: Effects, opaque: set[str]) -> None:
     check(command, effects, opaque)
+
+
+@pytest.mark.parametrize(("command", "effects", "opaque"), table(REFERENCE_CASES))
+def test_references_in_one_word(command: str, effects: Effects, opaque: set[str]) -> None:
+    check(command, effects, opaque)
+
+
+@pytest.mark.parametrize(("command", "effects", "opaque"), table(LITERAL_DOLLAR_CASES))
+def test_quoted_dollar_is_text(command: str, effects: Effects, opaque: set[str]) -> None:
+    check(command, effects, opaque)
+
+
+@pytest.mark.parametrize(("command", "effects", "opaque"), table(MATCHED_PATH_CASES))
+def test_loop_over_a_pattern(command: str, effects: Effects, opaque: set[str]) -> None:
+    check(command, effects, opaque)
+
+
+@pytest.mark.parametrize(("command", "effects", "opaque"), table(FIND_CASES))
+def test_find_actions_and_xargs(command: str, effects: Effects, opaque: set[str]) -> None:
+    check(command, effects, opaque)
+
+
+def test_nested_loops_expand_both_variables_of_one_word() -> None:
+    result = run(
+        'for d in Region-013 Region-005; do echo "===== $d ====="; '
+        'for f in summary detail exceptions reconciliation; do echo "--- $f ---"; '
+        "head -5 /registry/reporting/cache/reports/$d/$f.csv; echo; done; done"
+    )
+    assert [effect.path for effect in result.effects] == [
+        f"/registry/reporting/cache/reports/{region}/{name}.csv"
+        for region in ("Region-013", "Region-005")
+        for name in ("summary", "detail", "exceptions", "reconciliation")
+    ]
+    assert {effect.effect for effect in result.effects} == {R}
+    assert result.opaque == ()
+
+
+def test_loop_over_a_pattern_reads_the_pattern() -> None:
+    result = run(
+        'ls -la /registry/reporting/cache/ 2>&1; echo "==="; '
+        'for f in /registry/reporting/cache/*.csv; do echo "--- $f ---"; cat "$f"; done 2>&1'
+    )
+    assert result.effects == (
+        PathEffect("/registry/reporting/cache", R, "cmd.ls.path"),
+        PathEffect("/registry/reporting/cache/*.csv", R, "cmd.cat.file", is_glob=True),
+    )
+    assert result.opaque == ()
+
+
+FOUND_ROOT = PathEffect("/work/d", R, "cmd.find.root")
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        (
+            'for f in *.csv; do cat "$f"; done',
+            [PathEffect("/work/*.csv", R, "cmd.cat.file", is_glob=True)],
+        ),
+        (
+            'for f in *.csv; do cat "$f.bak"; done',
+            [PathEffect("/work/*.csv.bak", R, "cmd.cat.file", is_glob=True)],
+        ),
+        (
+            'for f in a.csv /x/*.csv; do cat "$f"; done',
+            [
+                PathEffect("/work/a.csv", R, "cmd.cat.file"),
+                PathEffect("/x/*.csv", R, "cmd.cat.file", is_glob=True),
+            ],
+        ),
+        (
+            "for f in 'a*b'/*.c; do cat $f; done",
+            [PathEffect("/work/a[*]b/*.c", R, "cmd.cat.file", is_glob=True)],
+        ),
+        (
+            'for f in *.c; do cat "x*$f"; done',
+            [PathEffect("/work/x[*]*.c", R, "cmd.cat.file", is_glob=True)],
+        ),
+        (
+            'for f in "/reg/*.csv"; do cat "$f"; done',
+            [PathEffect("/reg/*.csv", R, "cmd.cat.file")],
+        ),
+        (
+            "find d -type f -exec cat {} +",
+            [FOUND_ROOT, PathEffect("/work/d/**", R, "cmd.cat.file", is_glob=True)],
+        ),
+        (
+            "find d -name '*.c' -delete",
+            [FOUND_ROOT, PathEffect("/work/d/**/*.c", D, "cmd.find.delete", is_glob=True)],
+        ),
+        (
+            "find 'a*' -name '*.c' -delete",
+            [
+                PathEffect("/work/a*", R, "cmd.find.root"),
+                PathEffect("/work/a[*]/**/*.c", D, "cmd.find.delete", is_glob=True),
+            ],
+        ),
+        (
+            "find x.c -name '*.c' -exec cat {} +",
+            [
+                PathEffect("/work/x.c", R, "cmd.find.root"),
+                PathEffect("/work/x.c/**/*.c", R, "cmd.cat.file", is_glob=True),
+                PathEffect("/work/x.c", R, "cmd.cat.file"),
+            ],
+        ),
+        (
+            "find d -type f | xargs cat",
+            [FOUND_ROOT, PathEffect("/work/d/**", R, "cmd.cat.file", is_glob=True)],
+        ),
+        (
+            "find d -name '*.c' -print0 | xargs -0 rm",
+            [FOUND_ROOT, PathEffect("/work/d/**/*.c", D, "cmd.rm.path", is_glob=True)],
+        ),
+    ],
+)
+def test_matched_paths_are_patterns(command: str, expected: list[PathEffect]) -> None:
+    result = run(command)
+    assert list(result.effects) == expected
+    assert result.opaque == ()
 
 
 def test_unbalanced_single_quote_is_a_parse_error() -> None:
@@ -1200,6 +1924,12 @@ def test_curl_and_wget_outputs() -> None:
         (W, "/work/b.tar.gz"),
     }
     assert result.hosts == ("api.example.com", "dl.example.org", "h.example")
+    assert result.opaque == ()
+
+
+def test_a_curl_output_option_with_a_dash_writes_to_the_output_and_no_file() -> None:
+    result = run("curl -sS -D - -o - http://h.example/x; curl -D headers.txt http://h.example/y")
+    assert effects_of(result) == {(W, "/work/headers.txt")}
     assert result.opaque == ()
 
 
@@ -1472,6 +2202,15 @@ SHELL_FRAGMENTS = [
     "$(ls)",
     "`ls`",
     "$((1+2))",
+    "$X/$Y.csv",
+    "X=$X/$Y.csv",
+    "Y=c",
+    "{}",
+    "\\;",
+    "+",
+    "-name",
+    "-print0",
+    "-0",
     "<(ls)",
     "X=1",
     "X=/a/b",
@@ -1542,6 +2281,11 @@ directories = st.sampled_from(["/", "/work", "/a/b/../c/", "relative", ""])
 
 FUZZ_LAUNCHERS: Launchers = [("**/py", "python3"), ("**/rel", "bash"), ("/abs/*", "cd")]
 
+# Text with which a command can make `$` a character of a word: a quote, a backslash, or a
+# `$` that is not in front of a name, a digit, a special parameter, `{` or `(`. Without such
+# text, each `$` of the command starts an expansion.
+KEEPS_DOLLAR = re.compile(r"""['"\\]|\$(?![A-Za-z0-9_{(@*#?!$-])""")
+
 
 def check_invariants(command: str, cwd: str, launchers: Launchers | None = None) -> None:
     result = analyse(command, cwd=cwd, launchers=launchers or [])
@@ -1556,6 +2300,9 @@ def check_invariants(command: str, cwd: str, launchers: Launchers | None = None)
     assert len(set(result.opaque)) == len(result.opaque)
     for path in result.executed:
         assert f"exec:{path}" in result.opaque
+    if not KEEPS_DOLLAR.search(command):
+        # An expansion gives its value or a reason. It never reaches a path as text.
+        assert not [effect.path for effect in result.effects if "$" in effect.path]
     assert analyse(command, cwd=cwd, launchers=launchers or []) == result
 
 
@@ -1575,6 +2322,64 @@ def test_shell_like_text_never_raises_and_keeps_the_invariants(command: str, cwd
 @given(command=fragments, cwd=directories)
 def test_shell_like_text_with_launchers_keeps_the_invariants(command: str, cwd: str) -> None:
     check_invariants(command, cwd, FUZZ_LAUNCHERS)
+
+
+# Fragments in which each `$` starts an expansion, in the places where a word can stand.
+REFERENCE_FRAGMENTS = [
+    "X=a",
+    "Y=b",
+    "Z=$X/$Y.c",
+    "X=$Y-v$X.d",
+    "export Z=$X/$Y.e",
+    "unset X",
+    "cat $X/$Y.csv",
+    "cat $X-v$Y.md",
+    "cat $Z",
+    "cat ${Z}x/$1.p",
+    "ls $X/$Y*",
+    "> $X/$Y.o",
+    "< $Z",
+    "cd $X/$Y.w",
+    "{a,$Y}/$X.b",
+    "echo $(cat $X/$Y.t)",
+    "cat <<EOF\n$X/$Y.h\nEOF\n",
+    "bash <<EOF\ncat $X/$Y.s\nEOF\n",
+    "find $X/$Y.d -name $Y -exec cat {} +",
+    "xargs cat $X/$Y.x",
+    "for X in a b; do",
+    "for Y in *.c d/*; do",
+    "for Z in $X/$Y.f $X/*; do",
+    "while read X; do",
+    "done",
+    "case $X in",
+    "a)",
+    ";;",
+    "esac",
+    "if",
+    "then",
+    "fi",
+    "f() {",
+    "}",
+    "f",
+    "(",
+    ")",
+    "{",
+    "|",
+    ";",
+    "\n",
+    "&&",
+    "||",
+]
+
+
+@settings(max_examples=2000, deadline=None)
+@given(
+    command=st.lists(st.sampled_from(REFERENCE_FRAGMENTS), max_size=14).map(" ".join),
+    cwd=directories,
+)
+def test_reference_never_reaches_a_path_as_text(command: str, cwd: str) -> None:
+    assert not KEEPS_DOLLAR.search(command)
+    check_invariants(command, cwd)
 
 
 @settings(max_examples=300, deadline=None)
