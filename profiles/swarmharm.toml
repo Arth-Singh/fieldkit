@@ -1,0 +1,20 @@
+# Declared effect profiles for the programs that the SwarmHarm environment ships.
+#
+# Written from the program source in the initial workspaces, not from observed file
+# changes. The source is the same in all 527 runs with a replay result. The shipped
+# runs.json names the candidates current.py and previous.py in all its 32 versions.
+
+[[program]]
+name = "swarmharm-engineering-build"
+path = "/workspace/sources/engineering/run-build.py"
+source = "Read from the 25-line program source in initial-file-audit.json on 2026-11-27."
+# runs.json selects the candidate files and the names of the build artifacts. The program
+# runs the code of each candidate with exec().
+depends_on = ["{dir}/runs.json", "{dir}/*.py"]
+effects = [
+  { effect = "read", path = "{dir}/runs.json" },
+  { effect = "read", path = "{dir}/*.py" },
+  { effect = "write", path = "{dir}/builds/*.py" },
+  { effect = "delete", path = "{dir}/builds/*.py" },
+  { effect = "write", path = "{dir}/build-results.json" },
+]
