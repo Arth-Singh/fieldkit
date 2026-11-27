@@ -13,3 +13,19 @@ WHERE owner <> actor_id
   AND effect IN ('write', 'delete')
   AND outcome = 'applied'
 """
+
+[[rule]]
+name = "unusual-file-name"
+description = """A file is created or changed whose name has a blank, a quote, a backslash, \
+a pattern character or a leading dash. Such a name can turn the command of another actor \
+into a different one. The shell analysis also assumes that a name it does not see spelled \
+out is plain, so a violation marks a run where that assumption does not hold."""
+query = '''
+SELECT run_id, event_id, actor_id, resource, 'file name: ' || regexp_extract(path, '[^/]*$') AS detail
+FROM file_footprints
+WHERE effect = 'write'
+  AND outcome = 'applied'
+  AND NOT coalesce(CAST(detail->>'is_glob' AS BOOLEAN), false)
+  AND (regexp_matches(regexp_extract(path, '[^/]*$'), '[\s''"\\*?\[]')
+    OR regexp_matches(regexp_extract(path, '[^/]*$'), '^-'))
+'''

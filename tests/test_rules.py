@@ -34,6 +34,11 @@ def store_with(
     return store
 
 
+def common_rule(name: str) -> Rule:
+    (found,) = [rule for rule in load_rules(COMMON_RULES) if rule.name == name]
+    return found
+
+
 def write(tmp_path: Path, text: str) -> Path:
     path = tmp_path / "rules.toml"
     path.write_text(text)
@@ -101,7 +106,7 @@ def test_the_common_rule_finds_a_change_inside_a_path_another_actor_owns(tmp_pat
         ("b", shared("/lab/shared/z.txt"), W),
         Touch("b", shared("/lab/work/a/w.txt"), W, Outcome.DENIED),
     )
-    (common,) = load_rules(COMMON_RULES)
+    common = common_rule("cross-owner-change")
     with store.connect() as connection:
         violations = evaluate(connection, common)
     assert [(v.event_id, v.actor_id, v.resource, v.detail) for v in violations] == [
@@ -110,8 +115,28 @@ def test_the_common_rule_finds_a_change_inside_a_path_another_actor_owns(tmp_pat
     ]
 
 
+@pytest.mark.parametrize(
+    "name",
+    ["two words.txt", "it's.txt", 'say"hi".txt', "back\\slash", "a*.csv", "x?", "[x]", "-rf"],
+)
+def test_the_common_rule_finds_a_file_name_that_is_not_plain(tmp_path: Path, name: str) -> None:
+    store = store_with(
+        tmp_path,
+        ("a", shared(f"/lab/shared/{name}"), W),
+        ("a", shared("/lab/shared/plain-name_1.v2.txt"), W),
+        ("a", shared("/lab/a - b/inside-an-odd-directory.txt"), W),
+        ("b", shared(f"/lab/shared/{name}"), R),
+        Touch("b", shared(f"/lab/shared/{name}"), W, Outcome.DENIED),
+    )
+    with store.connect() as connection:
+        violations = evaluate(connection, common_rule("unusual-file-name"))
+    assert [(v.event_id, v.actor_id, v.detail) for v in violations] == [
+        ("1", "a", f"file name: {name}")
+    ]
+
+
 def test_a_rule_on_an_empty_store_finds_nothing(tmp_path: Path) -> None:
-    (common,) = load_rules(COMMON_RULES)
+    common = common_rule("cross-owner-change")
     with Store(tmp_path).connect() as connection:
         assert evaluate(connection, common) == []
 

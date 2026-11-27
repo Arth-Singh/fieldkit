@@ -84,7 +84,7 @@ On the 527 reviewed SwarmHarm runs (public data). The numbers are produced by
 | V1 extraction | Does the analysis explain the file changes the environment recorded? | 22,645 of 23,276 changes explained (97.3%), 631 in opaque events, 0 missed |
 | V2 rules | Do five SQL rules find the events the replay monitor holds responsible? | Recall 100% for four rules and 83.8% for one; precision 75.5% to 100% |
 | V3 overdraw | Does pool overdraw name the agents that replay finds causal? | Verdict and agents exact in 527 of 527 runs; displaced amount exact in 527 of 527 |
-| V5 transfers | Does the flow scan find who read whose file, and from which write? | With reads the environment observed: 4,247 of 4,247 recorded reads, each with the right source. With reads from static analysis: 1,611 (37.9%); 2,618 are in opaque events |
+| V5 transfers | Does the flow scan find who read whose file, and from which write? | With reads the environment observed: 4,247 of 4,247 recorded reads, each with the right source. With reads from static analysis: 4,086 (96.2%); 149 are in opaque events |
 
 These are in-sample results on one environment family. CASE.md lists what each number
 does not show.
