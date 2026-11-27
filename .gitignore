@@ -9,3 +9,6 @@ data/
 *.log
 .worktrees/
 target/
+# The extension module that maturin builds into the package for an editable install.
+src/fieldkit/_core.*
+!src/fieldkit/_core.pyi

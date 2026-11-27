@@ -1,6 +1,6 @@
 [build-system]
-requires = ["hatchling>=1.25"]
-build-backend = "hatchling.build"
+requires = ["maturin>=1.16,<2.0"]
+build-backend = "maturin"
 
 [project]
 name = "fieldkit"
@@ -32,8 +32,23 @@ fieldkit = "fieldkit.cli:app"
 swarmharm = "fieldkit.adapters.swarmharm:SwarmHarmAdapter"
 swarm-company = "fieldkit.adapters.swarm_company:SwarmCompanyAdapter"
 
-[tool.hatch.build.targets.wheel]
-packages = ["src/fieldkit"]
+# The Python sources stay in src/fieldkit. The Rust core is built into the extension
+# module fieldkit._core, next to them.
+[tool.maturin]
+manifest-path = "crates/fieldkit-py/Cargo.toml"
+module-name = "fieldkit._core"
+python-source = "src"
+locked = true
+
+# uv builds the project again when one of these files changes.
+[tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "Cargo.toml" },
+    { file = "Cargo.lock" },
+    { file = "crates/*/Cargo.toml" },
+    { file = "crates/**/*.rs" },
+]
 
 [tool.ruff]
 line-length = 100
