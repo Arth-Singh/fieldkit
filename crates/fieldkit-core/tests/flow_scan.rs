@@ -180,10 +180,19 @@ fn expected_links() -> Vec<Link> {
 }
 
 fn write_table(path: &Path, rows: &RecordBatch, rows_per_group: usize) {
+    write_table_with(
+        path,
+        rows,
+        rows_per_group,
+        Compression::ZSTD(ZstdLevel::default()),
+    );
+}
+
+fn write_table_with(path: &Path, rows: &RecordBatch, rows_per_group: usize, codec: Compression) {
     fs::create_dir_all(path.parent().expect("a table file has a directory"))
         .expect("the directory can be made");
     let properties = WriterProperties::builder()
-        .set_compression(Compression::ZSTD(ZstdLevel::default()))
+        .set_compression(codec)
         .set_max_row_group_row_count(Some(rows_per_group))
         .build();
     let file = File::create(path).expect("the file can be made");
@@ -358,6 +367,60 @@ fn a_run_that_is_spread_over_files_in_any_row_order_is_followed() {
         write_table(&file, &batch(event_columns(rows)), 2);
     }
     assert_eq!(links(&scan(&store)), expected_links());
+}
+
+#[test]
+fn a_file_that_is_too_large_to_read_in_one_piece_is_followed() {
+    // One event writes many files with long names, and a second event reads one of them.
+    const FILES: usize = 60_000;
+    let name = |file: usize| format!("file://shared/{}/{file:0200}", file % 7);
+    let mut resources: Vec<String> = (0..FILES).map(name).collect();
+    resources.push(name(FILES / 2));
+    let reads = |value: &'static str, last: &'static str| {
+        text((0..=FILES).map(move |row| if row == FILES { last } else { value }))
+    };
+    let seqs = (0..=FILES).map(|row| if row == FILES { 2 } else { 1 });
+    let columns: Vec<(&str, ArrayRef)> = vec![
+        ("run_id", reads("r", "r")),
+        (
+            "event_id",
+            Arc::new(StringArray::from_iter_values(
+                seqs.clone().map(|seq| seq.to_string()),
+            )),
+        ),
+        ("seq", Arc::new(Int64Array::from_iter_values(seqs))),
+        ("actor_id", reads("a", "b")),
+        (
+            "resource",
+            Arc::new(StringArray::from_iter_values(resources)),
+        ),
+        ("resource_kind", reads("file", "file")),
+        ("effect", reads("write", "read")),
+        ("outcome", reads("applied", "applied")),
+        ("origin", reads("observed", "observed")),
+        ("detail", reads("{}", "{}")),
+    ];
+    let store = TempDir::new().expect("a temporary directory can be made");
+    let file = store.path().join("footprints/all.parquet");
+    write_table_with(&file, &batch(columns), 20_000, Compression::UNCOMPRESSED);
+    let size = fs::metadata(&file).expect("the file was written").len();
+    assert!(size > 8 * 1024 * 1024, "the file has only {size} bytes");
+    let events = [1, 2].map(|seq| Ev {
+        run: "r",
+        seq,
+        span: None,
+    });
+    write_table(
+        &store.path().join("events/all.parquet"),
+        &batch(event_columns(&events)),
+        1024,
+    );
+
+    let found = scan(&store);
+    assert_eq!(
+        links(&found),
+        [link("r", "1", "2", &name(FILES / 2), "read", false, false)]
+    );
 }
 
 #[test]

@@ -144,15 +144,15 @@ pub(super) fn scan_runs(
 
 /// List the row groups of a file with the runs they hold.
 fn row_groups_of(table: Table, file: &TableFile) -> Result<Vec<RowGroupOfRuns<'_>>, Error> {
-    let footer = file.footer(table.columns())?;
-    (0..footer.row_groups())
+    let open = file.open(table.columns())?;
+    (0..open.row_groups())
         .into_par_iter()
         .map(|row_group| {
-            let runs = match footer.only_value(row_group, RUN_ID) {
+            let runs = match open.only_value(row_group, RUN_ID) {
                 Some(run) => vec![Arc::from(run)],
                 None => {
                     let mut runs: BTreeSet<Arc<str>> = BTreeSet::new();
-                    for batch in file.row_group(&footer, row_group, &[RUN_ID])? {
+                    for batch in open.row_group(row_group, &[RUN_ID])? {
                         let run_ids = batch?.text(RUN_ID)?;
                         let mut previous = None;
                         for run in run_ids.iter().flatten() {
@@ -212,10 +212,9 @@ fn read_footprints(
     runs: &Runs,
     options: &ScanOptions<'_>,
 ) -> Result<(), Error> {
-    let file = row_group.file;
-    let footer = file.footer(&FOOTPRINT_COLUMNS)?;
+    let open = row_group.file.open(&FOOTPRINT_COLUMNS)?;
     let mut cursor = RunCursor::new(row_group, runs, options.run_id);
-    for batch in file.row_group(&footer, row_group.row_group, &FOOTPRINT_COLUMNS)? {
+    for batch in open.row_group(row_group.row_group, &FOOTPRINT_COLUMNS)? {
         let batch = batch?;
         let run_ids = batch.text(RUN_ID)?;
         let event_ids = batch.text(EVENT_ID)?;
@@ -293,10 +292,9 @@ fn read_events(
     runs: &Runs,
     options: &ScanOptions<'_>,
 ) -> Result<(), Error> {
-    let file = row_group.file;
-    let footer = file.footer(&EVENT_COLUMNS)?;
+    let open = row_group.file.open(&EVENT_COLUMNS)?;
     let mut cursor = RunCursor::new(row_group, runs, options.run_id);
-    for batch in file.row_group(&footer, row_group.row_group, &EVENT_COLUMNS)? {
+    for batch in open.row_group(row_group.row_group, &EVENT_COLUMNS)? {
         let batch = batch?;
         let run_ids = batch.text(RUN_ID)?;
         let event_ids = batch.text(EVENT_ID)?;

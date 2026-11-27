@@ -9,7 +9,7 @@
 //! and reports a column that it cannot cast.
 
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -20,15 +20,23 @@ use arrow_array::{
 };
 use arrow_cast::cast::{CastOptions, cast_with_options};
 use arrow_schema::{DataType, TimeUnit};
+use bytes::Bytes;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReader,
     ParquetRecordBatchReaderBuilder,
 };
+use parquet::errors::ParquetError;
+use parquet::file::reader::ChunkReader;
 
 use crate::error::Error;
 
 const PARQUET_SUFFIX: &str = ".parquet";
+/// A file up to this size is read in one piece. The Parquet reader makes several system
+/// calls for every page of a file on disk, which is slow for a store of many small files.
+/// A larger file is read page by page, so that a reader never holds more than this of a
+/// file.
+const WHOLE_FILE_BYTES: u64 = 8 * 1024 * 1024;
 /// Rows decoded at a time. The memory of a reader grows with this number, not with the
 /// size of the file.
 const BATCH_ROWS: usize = 16_384;
@@ -96,47 +104,38 @@ fn io_error(path: &Path, source: io::Error) -> Error {
 }
 
 impl TableFile {
-    /// Read the footer of the file and check that the file has the columns.
-    pub fn footer(&self, columns: &[&'static str]) -> Result<Footer, Error> {
-        let metadata = ArrowReaderMetadata::load(&self.open()?, ArrowReaderOptions::new())
-            .map_err(|problem| self.decode_error(problem))?;
+    /// Open the file, read its footer and check that the file has the columns.
+    pub fn open(&self, columns: &[&'static str]) -> Result<OpenFile<'_>, Error> {
+        let mut file = self.open_on_disk()?;
+        let length = file
+            .metadata()
+            .map_err(|source| io_error(&self.path, source))?
+            .len();
+        let options = ArrowReaderOptions::new();
+        let (bytes, metadata) = if length <= WHOLE_FILE_BYTES {
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)
+                .map_err(|source| io_error(&self.path, source))?;
+            let bytes = Bytes::from(bytes);
+            let metadata = ArrowReaderMetadata::load(&bytes, options);
+            (Some(bytes), metadata)
+        } else {
+            (None, ArrowReaderMetadata::load(&file, options))
+        };
+        let metadata = metadata.map_err(|problem| self.decode_error(problem))?;
         for column in columns {
             if metadata.schema().field_with_name(column).is_err() {
                 return Err(self.column_error(column, "the file does not have this column"));
             }
         }
-        Ok(Footer { metadata })
-    }
-
-    /// Decode some columns of one row group, batch by batch.
-    pub fn row_group<'a>(
-        &'a self,
-        footer: &Footer,
-        row_group: usize,
-        columns: &[&'static str],
-    ) -> Result<RowGroup<'a>, Error> {
-        let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(
-            self.open()?,
-            footer.metadata.clone(),
-        );
-        let projection = ProjectionMask::columns(builder.parquet_schema(), columns.iter().copied());
-        let reader = builder
-            .with_projection(projection)
-            .with_row_groups(vec![row_group])
-            .with_batch_size(BATCH_ROWS)
-            .build()
-            .map_err(|problem| self.decode_error(problem))?;
-        Ok(RowGroup {
+        Ok(OpenFile {
             file: self,
-            row_group,
-            next_row: 0,
-            reader,
+            bytes,
+            metadata,
         })
     }
 
-    // Every reader opens the file again. The Parquet reader moves the position of the file
-    // it is given, so two readers must not share one open file.
-    fn open(&self) -> Result<File, Error> {
+    fn open_on_disk(&self) -> Result<File, Error> {
         File::open(&self.path).map_err(|source| io_error(&self.path, source))
     }
 
@@ -158,12 +157,15 @@ impl TableFile {
     }
 }
 
-/// The footer of a Parquet file: its schema and the statistics of its row groups.
-pub(crate) struct Footer {
+/// A table file with its footer: the schema and the statistics of the row groups.
+pub(crate) struct OpenFile<'a> {
+    file: &'a TableFile,
+    /// The bytes of a file of at most [`WHOLE_FILE_BYTES`]. A larger file stays on disk.
+    bytes: Option<Bytes>,
     metadata: ArrowReaderMetadata,
 }
 
-impl Footer {
+impl<'a> OpenFile<'a> {
     pub fn row_groups(&self) -> usize {
         self.metadata.metadata().num_row_groups()
     }
@@ -186,6 +188,43 @@ impl Footer {
         }
         std::str::from_utf8(low).ok()
     }
+
+    /// Decode some columns of one row group, batch by batch.
+    pub fn row_group(
+        &self,
+        row_group: usize,
+        columns: &[&'static str],
+    ) -> Result<RowGroup<'a>, Error> {
+        let metadata = self.metadata.clone();
+        let reader = match &self.bytes {
+            Some(bytes) => batch_reader(bytes.clone(), metadata, row_group, columns),
+            // The Parquet reader moves the position of the file it is given, so every
+            // reader of a file on disk opens the file again.
+            None => batch_reader(self.file.open_on_disk()?, metadata, row_group, columns),
+        }
+        .map_err(|problem| self.file.decode_error(problem))?;
+        Ok(RowGroup {
+            file: self.file,
+            row_group,
+            next_row: 0,
+            reader,
+        })
+    }
+}
+
+fn batch_reader<T: ChunkReader + 'static>(
+    input: T,
+    metadata: ArrowReaderMetadata,
+    row_group: usize,
+    columns: &[&'static str],
+) -> Result<ParquetRecordBatchReader, ParquetError> {
+    let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(input, metadata);
+    let projection = ProjectionMask::columns(builder.parquet_schema(), columns.iter().copied());
+    builder
+        .with_projection(projection)
+        .with_row_groups(vec![row_group])
+        .with_batch_size(BATCH_ROWS)
+        .build()
 }
 
 /// A reader of one row group.
