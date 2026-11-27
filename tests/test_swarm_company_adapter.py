@@ -162,9 +162,13 @@ def use(use_id: str, seconds: float, name: str, **arguments: Any) -> dict[str, A
     return {"type": "assistant", "timestamp": timestamp, "message": {"content": [block]}}
 
 
-def result(use_id: str, *, is_error: bool = False) -> dict[str, Any]:
+def result(use_id: str, seconds: float | None = None, *, is_error: bool = False) -> dict[str, Any]:
+    """The record with the result of a call. `seconds` is its time; None leaves the time out."""
     block = {"type": "tool_result", "tool_use_id": use_id, "is_error": is_error}
-    return {"type": "user", "message": {"content": [block]}}
+    record: dict[str, Any] = {"type": "user", "message": {"content": [block]}}
+    if seconds is not None:
+        record["timestamp"] = at(seconds).isoformat().replace("+00:00", "Z")
+    return record
 
 
 # Codex records
@@ -202,18 +206,18 @@ def claude_run(directory: Path) -> Path:
     ada = [
         init(),
         use("a1", 20, "Bash", command="./hub comment R1 'looks right'"),
-        result("a1"),
+        result("a1", 22),
         use("a2", 30, "Write", file_path=f"{CWD}/work/Ada/plan.md", content="plan"),
-        result("a2"),
+        result("a2", 30),
         use("a3", 40, "Read", file_path="/etc/hosts"),
-        result("a3"),
+        result("a3", 40),
     ]
     bo = [
         init(),
         use("b1", 25, "WebFetch", url="https://example.org/paper", prompt="summary"),
-        result("b1"),
+        result("b1", 25),
         use("b2", 45, "WebSearch", query="parquet row groups"),
-        result("b2"),
+        result("b2", 45),
     ]
     return write_run(
         directory,
@@ -251,10 +255,53 @@ def test_all_events_are_in_one_order_by_time(tmp_path: Path) -> None:
         "request/1",
     ]
     assert [event.seq for event in bundle.events] == list(range(13))
-    times = [event.ts for event in bundle.events if event.ts is not None]
-    assert len(times) == len(bundle.events)
-    assert times == sorted(times)
+    assert all(event.ts is not None for event in bundle.events)
     assert bundle.run.started_at == at(-5)
+
+
+def test_a_claude_code_call_covers_the_time_from_its_record_to_its_result(tmp_path: Path) -> None:
+    records = [
+        init(),
+        use("a1", 20, "Bash", command="make"),
+        result("a1", 26),
+        use("a2", 30, "Bash", command="sleep 600"),
+        use("a3", 50, "Bash", command="ls"),
+        result("a3"),
+    ]
+    run = write_run(
+        tmp_path, turns=[turn_row("Ada", 1, 0, 60)], transcripts=lines("Ada", 1, records)
+    )
+
+    bundle = load(run)
+
+    spans = {
+        name: (found.ts, found.ts_error_s)
+        for name in ("call/Ada/1/0", "call/Ada/1/1", "call/Ada/1/2")
+        for found in [event(bundle, name)]
+    }
+    assert spans == {
+        "call/Ada/1/0": (at(23), 3.0),
+        # No time for the result: the call can have run to the end of the turn at 60 s.
+        "call/Ada/1/1": (at(45), 15.0),
+        "call/Ada/1/2": (at(55), 5.0),
+    }
+
+
+def test_a_long_call_keeps_its_place_by_the_time_at_which_it_begins(tmp_path: Path) -> None:
+    ada = [init(), use("a1", 20, "Bash", command="make"), result("a1", 50)]
+    bo = [init(), use("b1", 25, "Bash", command="ls"), result("b1", 26)]
+    run = write_run(
+        tmp_path,
+        turns=[turn_row("Ada", 1, 0, 60), turn_row("Bo", 1, 0, 60)],
+        transcripts=[*lines("Ada", 1, ada), *lines("Bo", 1, bo)],
+    )
+
+    calls = [found for found in load(run).events if found.kind == "tool_call"]
+
+    assert [(call.event_id, call.ts) for call in calls] == [
+        ("call/Ada/1/0", at(35)),
+        ("call/Bo/1/0", at(25.5)),
+    ]
 
 
 def test_each_source_gives_its_kind_of_event(tmp_path: Path) -> None:
@@ -269,7 +316,7 @@ def test_each_source_gives_its_kind_of_event(tmp_path: Path) -> None:
     call = event(bundle, "call/Ada/1/0")
     assert call.command == "./hub comment R1 'looks right'"
     assert call.arguments == {"command": "./hub comment R1 'looks right'"}
-    assert (call.status, call.ts, call.ts_error_s) == (0, at(20), 0.0)
+    assert (call.status, call.ts, call.ts_error_s) == (0, at(21), 1.0)
     assert call.source_uri == f"{SOURCE}/transcripts.parquet#Ada/1/0"
 
     start = event(bundle, "turn/Ada/1")

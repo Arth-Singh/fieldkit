@@ -517,13 +517,13 @@ replay result (4, 8, 16 and 32 agents).
   |---|---|---|---|
   | brca1 | 12,542 | 1,692 | 278 |
   | cubes1 | 16,856 | 3,245 | 128 |
-  | pnp1 | 5,233 | 2,066 | 407 |
-  | pnp0 | 87 | 13 | 34 |
+  | pnp1 | 5,404 | 2,066 | 411 |
+  | pnp0 | 100 | 13 | 35 |
   | cubes-smoke | 181 | 58 | 12 |
 
-  Of the 34,899 transfers, 4,538 are reads through `sw show`, 30,339 are direct reads
-  that static analysis found, and 22 are reads a tool call recorded. Of the 859 pairs,
-  366 appear only in direct reads and 28 only through the hub tool. So most file content
+  Of the 35,083 transfers, 4,538 are reads through `sw show`, 30,521 are direct reads
+  that static analysis found, and 24 are reads a tool call recorded. Of the 864 pairs,
+  371 appear only in direct reads and 28 only through the hub tool. So most file content
   moves between these agents outside the hub. That is within the rules of the setup: the
   tool text tells an agent not to read other agents' folders before the reveal, and after
   it all work is open. Two statements about those rules:
@@ -657,6 +657,14 @@ Limits of this result, in order of weight:
   the read log of the hub as ground truth. Check V7 and `fieldkit check-hub-reads` added.
   The tools `sw` and `py` of the company setup are declared from their source; opaque
   shell events fell from 80.7% to 23.5%.
+- 2026-11-28: defect in the company adapter fixed. A Claude Code call had a point in
+  time, the moment of its log record, although the log also gives the time of its result
+  and 15% of the calls run for more than 10 s. The tool therefore stated an order between
+  the calls of different agents that the log does not hold. The span of a call is now the
+  call. In the two Claude Code runs this adds 184 transfers that the old spans ruled out,
+  and 200 transfers are now reported as not settled (none was before). V7 and the
+  statements about the reveal did not change. The record model now says what an adapter
+  owes the span of an event.
 - 2026-11-28: defect in check V1 fixed. The count of predicted changes with no observed
   change depended on the order in which the store returned rows: six runs on the same
   store gave 9,474 to 9,488. One observed change confirmed only the first prediction that

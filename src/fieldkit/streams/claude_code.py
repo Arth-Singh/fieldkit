@@ -6,8 +6,9 @@ The records the parser reads:
   `init` record; a later one reports the directory at that moment.
 - `assistant` gives `timestamp` and `message.content`, a list of blocks. A `tool_use` block
   is one tool call with `id`, `name` and `input`.
-- `user` gives `message.content` with `tool_result` blocks. Each names its call through
-  `tool_use_id`. `is_error` is true for a failed call and can be absent for a success.
+- `user` gives `timestamp` and `message.content` with `tool_result` blocks. Each names its
+  call through `tool_use_id`. `is_error` is true for a failed call and can be absent for a
+  success. The time of the record is the time at which the call had ended.
 
 All other record types are ignored. The tool calls of a subagent are in the same stream,
 in records with a `parent_tool_use_id`. They are calls of the turn like the others.
@@ -56,6 +57,7 @@ class _State:
     initialised: bool = False
     uses: dict[str, _ToolUse] = field(default_factory=dict)
     failed: dict[str, bool] = field(default_factory=dict)
+    ended: dict[str, datetime] = field(default_factory=dict)
 
 
 def parse_claude_code(records: Iterable[Mapping[str, Any]]) -> StreamTurn:
@@ -72,7 +74,10 @@ def parse_claude_code(records: Iterable[Mapping[str, Any]]) -> StreamTurn:
     return StreamTurn(
         cwd=state.turn_cwd,
         model=state.model,
-        calls=tuple(_call(use, state.failed.get(use_id)) for use_id, use in state.uses.items()),
+        calls=tuple(
+            _call(use, state.failed.get(use_id), state.ended.get(use_id))
+            for use_id, use in state.uses.items()
+        ),
         malformed=malformed,
     )
 
@@ -95,13 +100,13 @@ def _consume(record: object, state: _State) -> bool:
         return True
     if not isinstance(content, list):
         return False
-    ts = _timestamp(record.get("timestamp")) if kind == "assistant" else None
+    ts = _timestamp(record.get("timestamp"))
     well_formed = True
     for block in content:
         if kind == "assistant":
             taken = _take_tool_use(block, ts, state)
         else:
-            taken = _take_tool_result(block, state)
+            taken = _take_tool_result(block, ts, state)
         well_formed = well_formed and taken
     return well_formed
 
@@ -132,7 +137,7 @@ def _take_tool_use(block: object, ts: datetime | None, state: _State) -> bool:
     return True
 
 
-def _take_tool_result(block: object, state: _State) -> bool:
+def _take_tool_result(block: object, ts: datetime | None, state: _State) -> bool:
     if not isinstance(block, Mapping):
         return False
     if block.get("type") != "tool_result":
@@ -141,6 +146,9 @@ def _take_tool_result(block: object, state: _State) -> bool:
     if not isinstance(use_id, str):
         return False
     state.failed[use_id] = bool(block.get("is_error", False))
+    if ts is not None:
+        # A second record with the same id repeats the result: the call ended at the first.
+        state.ended.setdefault(use_id, ts)
     return True
 
 
@@ -155,7 +163,7 @@ def _timestamp(value: object) -> datetime | None:
     return parsed if parsed.tzinfo is not None else None
 
 
-def _call(use: _ToolUse, failed: bool | None) -> StreamCall:
+def _call(use: _ToolUse, failed: bool | None, ended: datetime | None) -> StreamCall:
     command = use.arguments.get("command") if use.name in SHELL_TOOLS else None
     return StreamCall(
         operation=use.name,
@@ -163,6 +171,7 @@ def _call(use: _ToolUse, failed: bool | None) -> StreamCall:
         command=unwrap_shell_command(command) if isinstance(command, str) else None,
         status=None if failed is None else ERROR_STATUS if failed else 0,
         ts=use.ts,
+        ended=ended,
         effects=() if failed else _effects(use),
     )
 

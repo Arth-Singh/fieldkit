@@ -141,6 +141,7 @@ def _call(item: _Item) -> StreamCall:
         ),
         status=status,
         ts=None,
+        ended=None,
         effects=_effects(item) if status in (0, None) else (),
     )
 

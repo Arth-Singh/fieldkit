@@ -45,12 +45,38 @@ def assistant(*blocks: Any, timestamp: Any = "2026-01-05T10:00:00.250Z") -> dict
     return {"type": "assistant", "timestamp": timestamp, "message": {"content": list(blocks)}}
 
 
-def user(*blocks: Any) -> dict[str, Any]:
-    return {"type": "user", "message": {"role": "user", "content": list(blocks)}}
+def user(*blocks: Any, timestamp: Any = None) -> dict[str, Any]:
+    record = {"type": "user", "message": {"role": "user", "content": list(blocks)}}
+    return record if timestamp is None else record | {"timestamp": timestamp}
 
 
 def one_call(name: str, *, cwd: str | None = CWD, **arguments: Any) -> list[dict[str, Any]]:
     return [init(cwd), assistant(tool_use("t1", name, **arguments)), user(tool_result("t1"))]
+
+
+def test_a_call_ended_at_the_time_of_the_record_with_its_result() -> None:
+    turn = parse_claude_code(
+        [
+            init(),
+            assistant(
+                tool_use("a", "Bash", command="make"),
+                tool_use("b", "Bash", command="ls"),
+                tool_use("c", "Bash", command="sleep 600"),
+                tool_use("d", "Bash", command="pwd"),
+                timestamp="2026-01-05T10:00:01Z",
+            ),
+            user(tool_result("b"), timestamp="2026-01-05T10:00:02Z"),
+            user(tool_result("a"), timestamp="2026-01-05T10:00:41Z"),
+            user(tool_result("a"), timestamp="2026-01-05T10:00:50Z"),
+            user(tool_result("d"), timestamp="yesterday"),
+        ]
+    )
+    assert [(call.command, call.ended) for call in turn.calls] == [
+        ("make", datetime(2026, 1, 5, 10, 0, 41, tzinfo=UTC)),
+        ("ls", datetime(2026, 1, 5, 10, 0, 2, tzinfo=UTC)),
+        ("sleep 600", None),
+        ("pwd", None),
+    ]
 
 
 def test_a_tool_use_is_paired_with_its_result_by_id() -> None:

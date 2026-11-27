@@ -48,7 +48,9 @@ class StreamCall:
     `operation` is the tool name as logged and `arguments` is the logged input, unchanged.
     `command` is the shell command text of a shell tool, without a shell wrapper.
     `status` is 0 for success, non-zero for failure and None when the log has no result
-    for the call. `ts` is None when the format has no time per record.
+    for the call. `ts` is the time of the record that holds the call, and `ended` the time
+    of the record that holds its result: the call ran between the two. Each is None when
+    the format has no time per record, and `ended` also when the log has no result.
 
     `effects` is empty when the log reports that the call failed. A call without a logged
     result keeps its effects, because the log does not say that it failed.
@@ -59,6 +61,7 @@ class StreamCall:
     command: str | None
     status: int | None
     ts: datetime | None
+    ended: datetime | None
     effects: tuple[StreamEffect, ...]
 
 

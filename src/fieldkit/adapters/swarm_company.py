@@ -8,11 +8,14 @@ A run directory holds four Parquet files of one run:
 - `board.parquet`: one row per post on the board that all agents share;
 - `requests.parquet`: one row per action that an agent asked of the hub.
 
-Time. `seq` orders all events of the run by their time.
+Time. `seq` orders all events of the run by the time at which they begin.
 
 - A turn row holds the end `ts` and the length `seconds` of the turn, so the turn covers
   `[ts - seconds, ts]`. Its `turn.start` event is at `ts - seconds`.
-- A Claude Code call has the time of its log record, with `ts_error_s` 0.
+- A Claude Code call runs from the time of its log record to the time of the record
+  that holds its result. `ts` is the middle of the two and `ts_error_s` half of the
+  length, so the span of the event is the call. A call without a time for its result can
+  have run to the end of its turn, and its span goes that far.
 - A Codex call has no time in the log. The calls of a turn are spread evenly over the turn
   in log order: call `i` of `n`, counted from 1, is at `start + seconds * i / (n + 1)`. Its
   `ts_error_s` is the length of the turn, so the true time lies anywhere in the turn.
@@ -22,8 +25,9 @@ Time. `seq` orders all events of the run by their time.
 - A request has its `ts`.
 
 A turn row without `ts` or `seconds` is a turn whose end the hub did not log. It gets no
-`turn.start` event. A call of such a turn keeps the time of its log record. A call without
-any time comes after all timed events.
+`turn.start` event. A call of such a turn that has no time for its result keeps the time
+of its log record, with `ts_error_s` 0: the log does not bound how long it ran. A call
+without any time comes after all timed events.
 
 Board. A post is a write on the board channel. A turn start is a read of it: the hub
 builds the prompt of a turn and puts board content into it. This holds for most turns and
@@ -197,7 +201,11 @@ class _Mark:
 
 @dataclass(frozen=True)
 class _Pending:
-    """An event that waits for its place in the order of the run."""
+    """An event that waits for its place in the order of the run.
+
+    `ts` is the time at which the event begins, and it gives the place in the order. `ends`
+    is the time at which the event had ended, when the log bounds that.
+    """
 
     ts: datetime | None
     event_id: str
@@ -208,8 +216,16 @@ class _Pending:
     source: str
     marks: tuple[_Mark, ...]
     ts_error_s: float = 0.0
+    ends: datetime | None = None
     command: str | None = None
     status: int | None = None
+
+    def span(self) -> tuple[datetime | None, float]:
+        """Return `ts` and `ts_error_s` of the event record: the middle and half the length."""
+        if self.ts is None or self.ends is None:
+            return self.ts, self.ts_error_s
+        half = (self.ends - self.ts) / 2
+        return self.ts + half, half.total_seconds()
 
 
 @dataclass
@@ -299,13 +315,14 @@ def _records(
     events: list[Event] = []
     footprints: list[Footprint] = []
     for seq, item in enumerate(pending):
+        ts, ts_error_s = item.span()
         events.append(
             Event(
                 run_id=run_id,
                 event_id=item.event_id,
                 seq=seq,
-                ts=item.ts,
-                ts_error_s=item.ts_error_s,
+                ts=ts,
+                ts_error_s=ts_error_s,
                 actor_id=item.actor_id,
                 kind=item.kind,
                 operation=item.operation,
@@ -541,9 +558,10 @@ def _calls(logs: Iterable[_TurnLog]) -> Iterator[_Pending]:
     for log in logs:
         turn, calls = log.turn, log.stream.calls
         for index, call in enumerate(calls):
-            ts, ts_error_s = _call_time(turn, call, index, len(calls))
+            ts, ends, ts_error_s = _call_time(turn, call, index, len(calls))
             yield _Pending(
                 ts=ts,
+                ends=ends,
                 ts_error_s=ts_error_s,
                 event_id=f"call/{turn.agent}/{turn.number}/{index}",
                 actor_id=turn.agent,
@@ -561,14 +579,24 @@ def _calls(logs: Iterable[_TurnLog]) -> Iterator[_Pending]:
 
 def _call_time(
     turn: _Turn, call: StreamCall, index: int, count: int
-) -> tuple[datetime | None, float]:
-    """Return the time of a call and how far the true time can lie from it."""
+) -> tuple[datetime | None, datetime | None, float]:
+    """Return when a call begins, when it had ended, and how far the begin can be off.
+
+    The end is None when the log does not bound it, and for a call whose begin is only
+    known to the length of the turn.
+    """
+    turn_end = (
+        None
+        if turn.start is None or turn.seconds is None
+        else turn.start + timedelta(seconds=turn.seconds)
+    )
     if call.ts is not None:
-        return call.ts, 0.0
+        ends = call.ended if call.ended is not None else turn_end
+        return call.ts, ends if ends is not None and ends >= call.ts else None, 0.0
     if turn.start is None or turn.seconds is None:
-        return None, 0.0
+        return None, None, 0.0
     offset = turn.seconds * (index + 1) / (count + 1)
-    return turn.start + timedelta(seconds=offset), turn.seconds
+    return turn.start + timedelta(seconds=offset), None, turn.seconds
 
 
 def _effect_mark(effect: StreamEffect, actor_id: str, harness: str) -> _Mark:
