@@ -1,0 +1,18 @@
+[package]
+name = "fieldkit-core"
+description = "Core of fieldkit: the path pattern matcher and the flow scan over a Parquet event store."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+arrow-array.workspace = true
+arrow-cast.workspace = true
+arrow-schema.workspace = true
+parquet.workspace = true
+rayon.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile = "3.27"
