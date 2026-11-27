@@ -302,6 +302,7 @@ fn read_events(
         let event_ids = batch.text(EVENT_ID)?;
         let times = batch.optional_microseconds(TS)?;
         let time_errors = batch.floats(TS_ERROR_S)?;
+        let has_zone = times.timezone().is_some();
         for row in 0..batch.len() {
             let Some(rows) = cursor.rows(run_ids.value(row), &batch, row)? else {
                 continue;
@@ -310,16 +311,30 @@ fn read_events(
             if time_error.is_nan() {
                 return Err(batch.value_error(TS_ERROR_S, row, "the value is not a number"));
             }
-            // The same arithmetic as `epoch(ts) - ts_error_s` in DuckDB, so that two spans
-            // that touch there touch here.
             let span = (!times.is_null(row)).then(|| {
-                let seconds = times.value(row) as f64 / MICROSECONDS_PER_SECOND;
+                let seconds = epoch_seconds(times.value(row), has_zone);
                 (seconds - time_error, seconds + time_error)
             });
             rows.add_event(event_ids.value(row), span);
         }
     }
     Ok(())
+}
+
+/// The seconds since the epoch of a time in microseconds, as the function `epoch` of DuckDB
+/// gives them.
+///
+/// The Python reference of the scan computes its spans with `epoch(ts)`, and two spans
+/// that touch there must touch here. DuckDB takes a time with a time zone, which is what
+/// the store holds, apart into whole milliseconds and the rest. It divides a time without
+/// a time zone in one step. The two results can differ in the last bit.
+fn epoch_seconds(microseconds: i64, has_zone: bool) -> f64 {
+    if has_zone {
+        microseconds.div_euclid(1000) as f64 / 1000.0
+            + microseconds.rem_euclid(1000) as f64 / MICROSECONDS_PER_SECOND
+    } else {
+        microseconds as f64 / MICROSECONDS_PER_SECOND
+    }
 }
 
 /// The effects on a file that the scan follows.
@@ -458,6 +473,22 @@ mod tests {
         assert_eq!(path_start("file:///x"), Some(7));
         assert_eq!(path_start("file://shared"), None);
         assert_eq!(path_start("pool://gpu/x"), None);
+    }
+
+    #[test]
+    fn seconds_since_the_epoch_are_the_numbers_duckdb_gives() {
+        // (microseconds, epoch of a TIMESTAMPTZ, epoch of a TIMESTAMP) from DuckDB 2.0.1.
+        for (microseconds, with_zone, without_zone) in [
+            (1795781711666162, 1795781711.6661618, 1795781711.666162),
+            (1795780800030898, 1795780800.0308979, 1795780800.030898),
+            (-399408242110796, -399408242.110796, -399408242.110796),
+            (8274375, 8.274375, 8.274375),
+            (999, 0.000999, 0.000999),
+            (-1, -9.999999999999159e-07, -1e-06),
+        ] {
+            assert_eq!(epoch_seconds(microseconds, true), with_zone);
+            assert_eq!(epoch_seconds(microseconds, false), without_zone);
+        }
     }
 
     #[test]
