@@ -1,8 +1,9 @@
-"""Download files from a Hugging Face bucket into a local cache."""
+"""List a Hugging Face bucket and download its files into a local cache."""
 
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
 from urllib.parse import quote
@@ -10,6 +11,20 @@ from urllib.parse import quote
 import httpx
 
 BASE_URL = "https://huggingface.co/buckets"
+API_URL = "https://huggingface.co/api/buckets"
+
+
+@dataclass(frozen=True)
+class Entry:
+    """A file or a directory of a bucket. `size` is in bytes, and None for a directory."""
+
+    path: str
+    is_directory: bool
+    size: int | None
+
+    @property
+    def name(self) -> str:
+        return self.path.rsplit("/", 1)[-1]
 
 
 class HfBucket:
@@ -46,6 +61,32 @@ class HfBucket:
 
     def uri(self, path: str) -> str:
         return f"hf-bucket://{self.bucket}/{path}"
+
+    def entries(self, directory: str) -> list[Entry]:
+        """Return the files and directories directly in `directory`, in the order of the bucket.
+
+        The result is empty for a directory the bucket does not have: the bucket does not
+        tell an absent directory from an empty one.
+        """
+        url: str | None = f"{API_URL}/{self.bucket}/tree/{quote(directory)}"
+        parameters: dict[str, str] | None = {"recursive": "false"}
+        found: list[Entry] = []
+        while url is not None:
+            response = self._client.get(url, params=parameters)
+            response.raise_for_status()
+            for raw in response.json():
+                if raw["type"] not in ("file", "directory"):
+                    raise ValueError(
+                        f"{self.uri(raw['path'])} has the unknown entry type {raw['type']!r}"
+                    )
+                is_directory = raw["type"] == "directory"
+                found.append(
+                    Entry(raw["path"], is_directory, None if is_directory else raw["size"])
+                )
+            # The address of the next page carries its own query.
+            url = response.links.get("next", {}).get("url")
+            parameters = None
+        return found
 
     def fetch(self, path: str) -> Path:
         """Return the local copy of `path`, downloading it when the cache has none.
