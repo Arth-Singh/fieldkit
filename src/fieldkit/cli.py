@@ -286,6 +286,8 @@ def transfers(
             )
     if scan.unfollowed_pattern_writes:
         typer.echo(f"writes to a pattern, not followed: {scan.unfollowed_pattern_writes}")
+    if scan.directory_writes:
+        typer.echo(f"writes that make a directory, not followed: {scan.directory_writes}")
 
 
 @app.command()

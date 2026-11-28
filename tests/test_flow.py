@@ -7,8 +7,10 @@ import pyarrow.parquet as pq
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
+from typer.testing import CliRunner
 
 from fieldkit import _core
+from fieldkit.cli import app
 from fieldkit.crossrun.flow import FlowScan, Transfer, scan_transfers
 from fieldkit.model import (
     Actor,
@@ -356,6 +358,22 @@ def test_a_write_to_a_pattern_that_makes_directories_counts_as_a_directory_write
     directories = make_directory("/n/*/cache", is_glob=True)
     found = scan(tmp_path, ("a", [directories, Fp(Effect.DELETE, "/n/*.tmp", is_glob=True)]))
     assert (found.directory_writes, found.unfollowed_pattern_writes) == (1, 1)
+
+
+def test_the_command_prints_the_writes_it_does_not_follow(tmp_path: Path) -> None:
+    store = Store(tmp_path)
+    steps: list[Step] = [
+        ("a", [write("/n/x"), make_directory("/n/d"), write("/n/*.csv", is_glob=True)]),
+        ("b", [read("/n/x")]),
+    ]
+    store.write_run(make_run("r", steps))
+    result = CliRunner().invoke(app, ["transfers", "--store", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines() == [
+        "r\t1 transfers\t1 files\t1 pairs of writer and reader",
+        "writes to a pattern, not followed: 1",
+        "writes that make a directory, not followed: 1",
+    ]
 
 
 def test_runs_are_followed_apart_and_one_run_can_be_chosen(tmp_path: Path) -> None:
