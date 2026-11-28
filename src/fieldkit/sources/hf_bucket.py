@@ -3,6 +3,9 @@
 The service limits the number of requests in a time window and answers 429 beyond it,
 with the seconds to the next window in its `ratelimit` header. The client then waits for
 that window and sends the request again.
+
+A pull of many thousand files meets lost connections and server errors. The client sends
+such a request again, a few times and with a growing wait, before it gives up.
 """
 
 from __future__ import annotations
@@ -14,8 +17,10 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from types import TracebackType
+from typing import Any, TypeVar
 from urllib.parse import quote
 
 import httpx
@@ -28,7 +33,12 @@ RATE_LIMIT_WAITS = 3
 DEFAULT_WAIT_S = 60.0
 # Added to the stated wait, so that the request does not arrive at the end of the old window.
 WAIT_MARGIN_S = 1.0
+# How many times one request is sent again after a lost connection, a time-out or a
+# server error, and the wait before the first of them. The wait doubles each time.
+RETRIES = 4
+FIRST_RETRY_WAIT_S = 2.0
 _WINDOW_RESET = re.compile(r"\bt=(\d+)")
+_T = TypeVar("_T")
 
 
 @dataclass(frozen=True)
@@ -95,13 +105,9 @@ class HfBucket:
         parameters: dict[str, str] | None = {"recursive": "false"}
         found: list[Entry] = []
         while url is not None:
-            with self._response(url, parameters) as response:
-                response.raise_for_status()
-                response.read()
-                page = response.json()
-                # The address of the next page carries its own query.
-                url = response.links.get("next", {}).get("url")
-                parameters = None
+            page, url = self._repeated(partial(self._page, url, parameters))
+            # The address of the next page carries its own query.
+            parameters = None
             for raw in page:
                 if raw["type"] not in ("file", "directory"):
                     raise ValueError(
@@ -124,15 +130,51 @@ class HfBucket:
         target.parent.mkdir(parents=True, exist_ok=True)
         temporary = target.with_name(f".{target.name}.part")
         url = f"{BASE_URL}/{self.bucket}/resolve/{quote(path)}"
-        with self._response(url) as response:
-            if response.status_code == httpx.codes.NOT_FOUND:
-                raise FileNotFoundError(f"{self.uri(path)} does not exist")
-            response.raise_for_status()
-            with temporary.open("wb") as handle:
-                for chunk in response.iter_bytes():
-                    handle.write(chunk)
+
+        def download() -> None:
+            with self._response(url) as response:
+                if response.status_code == httpx.codes.NOT_FOUND:
+                    raise FileNotFoundError(f"{self.uri(path)} does not exist")
+                response.raise_for_status()
+                with temporary.open("wb") as handle:
+                    for chunk in response.iter_bytes():
+                        handle.write(chunk)
+
+        try:
+            self._repeated(download)
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
         os.replace(temporary, target)
         return target
+
+    def _page(
+        self, url: str, parameters: dict[str, str] | None
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        """Return one page of a listing and the address of the next page, if there is one."""
+        with self._response(url, parameters) as response:
+            response.raise_for_status()
+            response.read()
+            return response.json(), response.links.get("next", {}).get("url")
+
+    def _repeated(self, request: Callable[[], _T]) -> _T:
+        """Run a request, and run it again after a failure that can pass.
+
+        Such a failure is a lost connection, a time-out or an answer with a server error.
+        The last try gives its failure to the caller.
+        """
+        wait = FIRST_RETRY_WAIT_S
+        for _ in range(RETRIES):
+            try:
+                return request()
+            except httpx.TransportError:
+                pass
+            except httpx.HTTPStatusError as error:
+                if not error.response.is_server_error:
+                    raise
+            self._sleep(wait)
+            wait *= 2
+        return request()
 
     @contextmanager
     def _response(

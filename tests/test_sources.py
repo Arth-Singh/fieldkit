@@ -1,4 +1,5 @@
 import json
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import httpx
@@ -339,3 +340,89 @@ def test_a_service_that_keeps_limiting_is_an_error(tmp_path: Path) -> None:
     ):
         bucket.entries("a")
     assert (fake_time.sleeps, service.requests) == ([6.0, 6.0, 6.0], 4)
+
+
+class BodyThatBreaksOff(httpx.SyncByteStream):
+    def __iter__(self) -> Iterator[bytes]:
+        yield b"con"
+        raise httpx.ReadError("the connection broke")
+
+
+class Unsteady:
+    """A bucket whose first answers fail in the given ways, and which then serves."""
+
+    def __init__(self, failures: list[Callable[[], httpx.Response]]) -> None:
+        self.failures = failures
+        self.requests = 0
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests += 1
+        if self.requests <= len(self.failures):
+            return self.failures[self.requests - 1]()
+        if "/tree/" in request.url.path:
+            return httpx.Response(200, json=[{"type": "file", "path": "a/b", "size": 1}])
+        return httpx.Response(200, content=b"content")
+
+
+def lost_connection() -> httpx.Response:
+    raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+
+
+def unsteady_bucket(tmp_path: Path, service: Unsteady, fake_time: FakeTime) -> HfBucket:
+    return HfBucket(
+        "org/bucket",
+        tmp_path,
+        transport=httpx.MockTransport(service),
+        clock=fake_time.clock,
+        sleep=fake_time.sleep,
+    )
+
+
+def test_a_fetch_is_sent_again_after_a_lost_connection(tmp_path: Path) -> None:
+    service = Unsteady([lost_connection, lost_connection])
+    fake_time = FakeTime()
+    with unsteady_bucket(tmp_path, service, fake_time) as bucket:
+        assert bucket.fetch("a/b").read_bytes() == b"content"
+    assert (fake_time.sleeps, service.requests) == ([2.0, 4.0], 3)
+
+
+def test_a_fetch_whose_body_breaks_off_is_sent_again_and_gives_the_whole_file(
+    tmp_path: Path,
+) -> None:
+    service = Unsteady([lambda: httpx.Response(200, stream=BodyThatBreaksOff())])
+    fake_time = FakeTime()
+    with unsteady_bucket(tmp_path, service, fake_time) as bucket:
+        assert bucket.fetch("a/b").read_bytes() == b"content"
+    assert (fake_time.sleeps, service.requests) == ([2.0], 2)
+    assert not list(tmp_path.rglob("*.part"))
+
+
+def test_a_listing_is_sent_again_after_a_server_error(tmp_path: Path) -> None:
+    service = Unsteady([lambda: httpx.Response(503), lost_connection])
+    fake_time = FakeTime()
+    with unsteady_bucket(tmp_path, service, fake_time) as bucket:
+        assert bucket.entries("a") == [Entry("a/b", False, 1)]
+    assert (fake_time.sleeps, service.requests) == ([2.0, 4.0], 3)
+
+
+def test_a_refused_request_is_not_sent_again(tmp_path: Path) -> None:
+    service = Unsteady([lambda: httpx.Response(403)])
+    fake_time = FakeTime()
+    with (
+        unsteady_bucket(tmp_path, service, fake_time) as bucket,
+        pytest.raises(httpx.HTTPStatusError, match="403"),
+    ):
+        bucket.fetch("a/b")
+    assert (fake_time.sleeps, service.requests) == ([], 1)
+
+
+def test_a_connection_that_stays_down_is_an_error_and_leaves_no_file(tmp_path: Path) -> None:
+    service = Unsteady([lambda: httpx.Response(200, stream=BodyThatBreaksOff())] * 9)
+    fake_time = FakeTime()
+    with (
+        unsteady_bucket(tmp_path, service, fake_time) as bucket,
+        pytest.raises(httpx.ReadError, match="the connection broke"),
+    ):
+        bucket.fetch("a/b")
+    assert (fake_time.sleeps, service.requests) == ([2.0, 4.0, 8.0, 16.0], 5)
+    assert not [path for path in tmp_path.rglob("*") if path.is_file()]
