@@ -7,11 +7,21 @@ from the profile of a known program that a command runs (see `fieldkit.profiles`
 from __future__ import annotations
 
 from bisect import bisect_right
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections import ChainMap
+from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 
 from pydantic import Field, ValidationError
 
-from fieldkit.footprint.shell import analyse, exec_reason
+from fieldkit.footprint.commands import CONTENT_KEEPING_RULES
+from fieldkit.footprint.shell import (
+    ShellAnalysis,
+    analyse,
+    change_reaches,
+    changed_script_reason,
+    exec_reason,
+    pattern_start,
+)
 from fieldkit.model import (
     FILE_NAME_LABEL,
     Annotation,
@@ -32,6 +42,8 @@ from fieldkit.resources import (
     file_resource,
     network_resource,
     path_matches,
+    private_file_resource,
+    shared_file_resource,
 )
 
 EXTRACTOR = "shell.static"
@@ -68,6 +80,19 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
     a plain path, wrote or deleted it at or before the event. An inferred change through
     a pattern is not counted.
 
+    The walk follows the content of each file that a command wrote in full with a text
+    that the command spells out (see `fieldkit.footprint.shell`). A later command that runs
+    such a file is analysed with that content, also when another actor wrote the file. A
+    file has the content of its last change. Every other known change makes the content
+    unknown: a change that a footprint of the bundle records, an inferred change, a declared
+    change, also through a pattern or a directory that reaches the file. An opaque event can
+    have changed every file that its actor can reach, and the log cannot say. A file that
+    runs after such an event is still analysed with the content that is known, and the event
+    of the run has the reason `script-may-have-changed:<path>`. The reason `exec:<path>` of
+    a program that its profile explains in full is not such a doubt, unless a change that
+    the profile declares reaches the file. The contents live only during this call: no
+    footprint or annotation holds one.
+
     An annotation with the label `FILE_NAME_LABEL` on an event binds a name of the setup
     to a file. A profile can declare an effect through such a name. A name stands for the
     file of its last binding at or before the event, in the order of `seq`. A name that
@@ -85,12 +110,25 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
         for row in bundle.footprints
         if _is_change(row.resource_kind, row.effect, row.outcome)
     )
+    contents = _Contents(
+        (row.seq, row.resource, bool(row.detail.get("is_glob")))
+        for row in bundle.footprints
+        if _is_change(row.resource_kind, row.effect, row.outcome)
+    )
 
     for event in sorted(bundle.events, key=lambda item: item.seq):
         if event.command is None:
             continue
         changes.advance(event.seq)
-        analysis = analyse(event.command, cwd=cwd, launchers=launchers)
+        contents.advance(event.seq)
+        namespaces = _reachable_namespaces(event.actor_id)
+        analysis = analyse(
+            event.command,
+            cwd=cwd,
+            launchers=launchers,
+            files=contents.known(namespaces),
+            changed=contents.doubted(namespaces),
+        )
         seen: set[tuple[str, str, str]] = set()
 
         def add(
@@ -143,6 +181,10 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
 
         reasons = list(analysis.opaque)
         names = _NamesAt(bindings, event.seq)
+        # The reasons `exec:<path>` that a profile takes away in full, and the changes
+        # that the profiles declare, each with the reason of its program.
+        explained_reasons: set[str] = set()
+        declared_changes: list[tuple[str, str, bool]] = []
         for program in dict.fromkeys(call.program for call in analysis.calls):
             profile = find_profile(profiles.programs, program)
             if profile is None:
@@ -181,6 +223,10 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
                         origin=Origin.DECLARED,
                         extractor=PROFILE_EXTRACTOR,
                     )
+                    if declared.effect in CHANGE_EFFECTS:
+                        declared_changes.append(
+                            (exec_reason(program), declared.path, declared.is_glob)
+                        )
             changed = sorted(
                 {
                     path
@@ -194,8 +240,20 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
                 *unexplained,
                 *(changed_dependency_reason(path) for path in changed),
             ]
+            if not unexplained and not changed:
+                explained_reasons.add(exec_reason(program))
 
-        reasons = list(dict.fromkeys(reasons))
+        explained = _Explained(frozenset(explained_reasons), tuple(declared_changes))
+        reasons = _without_explained_doubts(reasons, analysis, explained)
+        _follow_contents(
+            contents,
+            analysis,
+            explained,
+            seq=event.seq,
+            actor_id=event.actor_id,
+            shared_path_prefixes=run.shared_path_prefixes,
+            is_opaque=bool(reasons),
+        )
         if reasons:
             annotations.append(
                 Annotation(
@@ -215,6 +273,97 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
             "annotations": (*bundle.annotations, *annotations),
         }
     )
+
+
+_SHARED_NAMESPACE = file_namespace(shared_file_resource("/"))
+
+
+def _reachable_namespaces(actor_id: str) -> tuple[str, str]:
+    """Return the namespaces of the files an actor can reach: its own and the shared one."""
+    return (file_namespace(private_file_resource(actor_id, "/")), _SHARED_NAMESPACE)
+
+
+@dataclass(frozen=True)
+class _Explained:
+    """What the profiles say about the programs of one event.
+
+    `reasons` are the reasons `exec:<path>` that a profile takes away in full. `changes`
+    are the writes and deletes that the profiles declare: the reason of the program, the
+    path or pattern, and whether it is a pattern.
+    """
+
+    reasons: frozenset[str]
+    changes: tuple[tuple[str, str, bool], ...]
+
+    def leaves_doubt(self, path: str, causes: Iterable[str]) -> bool:
+        """True when one of these opaque reasons can stand for a change of the file.
+
+        A reason that a profile takes away cannot, unless a change that the profile
+        declares for the program reaches the file.
+        """
+        return any(
+            cause not in self.reasons or self.changes_file(path, (cause,)) for cause in causes
+        )
+
+    def changes_file(self, path: str, causes: Container[str]) -> bool:
+        """True when a program with one of these reasons has a declared change of the file."""
+        return any(
+            reason in causes and change_reaches(changed, is_pattern, path)
+            for reason, changed, is_pattern in self.changes
+        )
+
+
+def _without_explained_doubts(
+    reasons: Sequence[str], analysis: ShellAnalysis, explained: _Explained
+) -> list[str]:
+    """Return the reasons of an event, each one time, without the doubts that are explained.
+
+    A reason `script-may-have-changed:<path>` goes away when a profile explains every
+    opaque reason between the write of the file and each of its runs.
+    """
+    is_doubted: dict[str, bool] = {}
+    for doubt in analysis.doubts:
+        is_real = explained.leaves_doubt(doubt.path, doubt.reasons)
+        is_doubted[doubt.path] = is_doubted.get(doubt.path, False) or is_real
+    gone = {changed_script_reason(path) for path, is_real in is_doubted.items() if not is_real}
+    return [reason for reason in dict.fromkeys(reasons) if reason not in gone]
+
+
+def _follow_contents(
+    contents: _Contents,
+    analysis: ShellAnalysis,
+    explained: _Explained,
+    *,
+    seq: int,
+    actor_id: str,
+    shared_path_prefixes: tuple[str, ...],
+    is_opaque: bool,
+) -> None:
+    """Bring the known contents to the state after one event.
+
+    The steps go from what is certain to what is new: every known change makes its files
+    unknown, then an opaque event puts the files that its actor can reach in doubt, then
+    each file that the command left behind has its new content.
+    """
+
+    namespaces = _reachable_namespaces(actor_id)
+    for effect in analysis.effects:
+        if effect.effect in CHANGE_EFFECTS and effect.rule not in CONTENT_KEEPING_RULES:
+            contents.forget(namespaces, effect.path, effect.is_glob)
+    contents.forget_recorded_at(seq)
+    for changed, is_pattern in {
+        (changed, is_pattern) for _, changed, is_pattern in explained.changes
+    }:
+        contents.forget(namespaces, changed, is_pattern)
+    if is_opaque:
+        for namespace in namespaces:
+            contents.doubt(namespace)
+    for path, written in analysis.files.items():
+        # A declared change of a program that ran after the write is a later change.
+        if not explained.changes_file(path, written.doubts):
+            resource, _ = file_resource(path, actor_id, shared_path_prefixes)
+            is_doubted = explained.leaves_doubt(path, written.doubts)
+            contents.write(resource, written.text, is_doubted=is_doubted)
 
 
 class _FileName(Record):
@@ -327,3 +476,123 @@ class _Changes:
             )
             self._matches[pattern_resource] = (len(self._order), paths)
         return paths
+
+
+class _Contents:
+    """The files whose content is known at the event at which the walk over a run stands.
+
+    Each namespace of files has its own contents: the files of one actor, and the files
+    that all actors share. A content is in doubt when an opaque event of an actor that can
+    reach the file came after the write. A run can write thousands of files, so a change
+    looks only at the known files below the directory that it names.
+    """
+
+    def __init__(self, recorded: Iterable[tuple[int, str, bool]]) -> None:
+        # Changes that footprints of the bundle record, latest first: the `seq` of the
+        # event, the resource, and whether it is a pattern.
+        self._ahead = sorted(recorded, reverse=True)
+        self._spaces: dict[str, _Namespace] = {}
+
+    def advance(self, seq: int) -> None:
+        """Move to the event with this `seq`: the recorded changes of earlier events count."""
+        self._forget_recorded(lambda recorded_seq: recorded_seq < seq)
+
+    def forget_recorded_at(self, seq: int) -> None:
+        """Count the changes that the bundle records for the event with this `seq`."""
+        self._forget_recorded(lambda recorded_seq: recorded_seq == seq)
+
+    def _forget_recorded(self, is_due: Callable[[int], bool]) -> None:
+        while self._ahead and is_due(self._ahead[-1][0]):
+            _, resource, is_pattern = self._ahead.pop()
+            namespaces = (file_namespace(resource), _SHARED_NAMESPACE)
+            self.forget(namespaces, file_path(resource), is_pattern)
+
+    def known(self, namespaces: Sequence[str]) -> Mapping[str, str]:
+        """Return path -> text for the files of these namespaces. No path is in two of them."""
+        found = [space.texts for space in self._filled(namespaces)]
+        return found[0] if len(found) == 1 else ChainMap(*found)
+
+    def doubted(self, namespaces: Sequence[str]) -> Container[str]:
+        """Return the paths of these namespaces whose file may have changed."""
+        return _Doubted(self._filled(namespaces))
+
+    def forget(self, namespaces: Sequence[str], changed: str, is_pattern: bool) -> None:
+        """A write or delete of `changed` ran: the files it reaches have an unknown content.
+
+        `namespaces` are those that the change can reach: the one of its path and the
+        shared one, because a directory such as `/` is above every shared file.
+        """
+        for name in namespaces:
+            space = self._spaces.get(name)
+            if space is not None:
+                space.forget(changed, is_pattern)
+
+    def doubt(self, namespace: str) -> None:
+        """An opaque event of an actor that can reach this namespace ran."""
+        if namespace in self._spaces:
+            self._spaces[namespace].opaque_events += 1
+
+    def write(self, resource: str, text: str, *, is_doubted: bool) -> None:
+        space = self._spaces.setdefault(file_namespace(resource), _Namespace())
+        space.write(file_path(resource), text, is_doubted=is_doubted)
+
+    def _filled(self, namespaces: Sequence[str]) -> list[_Namespace]:
+        spaces = [self._spaces.get(name) for name in namespaces]
+        return [space for space in spaces if space is not None and space.texts]
+
+
+class _Namespace:
+    """The known contents of the files of one namespace."""
+
+    def __init__(self) -> None:
+        self.texts: dict[str, str] = {}
+        # The number of opaque events that could reach the namespace so far.
+        self.opaque_events = 0
+        # Path -> the value of `opaque_events` up to which the content is not in doubt.
+        self._sure_until: dict[str, int] = {}
+        # Directory -> the known paths below it, at any depth.
+        self._below: dict[str, set[str]] = {}
+
+    def is_doubted(self, path: str) -> bool:
+        return self._sure_until.get(path, self.opaque_events) < self.opaque_events
+
+    def write(self, path: str, text: str, *, is_doubted: bool) -> None:
+        if path not in self.texts:
+            for directory in _directories_above(path):
+                self._below.setdefault(directory, set()).add(path)
+        self.texts[path] = text
+        self._sure_until[path] = self.opaque_events - 1 if is_doubted else self.opaque_events
+
+    def forget(self, changed: str, is_pattern: bool) -> None:
+        """Forget each known file that a write or delete of `changed` reaches."""
+        if is_pattern:
+            # Every match is below the last directory that the start of the pattern names
+            # in full.
+            directory = pattern_start(changed).rpartition("/")[0]
+            candidates = list(self._below.get(directory, ()))
+        else:
+            candidates = [changed, *self._below.get(changed.rstrip("/"), ())]
+        for path in candidates:
+            if path in self.texts and change_reaches(changed, is_pattern, path):
+                del self.texts[path]
+                del self._sure_until[path]
+                for directory in _directories_above(path):
+                    self._below[directory].discard(path)
+
+
+class _Doubted(Container[str]):
+    """The paths of some namespaces whose file may have changed since its content was set."""
+
+    def __init__(self, spaces: Sequence[_Namespace]) -> None:
+        self._spaces = spaces
+
+    def __contains__(self, path: object) -> bool:
+        return isinstance(path, str) and any(
+            path in space.texts and space.is_doubted(path) for space in self._spaces
+        )
+
+
+def _directories_above(path: str) -> list[str]:
+    """Return the directories above an absolute path: `` for the root, then `/a`, `/a/b`."""
+    parts = path.split("/")
+    return ["/".join(parts[:end]) for end in range(1, len(parts))]

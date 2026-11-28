@@ -184,7 +184,7 @@ def test_a_program_without_a_profile_stays_opaque() -> None:
 
 def test_a_profile_is_not_applied_to_a_program_that_changed_earlier() -> None:
     enriched = infer_shell_footprints(
-        make_bundle(event(1, "a", "echo x > tool/build.py"), event(2, "a", RUN_BUILD)),
+        make_bundle(event(1, "a", "date > tool/build.py"), event(2, "a", RUN_BUILD)),
         PROFILES,
     )
     assert declared(enriched, "2") == set()
@@ -583,3 +583,388 @@ def test_a_name_binding_on_a_run_is_an_error() -> None:
     )
     with pytest.raises(ValueError, match="the subject must be an event"):
         with_hub(event(1, "a", SHOW_R4), annotations=(annotation,))
+
+
+# -- file contents over the events of a run ---------------------------------------------------
+
+READS_A = "open('a.txt').read()"
+RUN_TOOL = "python3 tool.py"
+TOOL_MAY_HAVE_CHANGED = "script-may-have-changed:/workspace/tool.py"
+
+
+def write_tool(path: str = "tool.py", code: str = READS_A) -> str:
+    """A command that writes a program with a text that the command spells out."""
+    return f"cat > {path} <<'EOF'\n{code}\nEOF"
+
+
+def reads_a(event_id: str, actor: str = "a") -> tuple[str, str, str, str]:
+    return (event_id, f"file://{actor}/workspace/a.txt", "read", "private")
+
+
+def test_a_file_that_one_event_wrote_runs_as_its_content_in_a_later_event() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(event(1, "a", write_tool()), event(2, "a", RUN_TOOL))
+    )
+    assert opaque_reasons(enriched) == {}
+    assert inferred(enriched) == {
+        ("1", "file://a/workspace/tool.py", "write", "private"),
+        ("2", "file://a/workspace/tool.py", "execute", "private"),
+        reads_a("2"),
+    }
+
+
+def test_a_file_with_a_text_that_no_event_spells_out_is_an_unknown_program() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(event(1, "a", "date > tool.py"), event(2, "a", RUN_TOOL))
+    )
+    assert opaque_reasons(enriched) == {"2": ["exec:/workspace/tool.py"]}
+
+
+def test_a_content_has_the_arguments_and_the_directory_of_the_event_that_runs_it() -> None:
+    code = "import sys\nopen(sys.argv[1]).read()\nopen('out.txt', 'w')"
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", write_tool(code=code)),
+            event(2, "a", "cd /srv && python3 /workspace/tool.py data/in.csv"),
+        )
+    )
+    assert opaque_reasons(enriched) == {}
+    assert {row for row in inferred(enriched) if row[0] == "2"} == {
+        ("2", "file://a/workspace/tool.py", "execute", "private"),
+        ("2", "file://a/srv/data/in.csv", "read", "private"),
+        ("2", "file://a/srv/out.txt", "write", "private"),
+    }
+
+
+def test_the_private_file_of_another_actor_is_another_file() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(event(1, "a", write_tool()), event(2, "b", RUN_TOOL))
+    )
+    assert opaque_reasons(enriched) == {"2": ["exec:/workspace/tool.py"]}
+
+
+def test_a_shared_file_that_one_actor_wrote_runs_as_its_content_for_another_actor() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", write_tool("/registry/tool.py")),
+            event(2, "b", "python3 /registry/tool.py"),
+        )
+    )
+    assert opaque_reasons(enriched) == {}
+    assert {row for row in inferred(enriched) if row[0] == "2"} == {
+        ("2", "file://shared/registry/tool.py", "execute", "shared"),
+        reads_a("2", actor="b"),
+    }
+
+
+def test_the_last_spelled_out_text_of_a_file_is_its_content() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", write_tool()),
+            event(2, "a", write_tool(code="open('b.txt').read()")),
+            event(3, "a", RUN_TOOL),
+        )
+    )
+    assert opaque_reasons(enriched) == {}
+    assert ("3", "file://a/workspace/b.txt", "read", "private") in inferred(enriched)
+    assert reads_a("3") not in inferred(enriched)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "date > tool.py",
+        "echo 'x = 1' >> tool.py",
+        "sed -i s/a/b/ tool.py",
+        "rm tool.py",
+        "rm -f *.py",
+        "rm -rf /workspace",
+        "cp other.py tool.py",
+        "mv other.py tool.py",
+        "find . -name '*.py' -delete",
+        "python3 -c \"open('tool.py', 'w').write('x')\"",
+        f"if [ -f flag ]; then {write_tool()}\nfi",
+    ],
+)
+def test_another_change_of_the_file_in_a_later_event_makes_its_content_unknown(
+    change: str,
+) -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(event(1, "a", write_tool()), event(2, "a", change), event(3, "a", RUN_TOOL))
+    )
+    assert opaque_reasons(enriched) == {"3": ["exec:/workspace/tool.py"]}
+
+
+@pytest.mark.parametrize(
+    "command", ["chmod +x tool.py", "touch tool.py", "rm -f *.txt", "cat tool.py", "date > t.py"]
+)
+def test_an_event_that_does_not_change_the_text_keeps_the_content(command: str) -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(event(1, "a", write_tool()), event(2, "a", command), event(3, "a", RUN_TOOL))
+    )
+    assert opaque_reasons(enriched) == {}
+    assert reads_a("3") in inferred(enriched)
+
+
+def test_a_change_in_the_sandbox_of_another_actor_keeps_the_content() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", write_tool()),
+            event(2, "b", "date > tool.py"),
+            event(3, "a", RUN_TOOL),
+        )
+    )
+    assert opaque_reasons(enriched) == {}
+
+
+def test_a_delete_above_the_shared_files_makes_a_shared_content_unknown() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", write_tool("/registry/tool.py")),
+            event(2, "b", "rm -rf /"),
+            event(3, "a", "python3 /registry/tool.py"),
+        )
+    )
+    assert opaque_reasons(enriched) == {"3": ["exec:/registry/tool.py"]}
+
+
+def test_a_change_that_the_environment_recorded_makes_the_content_unknown() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", write_tool()),
+            event(2, "a", None),
+            event(3, "a", RUN_TOOL),
+            footprints=(recorded_write(2, "file://a/workspace/tool.py"),),
+        )
+    )
+    assert opaque_reasons(enriched) == {"3": ["exec:/workspace/tool.py"]}
+
+
+@pytest.mark.parametrize(
+    "recorded",
+    [
+        pytest.param(recorded_write(1, "file://a/workspace/tool.py"), id="the-write-itself"),
+        pytest.param(recorded_write(2, "file://b/workspace/tool.py"), id="file-of-another-actor"),
+        pytest.param(recorded_write(2, "file://a/workspace/other.py"), id="another-file"),
+        pytest.param(recorded_write(4, "file://a/workspace/tool.py"), id="after-the-run"),
+    ],
+)
+def test_a_recorded_change_that_does_not_come_between_keeps_the_content(
+    recorded: Footprint,
+) -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", write_tool()),
+            event(2, "a", None),
+            event(3, "a", RUN_TOOL),
+            event(4, "a", None),
+            footprints=(recorded,),
+        )
+    )
+    assert opaque_reasons(enriched) == {}
+    assert reads_a("3") in inferred(enriched)
+
+
+def test_an_opaque_event_between_write_and_run_keeps_the_effects_and_the_run_opaque() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", write_tool()),
+            event(2, "a", "frobnicate"),
+            event(3, "a", RUN_TOOL),
+        )
+    )
+    assert opaque_reasons(enriched) == {
+        "2": ["unknown-command:frobnicate"],
+        "3": [TOOL_MAY_HAVE_CHANGED],
+    }
+    assert reads_a("3") in inferred(enriched)
+
+
+def test_an_opaque_event_in_front_of_the_write_is_no_doubt() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", "frobnicate"),
+            event(2, "a", write_tool()),
+            event(3, "a", RUN_TOOL),
+        )
+    )
+    assert opaque_reasons(enriched) == {"1": ["unknown-command:frobnicate"]}
+
+
+def test_an_event_without_a_command_is_no_doubt() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(event(1, "a", write_tool()), event(2, "a", None), event(3, "a", RUN_TOOL))
+    )
+    assert opaque_reasons(enriched) == {}
+
+
+def test_an_opaque_event_of_another_actor_cannot_reach_a_private_file() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", write_tool()),
+            event(2, "b", "frobnicate"),
+            event(3, "a", RUN_TOOL),
+        )
+    )
+    assert opaque_reasons(enriched) == {"2": ["unknown-command:frobnicate"]}
+
+
+def test_an_opaque_event_of_any_actor_can_reach_a_shared_file() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", write_tool("/registry/tool.py")),
+            event(2, "b", "frobnicate"),
+            event(3, "a", "python3 /registry/tool.py"),
+        )
+    )
+    assert opaque_reasons(enriched) == {
+        "2": ["unknown-command:frobnicate"],
+        "3": ["script-may-have-changed:/registry/tool.py"],
+    }
+    assert reads_a("3") in inferred(enriched)
+
+
+def test_an_opaque_statement_after_the_write_in_its_event_is_a_doubt_for_later_events() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(event(1, "a", write_tool() + "\nfrobnicate"), event(2, "a", RUN_TOOL))
+    )
+    assert opaque_reasons(enriched) == {
+        "1": ["unknown-command:frobnicate"],
+        "2": [TOOL_MAY_HAVE_CHANGED],
+    }
+
+
+def test_an_opaque_statement_in_front_of_the_write_in_its_event_is_no_doubt() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(event(1, "a", "frobnicate\n" + write_tool()), event(2, "a", RUN_TOOL))
+    )
+    assert opaque_reasons(enriched) == {"1": ["unknown-command:frobnicate"]}
+
+
+def test_a_run_that_is_in_doubt_is_an_opaque_event_for_the_files_after_it() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", write_tool() + "\n" + write_tool("next.py")),
+            event(2, "a", "frobnicate"),
+            event(3, "a", write_tool("next.py")),
+            event(4, "a", RUN_TOOL),
+            event(5, "a", "python3 next.py"),
+        )
+    )
+    assert opaque_reasons(enriched) == {
+        "2": ["unknown-command:frobnicate"],
+        "4": [TOOL_MAY_HAVE_CHANGED],
+        "5": ["script-may-have-changed:/workspace/next.py"],
+    }
+
+
+def test_a_new_write_of_the_file_ends_the_doubt() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", write_tool()),
+            event(2, "a", "frobnicate"),
+            event(3, "a", write_tool()),
+            event(4, "a", RUN_TOOL),
+        )
+    )
+    assert opaque_reasons(enriched) == {"2": ["unknown-command:frobnicate"]}
+
+
+def test_a_content_that_runs_itself_is_followed_up_to_the_limit() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(event(1, "a", "echo 'bash loop.sh' > loop.sh"), event(2, "a", "bash loop.sh"))
+    )
+    assert opaque_reasons(enriched) == {"2": ["nesting-limit"]}
+
+
+def test_a_known_content_takes_the_place_of_the_profile_of_a_program_that_the_run_wrote() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", "echo 'open(\"x.txt\")' > tool/build.py"), event(2, "a", RUN_BUILD)
+        ),
+        PROFILES,
+    )
+    assert declared(enriched, "2") == set()
+    assert opaque_reasons(enriched) == {}
+    assert ("2", "file://a/workspace/x.txt", "read", "private") in inferred(enriched)
+
+
+WRITE_BUILD_RUN = "echo 'rm -f old.txt' > s.sh; python3 tool/build.py; bash s.sh"
+
+
+def test_a_program_that_its_profile_explains_is_no_doubt() -> None:
+    enriched = infer_shell_footprints(make_bundle(event(1, "a", WRITE_BUILD_RUN)), PROFILES)
+    assert opaque_reasons(enriched) == {}
+    assert ("1", "file://a/workspace/old.txt", "delete", "private") in inferred(enriched)
+
+
+def test_a_program_without_a_profile_is_a_doubt() -> None:
+    enriched = infer_shell_footprints(make_bundle(event(1, "a", WRITE_BUILD_RUN)))
+    assert opaque_reasons(enriched) == {
+        "1": ["exec:/workspace/tool/build.py", "script-may-have-changed:/workspace/s.sh"]
+    }
+
+
+def test_a_program_that_its_profile_does_not_explain_in_full_is_a_doubt() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(event(1, "a", "echo '[]' > tool/jobs.json; " + WRITE_BUILD_RUN)), PROFILES
+    )
+    assert opaque_reasons(enriched) == {
+        "1": [
+            "exec-depends-on-changed:/workspace/tool/jobs.json",
+            "script-may-have-changed:/workspace/s.sh",
+        ]
+    }
+
+
+# The profile `build` declares a write of `tool/out/*.bin`.
+WRITE_JOB = "echo 'rm -f old.txt' > tool/out/job.bin"
+RUN_JOB = "bash tool/out/job.bin"
+
+
+def test_a_declared_change_in_a_later_event_makes_the_content_unknown() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(event(1, "a", WRITE_JOB), event(2, "a", RUN_BUILD), event(3, "a", RUN_JOB)),
+        PROFILES,
+    )
+    assert opaque_reasons(enriched) == {"3": ["exec:/workspace/tool/out/job.bin"]}
+
+
+def test_a_declared_change_after_the_write_in_its_event_makes_the_content_unknown() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(event(1, "a", f"{WRITE_JOB}; {RUN_BUILD}"), event(2, "a", RUN_JOB)),
+        PROFILES,
+    )
+    assert opaque_reasons(enriched) == {"2": ["exec:/workspace/tool/out/job.bin"]}
+
+
+def test_a_declared_change_in_front_of_the_write_in_its_event_keeps_the_content() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(event(1, "a", f"{RUN_BUILD}; {WRITE_JOB}"), event(2, "a", RUN_JOB)),
+        PROFILES,
+    )
+    assert opaque_reasons(enriched) == {}
+    assert ("2", "file://a/workspace/old.txt", "delete", "private") in inferred(enriched)
+
+
+def test_a_declared_change_between_write_and_run_in_one_event_is_a_doubt() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(event(1, "a", f"{WRITE_JOB}; {RUN_BUILD}; {RUN_JOB}")), PROFILES
+    )
+    assert opaque_reasons(enriched) == {
+        "1": ["script-may-have-changed:/workspace/tool/out/job.bin"]
+    }
+
+
+def test_no_footprint_and_no_annotation_holds_a_content() -> None:
+    marker = "text_that_only_the_content_holds"
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", write_tool(code=f"# {marker}\n{READS_A}")),
+            event(2, "a", "frobnicate"),
+            event(3, "a", RUN_TOOL),
+        )
+    )
+    records = [*enriched.footprints, *enriched.annotations]
+    assert reads_a("3") in inferred(enriched)
+    assert not [record for record in records if marker in record.model_dump_json()]
