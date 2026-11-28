@@ -44,6 +44,11 @@ Soundness rests on these rules:
    `sys.path_importer_cache` adds the reason: they hold the modules and the objects that
    load them, so they give a way to every call.
 
+A module in `_PURE_MODULES` is taken to have no file, process or network effect of its own.
+The calls of these modules that have one are modelled or reported: `io.open`, `io.FileIO`,
+`io.open_code`, `argparse.FileType`, the `main` of `ast`, `base64` and `json.tool`,
+`shlex.shlex`, and the calls that read a file to show a line of it.
+
 Limit of the names: the class of a value, `type(value)` or `value.__class__`, is no reason.
 A call of it makes another object of that class. For a raw open file, an archive or a
 `subprocess.Popen`, that call has an effect that the analyser does not see.
@@ -475,14 +480,31 @@ _OPENERS: dict[str, _Opener] = {
     "zipfile.ZipFile": _Opener(_ZIP_FILE, "file", "python.zipfile.open", is_archive=True),
 }
 # qualified name -> position and keyword of the argument, rule, for calls that read the file
-# of one argument, which can be an open file.
+# of one argument, which can be an open file. `traceback.FrameSummary` and
+# `warnings.warn_explicit` read the line of a file that they show.
 _FILE_READ_CALLS: dict[str, tuple[int, str, str]] = {
+    "io.open_code": (0, "path", "python.io.open_code"),
+    "platform.architecture": (0, "executable", "python.platform.architecture"),
+    "platform.libc_ver": (0, "executable", "python.platform.libc_ver"),
     "tarfile.is_tarfile": (0, "name", "python.tarfile.is_tarfile"),
+    "traceback.FrameSummary": (0, "filename", "python.traceback.line"),
+    "warnings.warn_explicit": (2, "filename", "python.warnings.line"),
     "xml.etree.ElementTree.ElementTree": (1, "file", "python.xml.parse"),
     "xml.etree.ElementTree.iterparse": (0, "source", "python.xml.parse"),
     "xml.etree.ElementTree.parse": (0, "source", "python.xml.parse"),
     "zipfile.is_zipfile": (0, "filename", "python.zipfile.is_zipfile"),
 }
+# Calls that open a file which the command line names: the `main` of a standard module, and
+# `argparse.FileType`, whose file is opened when the arguments are parsed.
+_COMMAND_LINE_FILE_CALLS = frozenset(
+    {"argparse.FileType", "ast.main", "base64.main", "json.tool.main"}
+)
+# With this argument, an `argparse.ArgumentParser` reads the files that the command line names.
+_ARGUMENT_FILES_NAME = "fromfile_prefix_chars"
+# Calls of the modules without effects that have an effect and no model. A `shlex.shlex` reads
+# the files that its input names. `sys.__interactivehook__` reads the history file of the
+# interactive interpreter and writes it when the run ends.
+_UNMODELLED_CALLS = frozenset({"shlex.shlex", "sys.__interactivehook__"})
 # Calls that make a file or a directory with a name that the source does not give.
 _TEMPORARY_CALLS = frozenset(
     {
@@ -1386,6 +1408,13 @@ class _Analyser:
                 only_read.add(id(node.value))
             if isinstance(node, ast.Expr):
                 self._unused_results.add(id(node.value))
+            is_argument = isinstance(node, ast.keyword) and node.arg == _ARGUMENT_FILES_NAME
+            if is_argument or (
+                isinstance(node, ast.Attribute)
+                and node.attr == _ARGUMENT_FILES_NAME
+                and not isinstance(node.ctx, ast.Load)
+            ):
+                self._add_opaque(OPAQUE_DYNAMIC_PATH)
         for call in calls:
             qualified = self._qualified_name(call.func)
             if qualified in _PROCESS_CALLS:
@@ -1485,6 +1514,8 @@ class _Analyser:
             or qualified in _DYNAMIC_EXEC_CALLS
             or qualified in _REFLECTION_CALLS
             or qualified in _CHANGE_DIRECTORY_CALLS
+            or qualified in _COMMAND_LINE_FILE_CALLS
+            or qualified in _FILE_READ_CALLS
             or qualified in _OPEN_CALLS
             or qualified in _ONE_PATH_CALLS
             or qualified in _TWO_PATH_CALLS
@@ -1851,7 +1882,7 @@ class _Analyser:
         elif qualified in _FILE_READ_CALLS:
             index, name, rule = _FILE_READ_CALLS[qualified]
             self._file_call(call, index, name, Effect.READ, rule)
-        elif qualified in _TEMPORARY_CALLS:
+        elif qualified in _TEMPORARY_CALLS or qualified in _COMMAND_LINE_FILE_CALLS:
             self._add_opaque(OPAQUE_DYNAMIC_PATH)
         elif qualified in _CHANGE_DIRECTORY_CALLS:
             self._changes_directory = True
@@ -1889,7 +1920,7 @@ class _Analyser:
         """True for a name of a known module that can have an effect and has no model."""
         root = qualified.partition(".")[0]
         if root in _PURE_MODULES:
-            return _reaches_other_module(qualified)
+            return qualified in _UNMODELLED_CALLS or _reaches_other_module(qualified)
         return root in _MODELLED_MODULES and not self._is_pure(qualified)
 
     def _is_pure(self, qualified: str) -> bool:

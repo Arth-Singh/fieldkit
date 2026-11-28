@@ -2400,7 +2400,7 @@ PYTHON_OBJECT_CASES: list[Row] = [
 
 
 # Python source that reaches a function with an effect by a way around the names of the
-# source.
+# source, and the calls with an effect of the modules that have no effect otherwise.
 PYTHON_NAME_CASES: list[Row] = [
     (
         "classes-around-a-class",
@@ -2606,6 +2606,93 @@ PYTHON_NAME_CASES: list[Row] = [
             "python:indirect-call:typing.evaluate_forward_ref",
             "python:indirect-call:typing.get_type_hints",
         ],
+    ),
+    (
+        "calls-that-open-a-file-of-the-command-line-as-values",
+        "import ast, base64, json.tool\ncalls = [ast.main, base64.main, json.tool.main]",
+        "",
+        [
+            "python:indirect-call:ast.main",
+            "python:indirect-call:base64.main",
+            "python:indirect-call:json.tool.main",
+        ],
+    ),
+    (
+        "file-that-the-command-line-names",
+        "import argparse\np = argparse.ArgumentParser()\n"
+        "p.add_argument('out', type=argparse.FileType('w'))\np.parse_args()",
+        "",
+        ["python:dynamic-path"],
+    ),
+    (
+        "file-type-that-is-called",
+        "import argparse\nargparse.FileType('w')('/a')",
+        "",
+        ["python:dynamic-path"],
+    ),
+    (
+        "file-type-as-a-value",
+        "import argparse\nkinds = {'file': argparse.FileType}",
+        "",
+        ["python:indirect-call:argparse.FileType"],
+    ),
+    (
+        "files-of-arguments",
+        "import argparse\nargparse.ArgumentParser(fromfile_prefix_chars='@').parse_args()",
+        "",
+        ["python:dynamic-path"],
+    ),
+    (
+        "files-of-arguments-as-an-attribute",
+        "import argparse\np = argparse.ArgumentParser()\np.fromfile_prefix_chars = '@'",
+        "",
+        ["python:dynamic-path"],
+    ),
+    (
+        "argument-parser-without-files",
+        "import argparse\np = argparse.ArgumentParser(description='d')\n"
+        "p.add_argument('--n', type=int)\nprint(p.parse_args().n, p.fromfile_prefix_chars)",
+        "",
+        [],
+    ),
+    (
+        "main-of-a-standard-module",
+        "import json.tool\njson.tool.main()",
+        "",
+        ["python:dynamic-path"],
+    ),
+    ("open-code", "import io\nio.open_code('/a.py')", "R /a.py", []),
+    (
+        "open-code-as-a-value",
+        "import io\nlist(map(io.open_code, names))",
+        "",
+        ["python:indirect-call:io.open_code"],
+    ),
+    (
+        "line-of-a-file-that-is-shown",
+        "import traceback, warnings\ntraceback.FrameSummary('/a.py', 1, 'f')\n"
+        "warnings.warn_explicit('m', UserWarning, '/b.py', 1)\nwarnings.warn('m')",
+        "R /a.py, R /b.py",
+        [],
+    ),
+    (
+        "program-file-that-platform-reads",
+        "import platform\nplatform.libc_ver('/bin/x')\nplatform.architecture('/bin/y')\n"
+        "platform.architecture()\nplatform.system()",
+        "R /bin/x, R /bin/y",
+        [],
+    ),
+    (
+        "lexer-that-reads-the-files-of-its-input",
+        "import shlex\nlexer = shlex.shlex(text)\nprint(shlex.split('a b'), shlex.quote('c'))",
+        "",
+        ["python:unmodelled-call:shlex.shlex"],
+    ),
+    (
+        "history-file-of-the-interpreter",
+        "import sys\nsys.__interactivehook__()",
+        "",
+        ["python:unmodelled-call:sys.__interactivehook__"],
     ),
 ]
 
