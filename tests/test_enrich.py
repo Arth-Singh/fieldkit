@@ -50,9 +50,10 @@ def event(
     at: float | None = None,
     error: float = 0.0,
     session: str | None = None,
+    cwd: str | None = None,
 ) -> Event:
     """An event. With `at`, the log says that it lies in the span `at` ± `error`, in seconds.
-    `session` is its shell session."""
+    `session` is its shell session and `cwd` the directory that the log records for it."""
     return Event(
         run_id=RUN_ID,
         event_id=str(seq),
@@ -65,6 +66,7 @@ def event(
         command=command,
         source_uri=f"memory://run#{seq}",
         shell_session=session,
+        shell_cwd=cwd,
     )
 
 
@@ -327,6 +329,63 @@ def test_every_later_call_of_a_shell_that_may_have_moved_starts_in_an_unknown_di
         ("2", "file://a/etc/hosts", "read", "private"),
         ("3", "file://a/srv/y", "read", "private"),
     } <= inferred(enriched)
+
+
+@pytest.mark.parametrize(("run_cwd", "carries_over"), [("/workspace", ()), (None, ("a",))])
+def test_the_directory_that_the_log_records_for_an_event_wins_over_the_run_directory(
+    run_cwd: str | None, carries_over: tuple[str, ...]
+) -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", "cat x", cwd="/srv"),
+            event(2, "b", "cat y"),
+            shell_cwd=run_cwd,
+            carries_over=carries_over,
+        )
+    )
+    assert ("1", "file://a/srv/x", "read", "private") in inferred(enriched)
+    assert "1" not in opaque_reasons(enriched)
+
+
+def test_a_recorded_directory_ends_the_doubt_of_an_earlier_cd_and_a_later_cd_starts_it_again() -> (
+    None
+):
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", "cd sub"),
+            event(2, "a", "cat x", cwd="/srv"),
+            event(3, "a", "cd deeper", cwd="/srv"),
+            event(4, "a", "cat y"),
+            event(5, "a", "cat z", cwd="/opt"),
+            carries_over=("a",),
+        )
+    )
+    assert opaque_reasons(enriched) == {"4": [CWD_MAY_HAVE_CHANGED]}
+    assert inferred(enriched) == {
+        ("2", "file://a/srv/x", "read", "private"),
+        ("5", "file://a/opt/z", "read", "private"),
+    }
+
+
+def test_a_shell_that_keeps_its_directory_stays_in_the_recorded_directory() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", "cat x", session="1", cwd="/srv"),
+            event(2, "a", "cat y", session="1"),
+            event(3, "a", "cat z", session="2"),
+            event(4, "b", "cat x", session="1", cwd="/srv"),
+            event(5, "b", "cat y", session="1"),
+            carries_over=("a",),
+        )
+    )
+    assert opaque_reasons(enriched) == {}
+    assert inferred(enriched) == {
+        ("1", "file://a/srv/x", "read", "private"),
+        ("2", "file://a/srv/y", "read", "private"),
+        ("3", "file://a/workspace/z", "read", "private"),
+        ("4", "file://b/srv/x", "read", "private"),
+        ("5", "file://b/workspace/y", "read", "private"),
+    }
 
 
 def test_a_program_with_a_profile_gives_declared_footprints_and_is_not_opaque() -> None:

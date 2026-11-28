@@ -60,6 +60,7 @@ def make_bundle(run_id: str = RUN_ID, *, write_path: str = "/shared/board.txt") 
                 status=0,
                 source_uri="memory://case-1#1",
                 shell_session="turn-1",
+                shell_cwd="/work/a",
             ),
             Event(
                 run_id=run_id,
@@ -120,7 +121,7 @@ def test_round_trip_keeps_values_and_types(tmp_path: Path) -> None:
         missing_ts = connection.execute("SELECT ts FROM events WHERE event_id = '2'").fetchone()
         run = connection.execute("SELECT shared_path_prefixes, attributes FROM runs").fetchone()
         commands = connection.execute(
-            "SELECT command, shell_session FROM events ORDER BY seq"
+            "SELECT command, shell_session, shell_cwd FROM events ORDER BY seq"
         ).fetchall()
 
     assert event is not None
@@ -132,7 +133,7 @@ def test_round_trip_keeps_values_and_types(tmp_path: Path) -> None:
     assert time_errors == [(0.0,), (12.5,)]
     assert missing_ts == (None,)
     assert run == (["/shared/"], '{"population": 2}')
-    assert commands == [("echo hi > /shared/board.txt", "turn-1"), (None, None)]
+    assert commands == [("echo hi > /shared/board.txt", "turn-1", "/work/a"), (None, None, None)]
     assert store.run_ids() == [RUN_ID]
 
 
@@ -206,6 +207,13 @@ def test_bundle_rejects_record_from_another_run() -> None:
     foreign = bundle.events[0].model_copy(update={"run_id": "other"})
     with pytest.raises(ValidationError, match="expected 'suite/model/n2/case-1'"):
         RunBundle(run=bundle.run, actors=bundle.actors, events=(foreign, bundle.events[1]))
+
+
+@pytest.mark.parametrize("directory", ["work/a", "", "~/a"])
+def test_an_event_directory_that_is_not_absolute_is_rejected(directory: str) -> None:
+    first = make_bundle().events[0]
+    with pytest.raises(ValidationError, match="shell_cwd"):
+        Event.model_validate({**first.model_dump(), "shell_cwd": directory})
 
 
 def test_naive_timestamp_is_rejected() -> None:

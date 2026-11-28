@@ -126,17 +126,18 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
     the profile declares reaches the file. The contents live only during this call: no
     footprint or annotation holds one.
 
-    A command starts in `Run.shell_cwd`. Without one, the start directory is unknown, and
-    each relative path gives the reason `CWD_UNKNOWN`. When the shell of an actor keeps its
-    directory from one command to the next (`Actor.shell_cwd_carries_over`), a shell is the
-    actor with one `Event.shell_session`. Each event of a shell after one that may have
-    changed the directory (see `ShellAnalysis.changes_directory`) starts in an unknown
-    directory: a relative path in it gives the reason `CWD_MAY_HAVE_CHANGED`. The new
-    directory is never guessed, also when the command named it. This has two limits of
-    precision. A shell that may have moved stays in an unknown directory until its session
-    ends, also after a command that names an absolute directory (it can fail). And each
-    session starts in `Run.shell_cwd`: a directory that the log names for a session or a
-    call, such as the one in the `init` record of Claude Code, is not read.
+    A command starts in its `Event.shell_cwd`, the directory that the log records for it.
+    Without one, it starts in `Run.shell_cwd`. Without either, the start directory is
+    unknown, and each relative path gives the reason `CWD_UNKNOWN`. When the shell of an
+    actor keeps its directory from one command to the next (`Actor.shell_cwd_carries_over`),
+    a shell is the actor with one `Event.shell_session`. Each event of a shell after one that
+    may have changed the directory (see `ShellAnalysis.changes_directory`) starts in an
+    unknown directory: a relative path in it gives the reason `CWD_MAY_HAVE_CHANGED`. The
+    new directory is never guessed, also when the command named it. The shell stays in an
+    unknown directory, also after a command that names an absolute directory (it can fail),
+    until an event of the shell has an `Event.shell_cwd`. That event starts in its recorded
+    directory. When it does not change the directory either, the later events of the shell
+    without a recorded directory start there too, until the next event that may change it.
 
     The walk takes `seq` as the order of the events. `seq` is exact between the events of
     one actor. Between two actors only the time spans say which event came first (see
@@ -161,8 +162,10 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
     """
     run = bundle.run
     carries_over = {actor.actor_id for actor in bundle.actors if actor.shell_cwd_carries_over}
-    # The shells, as (actor, session), that may have left the directory they started in.
-    moved: set[tuple[str, str | None]] = set()
+    # Where the next command of a shell, as (actor, session), that keeps its directory starts,
+    # as a directory and the reason when it is unknown, once an earlier event of the shell
+    # decided it: it may have moved, or the log recorded its directory.
+    next_start: dict[tuple[str, str | None], tuple[str, str | None]] = {}
     footprints: list[Footprint] = []
     # `seq` of an event -> its opaque reasons.
     opaque: dict[int, list[str]] = {}
@@ -188,8 +191,10 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
         contents.advance(event.seq)
         namespaces = _reachable_namespaces(event.actor_id)
         shell = (event.actor_id, event.shell_session)
-        if shell in moved:
-            cwd, cwd_reason = _UNKNOWN_DIRECTORY, CWD_MAY_HAVE_CHANGED
+        if event.shell_cwd is not None:
+            cwd, cwd_reason = event.shell_cwd, None
+        elif shell in next_start:
+            cwd, cwd_reason = next_start[shell]
         elif run.shell_cwd is None:
             cwd, cwd_reason = _UNKNOWN_DIRECTORY, CWD_UNKNOWN
         else:
@@ -202,8 +207,11 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
             files=contents.known(namespaces),
             changed=contents.doubted(namespaces),
         )
-        if event.actor_id in carries_over and analysis.changes_directory:
-            moved.add(shell)
+        if event.actor_id in carries_over:
+            if analysis.changes_directory:
+                next_start[shell] = _UNKNOWN_DIRECTORY, CWD_MAY_HAVE_CHANGED
+            elif event.shell_cwd is not None:
+                next_start[shell] = event.shell_cwd, None
         for path in analysis.given_runs:
             resource, _ = file_resource(path, event.actor_id, run.shared_path_prefixes)
             known_runs.append(_KnownRun(event.seq, path, resource, contents.written_at(resource)))

@@ -141,6 +141,9 @@ class Event(Record):
     of the actor has a session, all of them ran in one shell. An actor gives either each of
     its events with a command a session, or none of them.
 
+    `shell_cwd` is the directory the shell was in when the event began, as the log records
+    it: an absolute path, or None when the log does not record one for the event.
+
     Time. The event lies somewhere in the span from `ts - ts_error_s` to
     `ts + ts_error_s`. The analyses that order the events of different actors use these
     spans: two events whose spans meet have no settled order. An adapter must make the
@@ -164,6 +167,7 @@ class Event(Record):
     status: int | None = None
     source_uri: str
     shell_session: str | None = None
+    shell_cwd: str | None = Field(default=None, pattern="^/")
 
 
 # Key in `Footprint.detail` that names the unit of demand a consuming request is for.
@@ -386,6 +390,7 @@ TABLES: tuple[TableSpec, ...] = (
                 pa.field("status", pa.int32()),
                 pa.field("source_uri", pa.string(), nullable=False),
                 pa.field("shell_session", pa.string()),
+                pa.field("shell_cwd", pa.string()),
             ]
         ),
         json_columns=("arguments", "result"),
