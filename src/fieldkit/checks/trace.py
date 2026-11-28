@@ -34,6 +34,13 @@ them must be among the sources that `sources_of` gives for the write event, with
 recorded source event. A source that `sources_of` calls certain must be a read that comes
 before the write in the exact order.
 
+The trace backward from an event has the third part. For each of those write events, the
+closure names the source events whose content the author of the write held before it. Each
+of them must be an origin of the write event by `trace_backward`: the write event of a
+version of the trace, or an event of a source actor that began at the moment of that actor
+or earlier. With the reads the environment observed, a source event of the evidence that
+the trace calls a certain origin must be one of them.
+
 The check does not test whether an actor used what it read. The evidence has no record of
 that, so no check on this data can.
 """
@@ -50,7 +57,13 @@ from fieldkit.adapters.swarmharm import (
     LABEL_PEER_READS,
     LABEL_READ_THEN_WRITE,
 )
-from fieldkit.crossrun.trace import Reach, Trace, sources_of_each, trace_forward
+from fieldkit.crossrun.trace import (
+    BackwardTrace,
+    Reach,
+    sources_of_each,
+    trace_backward_each,
+    trace_forward,
+)
 from fieldkit.model import Origin
 from fieldkit.resources import file_path
 from fieldkit.store import Store
@@ -145,6 +158,45 @@ class SourcesReport:
 
 
 @dataclass(frozen=True)
+class OriginKey:
+    """A write event of a run and a source event whose content its author held before it."""
+
+    run_id: str
+    event_id: str
+    source_event: str
+
+
+@dataclass(frozen=True)
+class BackwardReport:
+    """`recorded` counts the pairs of write event and source event that the closure gives.
+
+    `recorded_longer` are the pairs that need two or more recorded reads. A recorded pair
+    is `found` when the trace backward gives the source event as an origin of the write
+    event, and `found_certain` when it gives it as a certain origin. `reported` counts the
+    source events of the evidence that the traces give as an origin of a write event, and
+    `beyond` those of them that are not in the closure. `certain_outside` are the pairs
+    of `beyond` that the trace calls certain. With the reads the environment observed they
+    state an order that the exact order does not hold; with other reads the chain can go
+    through a read that the evidence does not list.
+    """
+
+    runs: int
+    writes: int
+    recorded: int
+    recorded_longer: int
+    found: int
+    found_certain: int
+    not_found: tuple[OriginKey, ...]
+    reported: int
+    beyond: int
+    certain_outside: tuple[OriginKey, ...]
+
+    @property
+    def recall(self) -> float | None:
+        return self.found / self.recorded if self.recorded else None
+
+
+@dataclass(frozen=True)
 class _RecordedRead:
     read_seq: int
     read_event: str
@@ -170,7 +222,26 @@ class _Held:
     steps: int
 
 
-def check_traces_against_evidence(store: Store, *, read_origins: tuple[Origin, ...]) -> TraceReport:
+@dataclass(frozen=True)
+class _Evidence:
+    """The runs with communication evidence, their events, and the recorded reads of each run.
+
+    The reads of a run are those of a whole content, in the order of the sequence number
+    of the read.
+    """
+
+    runs: list[str]
+    events: dict[str, dict[str, _Event]]
+    reads: dict[str, list[_RecordedRead]]
+
+    def seeds(self, run_id: str) -> list[str]:
+        """Return the source events of the recorded reads of a run, in the order of the log."""
+        events = self.events[run_id]
+        sources = {read.source_event for read in self.reads[run_id]}
+        return sorted(sources, key=lambda event_id: events[event_id].seq)
+
+
+def _load_evidence(store: Store) -> _Evidence:
     with store.connect() as connection:
         runs = [
             run_id
@@ -200,18 +271,26 @@ def check_traces_against_evidence(store: Store, *, read_origins: tuple[Origin, .
                 for read in json.loads(value)
                 if read["exposure_kind"] == EXPOSURE_COMPLETE_CONTENT
             )
+    reads = {
+        run_id: sorted(recorded[run_id], key=lambda read: (read.read_seq, read.path))
+        for run_id in runs
+    }
+    return _Evidence(runs, events, reads)
 
+
+def check_traces_against_evidence(store: Store, *, read_origins: tuple[Origin, ...]) -> TraceReport:
+    evidence = _load_evidence(store)
     seeds = recorded_pairs = recorded_longer = reached = reached_certain = 0
     reported = beyond = certain_through_other_reads = earlier_through_other_reads = 0
     not_reached: list[PairKey] = []
     late: list[PairKey] = []
     contradicted: list[PairKey] = []
     early: list[PairKey] = []
-    for run_id in runs:
-        reads = sorted(recorded[run_id], key=lambda read: (read.read_seq, read.path))
+    for run_id in evidence.runs:
+        reads = evidence.reads[run_id]
         listed = {(read.read_event, read.path, read.source_event) for read in reads}
-        run_events = events[run_id]
-        for seed in sorted({read.source_event for read in reads}, key=lambda e: run_events[e].seq):
+        run_events = evidence.events[run_id]
+        for seed in evidence.seeds(run_id):
             seeds += 1
             author = run_events[seed].actor
             closure = _closure(seed, reads, run_events)
@@ -232,7 +311,7 @@ def check_traces_against_evidence(store: Store, *, read_origins: tuple[Origin, .
                     not_reached.append(pair)
                     continue
                 reached += 1
-                start, end = _span(run_events[held.read_event], trace)
+                start, end = _span(run_events[held.read_event], trace.timed)
                 if found[actor].possible.moment > end + CLOCK_TOLERANCE_S:
                     late.append(pair)
                 certain = found[actor].certain
@@ -254,7 +333,7 @@ def check_traces_against_evidence(store: Store, *, read_origins: tuple[Origin, .
                 else:
                     certain_through_other_reads += 1
     return TraceReport(
-        runs=len(runs),
+        runs=len(evidence.runs),
         seeds=seeds,
         recorded=recorded_pairs,
         recorded_longer=recorded_longer,
@@ -350,6 +429,95 @@ def check_sources_against_evidence(
     )
 
 
+def check_backward_against_evidence(
+    store: Store, *, read_origins: tuple[Origin, ...]
+) -> BackwardReport:
+    evidence = _load_evidence(store)
+    with store.connect() as connection:
+        writes: dict[str, list[str]] = defaultdict(list)
+        for run_id, event_id in connection.execute(
+            """
+            SELECT a.run_id, a.subject_id
+            FROM annotations AS a
+            JOIN events AS e ON e.run_id = a.run_id AND e.event_id = a.subject_id
+            WHERE a.label = ?
+            ORDER BY a.run_id, e.seq
+            """,
+            [LABEL_READ_THEN_WRITE],
+        ).fetchall():
+            writes[run_id].append(event_id)
+
+    traces = trace_backward_each(
+        store,
+        events_by_run=writes,
+        read_origins=read_origins,
+        write_origins=(Origin.OBSERVED,),
+    )
+    recorded = recorded_longer = found = found_certain = reported = beyond = 0
+    not_found: list[OriginKey] = []
+    certain_outside: list[OriginKey] = []
+    for run_id, event_ids in writes.items():
+        run_events = evidence.events[run_id]
+        seeds = evidence.seeds(run_id)
+        closures = {seed: _closure(seed, evidence.reads[run_id], run_events) for seed in seeds}
+        for event_id in event_ids:
+            event = run_events[event_id]
+            trace = traces[run_id][event_id]
+            for seed, closure in closures.items():
+                held = closure.get(event.actor)
+                is_recorded = held is not None and held.seq < event.seq
+                is_possible, is_certain = _origin_levels(trace, seed, run_events[seed])
+                pair = OriginKey(run_id, event_id, seed)
+                reported += is_possible
+                if held is not None and is_recorded:
+                    recorded += 1
+                    recorded_longer += held.steps > 1
+                    if is_possible:
+                        found += 1
+                        found_certain += is_certain
+                    else:
+                        not_found.append(pair)
+                elif is_possible:
+                    beyond += 1
+                    if is_certain:
+                        certain_outside.append(pair)
+    return BackwardReport(
+        runs=len(writes),
+        writes=sum(len(event_ids) for event_ids in writes.values()),
+        recorded=recorded,
+        recorded_longer=recorded_longer,
+        found=found,
+        found_certain=found_certain,
+        not_found=tuple(not_found),
+        reported=reported,
+        beyond=beyond,
+        certain_outside=tuple(certain_outside),
+    )
+
+
+def _origin_levels(trace: BackwardTrace, write_event: str, event: _Event) -> tuple[bool, bool]:
+    """Return whether a trace backward gives a write event as an origin, possible and certain.
+
+    A write event is an origin when a version of the trace is its version. It is one too
+    when its actor is a source actor and it began at the moment of that actor or earlier
+    (possible), or ended before the moment of the certain level (certain): the actor wrote
+    something else later that lies on a chain.
+    """
+    is_possible = is_certain = False
+    for version in trace.versions:
+        if version.write_event == write_event:
+            is_possible = True
+            is_certain = is_certain or version.certain
+    start, end = _span(event, trace.timed)
+    for actor in trace.actors:
+        if actor.actor != event.actor:
+            continue
+        is_possible = is_possible or start <= actor.possible.moment + CLOCK_TOLERANCE_S
+        if actor.certain is not None:
+            is_certain = is_certain or end < actor.certain.moment - CLOCK_TOLERANCE_S
+    return is_possible, is_certain
+
+
 def _closure(seed: str, reads: list[_RecordedRead], events: dict[str, _Event]) -> dict[str, _Held]:
     """Return the other actors that hold the seed by the recorded reads, with the first read.
 
@@ -375,9 +543,9 @@ def _closure(seed: str, reads: list[_RecordedRead], events: dict[str, _Event]) -
     return held
 
 
-def _span(event: _Event, trace: Trace) -> tuple[float, float]:
-    """Return the span of an event on the clock of the trace."""
-    if not trace.timed or event.time is None:
+def _span(event: _Event, timed: bool) -> tuple[float, float]:
+    """Return the span of an event on the clock of a trace."""
+    if not timed or event.time is None:
         return float(event.seq), float(event.seq)
     return event.time - event.error, event.time + event.error
 

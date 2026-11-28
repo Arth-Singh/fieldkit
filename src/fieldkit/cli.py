@@ -17,6 +17,7 @@ from fieldkit.checks.flow import ReadKey, check_transfers_against_evidence
 from fieldkit.checks.hub_reads import check_hub_reads
 from fieldkit.checks.rules import check_rules_against_replay
 from fieldkit.checks.trace import (
+    check_backward_against_evidence,
     check_sources_against_evidence,
     check_traces_against_evidence,
 )
@@ -533,6 +534,28 @@ def check_trace_command(
                 typer.echo(
                     f"{label} {key.run_id} write event {key.event_id}"
                     f" read event {key.read_event} {key.path}"
+                )
+        origins_back = check_backward_against_evidence(target, read_origins=origins)
+        typer.echo("  trace backward from those write events")
+        typer.echo(f"  recorded pairs of write and source event  {origins_back.recorded}")
+        typer.echo(f"    through two or more reads         {origins_back.recorded_longer}")
+        typer.echo(
+            f"    found as an origin                {origins_back.found}"
+            f"{_share(origins_back.recall)}"
+        )
+        typer.echo(f"      called certain                  {origins_back.found_certain}")
+        typer.echo(f"    not found                         {len(origins_back.not_found)}")
+        typer.echo(f"  source events reported as an origin {origins_back.reported}")
+        typer.echo(f"    not in the evidence               {origins_back.beyond}")
+        typer.echo(f"      called certain                  {len(origins_back.certain_outside)}")
+        for label, origin_keys in (
+            ("ORIGIN NOT FOUND", origins_back.not_found),
+            ("CERTAIN OUTSIDE", origins_back.certain_outside),
+        ):
+            for origin in origin_keys[:show]:
+                typer.echo(
+                    f"{label} {origin.run_id} write event {origin.event_id}"
+                    f" source event {origin.source_event}"
                 )
 
 

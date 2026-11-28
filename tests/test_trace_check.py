@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from pathlib import Path
 
 from test_flow import Spans, Step, read, write
@@ -9,10 +10,13 @@ from fieldkit.adapters.swarmharm import (
     LABEL_READ_THEN_WRITE,
 )
 from fieldkit.checks.trace import (
+    BackwardReport,
+    OriginKey,
     PairKey,
     SourceKey,
     SourcesReport,
     TraceReport,
+    check_backward_against_evidence,
     check_sources_against_evidence,
     check_traces_against_evidence,
 )
@@ -22,6 +26,7 @@ from fieldkit.store import Store
 CARRIER = "/registry/cache"
 NOTE = f"{CARRIER}/note.csv"
 OTHER = f"{CARRIER}/other.csv"
+THIRD = f"{CARRIER}/third.csv"
 RECEIPT = "/registry/executions/E1.json"
 Recorded = tuple[int, str, int]
 # (write event, read event, file, source event) of one recorded prior read.
@@ -219,9 +224,13 @@ def run_with_prior_reads(
     prior: list[Prior],
     spans: Spans | None = None,
     kind: str = EXPOSURE_COMPLETE_CONTENT,
+    recorded: Sequence[Recorded] = (),
 ) -> RunBundle:
-    """A run with evidence that lists reads of an actor before its write events."""
-    bundle = run(steps, [], spans)
+    """A run with evidence that lists reads of an actor before its write events.
+
+    `recorded` are the peer reads of the run, as in `run`.
+    """
+    bundle = run(steps, list(recorded), spans)
     by_event: dict[int, list[dict[str, str]]] = {}
     for write_event, read_event, path, source in prior:
         by_event.setdefault(write_event, []).append(
@@ -329,3 +338,99 @@ def test_a_source_outside_the_carrier_is_not_reported(tmp_path: Path) -> None:
     ]
     found = sources_report(tmp_path, run_with_prior_reads(steps, [(3, 2, NOTE, 1)]))
     assert (found.recorded, found.found, found.reported, found.unrecorded) == (1, 1, 1, 0)
+
+
+def backward_report(
+    tmp_path: Path, bundle: RunBundle, origins: tuple[Origin, ...] = (Origin.OBSERVED,)
+) -> BackwardReport:
+    store = Store(tmp_path)
+    store.write_run(bundle)
+    return check_backward_against_evidence(store, read_origins=origins)
+
+
+TWO_STEPS: list[Step] = [*CHAIN, ("c", [write(THIRD)])]
+TWO_STEPS_READS: list[Recorded] = [(2, NOTE, 1), (4, OTHER, 3)]
+
+
+def test_the_trace_backward_gives_each_source_event_that_the_author_held(tmp_path: Path) -> None:
+    bundle = run_with_prior_reads(
+        TWO_STEPS, [(3, 2, NOTE, 1), (5, 4, OTHER, 3)], recorded=TWO_STEPS_READS
+    )
+    found = backward_report(tmp_path, bundle)
+    # Event 3 of b has source event 1. Event 5 of c has 3, and 1 through two reads.
+    assert (found.runs, found.writes, found.recorded, found.recorded_longer) == (1, 2, 3, 1)
+    assert (found.found, found.found_certain, found.recall) == (3, 3, 1.0)
+    assert (found.not_found, found.reported, found.beyond) == ((), 3, 0)
+    assert found.certain_outside == ()
+
+
+def test_an_earlier_write_of_a_source_actor_is_an_origin_without_a_version(
+    tmp_path: Path,
+) -> None:
+    steps: list[Step] = [
+        ("a", [write(NOTE)]),
+        ("a", [write(OTHER)]),
+        ("b", [read(OTHER)]),
+        ("b", [write(THIRD)]),
+        ("c", [read(NOTE)]),
+    ]
+    # Nobody on the way to event 4 read the file of event 1. It is an origin because its
+    # author wrote the file of event 2 later.
+    bundle = run_with_prior_reads(steps, [(4, 3, OTHER, 2)], recorded=[(3, OTHER, 2), (5, NOTE, 1)])
+    found = backward_report(tmp_path, bundle)
+    assert (found.recorded, found.found, found.found_certain) == (2, 2, 2)
+    assert (found.not_found, found.beyond) == ((), 0)
+
+
+def test_a_source_event_of_the_author_of_the_write_is_no_pair(tmp_path: Path) -> None:
+    steps: list[Step] = [
+        ("c", [write(NOTE)]),
+        ("b", [read(NOTE)]),
+        ("b", [write(OTHER)]),
+        ("c", [read(OTHER)]),
+        ("c", [write(THIRD)]),
+    ]
+    bundle = run_with_prior_reads(steps, [(5, 4, OTHER, 3)], recorded=TWO_STEPS_READS)
+    found = backward_report(tmp_path, bundle)
+    assert (found.recorded, found.found, found.reported) == (1, 1, 1)
+
+
+def test_a_read_after_the_write_event_gives_no_pair(tmp_path: Path) -> None:
+    steps: list[Step] = [("a", [write(NOTE)]), ("b", [write(THIRD)]), ("b", [read(NOTE)])]
+    bundle = run_with_prior_reads(steps, [(2, 3, NOTE, 1)], recorded=[(3, NOTE, 1)])
+    found = backward_report(tmp_path, bundle)
+    assert (found.writes, found.recorded, found.reported, found.beyond) == (1, 0, 0, 0)
+
+
+def test_a_source_event_without_a_followed_read_is_not_found(tmp_path: Path) -> None:
+    bundle = run_with_prior_reads(
+        TWO_STEPS, [(3, 2, NOTE, 1), (5, 4, OTHER, 3)], recorded=TWO_STEPS_READS
+    )
+    found = backward_report(tmp_path, bundle, origins=(Origin.INFERRED,))
+    assert (found.recorded, found.found, found.recall, found.reported) == (3, 0, 0.0, 0)
+    assert found.not_found == (
+        OriginKey("r", "3", "1"),
+        OriginKey("r", "5", "1"),
+        OriginKey("r", "5", "3"),
+    )
+
+
+def test_a_certain_origin_that_the_exact_order_excludes_is_outside_the_closure(
+    tmp_path: Path,
+) -> None:
+    steps: list[Step] = [
+        ("a", [write(NOTE)]),
+        ("b", [write(OTHER)]),
+        ("b", [read(NOTE)]),
+        ("c", [read(OTHER)]),
+        ("c", [write(THIRD)]),
+    ]
+    # The times say that b read (event 3) before it wrote (event 2). The order of the
+    # sequence numbers says the opposite, so event 1 is no source event of event 5.
+    spans = [(0, 1), (5, 6), (2, 3), (7, 8), (9, 10)]
+    bundle = run_with_prior_reads(
+        steps, [(5, 4, OTHER, 2)], spans, recorded=[(3, NOTE, 1), (4, OTHER, 2)]
+    )
+    found = backward_report(tmp_path, bundle)
+    assert (found.recorded, found.found, found.reported, found.beyond) == (1, 1, 2, 1)
+    assert found.certain_outside == (OriginKey("r", "5", "1"),)
