@@ -154,8 +154,10 @@ class World:
 
     def emit(self, pid: int, body: str) -> int:
         self.lines.append((pid, body))
-        self.stats.lines = len(self.lines)
-        return len(self.lines)
+        number = self.stats.lines = len(self.lines)
+        self.stats.first_us = time_of(1)
+        self.stats.last_us = time_of(number)
+        return number
 
     def step(self, who: int, what: str, a: int, b: int, c: int, cut: int) -> None:
         if not self.directories:

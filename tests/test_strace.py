@@ -1219,6 +1219,25 @@ def test_a_line_that_does_not_parse_is_counted_and_the_parsing_goes_on() -> None
     assert (stats.lines, stats.signals) == (8, 1)
 
 
+def test_the_first_and_the_last_time_are_those_of_lines_that_give_no_operation() -> None:
+    lines = [
+        b"no head at all\n",
+        line_at(7, time_of(2), "--- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=8} ---"),
+        line_at(7, time_of(3), f"read({on(3, NOTES)}, {quoted('x')}, 1) = 1"),
+        line_at(7, time_of(4), "+++ exited with 0 +++"),
+        b"?????\n",
+    ]
+    stats = Stats()
+    assert [item.line for item in operations(lines, stats=stats)] == [3]
+    assert (stats.first_us, stats.last_us) == (time_of(2), time_of(4))
+
+
+def test_a_log_without_a_line_that_has_a_time_has_no_first_or_last_time() -> None:
+    stats = Stats()
+    assert list(operations([b"no head\n", b"?????\n"], stats=stats)) == []
+    assert (stats.first_us, stats.last_us) == (None, None)
+
+
 def test_only_the_first_lines_that_do_not_parse_are_kept_by_number() -> None:
     stats = Stats()
     assert list(operations([b"x\n" * 500], stats=stats)) == []

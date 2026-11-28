@@ -127,10 +127,13 @@ class Stats:
     relative paths of a process whose working directory is not known, by call name.
     `other_descriptors` counts the data calls on a descriptor that is no file and no
     socket, by what it is. `mappings_without_access` are mappings of a file with neither
-    read nor write access.
+    read nor write access. `first_us` and `last_us` are the times of the first and the last
+    line that has a time, whatever the line is, and None in a log without such a line.
     """
 
     lines: int = 0
+    first_us: int | None = None
+    last_us: int | None = None
     exits: int = 0
     signals: int = 0
     calls: Counter[str] = field(default_factory=Counter)
@@ -419,7 +422,6 @@ class _Parser:
         # The processes that ended while a process was inside a call that makes one. The
         # call of their parent can still return their number.
         self.ended_early: set[int] = set()
-        self.last_us = 0
         self.rules: dict[bytes, _Rule | None] = dict.fromkeys(_SILENT)
         for names, rule in (
             ("read pread64 readv preadv preadv2 getdents getdents64", self._read),
@@ -468,7 +470,9 @@ class _Parser:
             return self._unparsed(number, _NO_CALL)
         pid = int(head[1])
         at = int(head[2]) * 1_000_000 + int(head[3])
-        self.last_us = at
+        if stats.first_us is None:
+            stats.first_us = at
+        stats.last_us = at
         start = head.end()
         mark = line[start : start + 4]
         if mark == b"+++ ":
@@ -521,14 +525,17 @@ class _Parser:
         return self._run(rule, call, line, start)
 
     def finish(self) -> Iterator[Operation]:
-        """The calls that the log ended in."""
+        """The calls that the log ended in. They end at the time of its last line."""
+        last_us = self.stats.last_us
+        if last_us is None:
+            return
         waiting = [
             (process.waiting.line, pid)
             for pid, process in self.processes.items()
             if process.waiting is not None
         ]
         for _, pid in sorted(waiting):
-            yield from self._ended(pid, self.last_us)
+            yield from self._ended(pid, last_us)
 
     def _returned(self, name: bytes, line: bytes) -> Sequence[Operation]:
         """A call that gives nothing has its last line."""
