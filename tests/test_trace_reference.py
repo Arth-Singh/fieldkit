@@ -1,6 +1,7 @@
 """The Rust trace gives the result of the Python reference, and its chains hold step by step."""
 
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path
 from typing import NamedTuple
 
@@ -18,6 +19,17 @@ from fieldkit.store import Store
 RELAY_ACTORS = ("a", "b", "c", "d", "e", "f")
 RELAY_FILES = ("/n/p", "/n/q", "/n/r", "/n/s")
 MICROSECONDS = 1_000_000
+
+
+def footprints_on(effects: Sequence[Effect], files: Sequence[str]) -> st.SearchStrategy[Fp]:
+    """A footprint with one of the effects on one of the files, observed and applied, in the
+    shared file tree.
+
+    `st.builds(Fp, ...)` must not make these: it fills every field that it is not given with
+    a value of its own, so each footprint would get any text as its namespace, any outcome
+    and any origin, and the footprints of a run would not meet.
+    """
+    return st.tuples(st.sampled_from(effects), st.sampled_from(files)).map(lambda pair: Fp(*pair))
 
 
 class Case(NamedTuple):
@@ -63,11 +75,7 @@ def relays(draw: st.DrawFn) -> tuple[list[Step], int]:
     other = st.tuples(
         st.sampled_from(RELAY_ACTORS),
         st.lists(
-            st.builds(
-                Fp,
-                st.sampled_from([Effect.READ, Effect.WRITE, Effect.WRITE, Effect.DELETE]),
-                st.sampled_from(RELAY_FILES),
-            ),
+            footprints_on([Effect.READ, Effect.WRITE, Effect.WRITE, Effect.DELETE], RELAY_FILES),
             min_size=1,
             max_size=2,
         ),
@@ -130,10 +138,8 @@ def knots(draw: st.DrawFn) -> list[Step]:
     instant, also in a circle, so the choice between equal chains decides the witness. A
     long event can write a file that was read before its actor got the seed.
     """
-    footprint = st.builds(
-        Fp,
-        st.sampled_from([Effect.READ, Effect.READ, Effect.WRITE, Effect.WRITE, Effect.DELETE]),
-        st.sampled_from(RELAY_FILES[:3]),
+    footprint = footprints_on(
+        [Effect.READ, Effect.READ, Effect.WRITE, Effect.WRITE, Effect.DELETE], RELAY_FILES[:3]
     )
     time = st.tuples(
         st.integers(0, 4).map(lambda halves: halves * MICROSECONDS // 2),
