@@ -4,12 +4,12 @@ A prediction is an inferred footprint from static analysis of a shell command, o
 declared footprint from the profile of a program the command runs. Each observed change
 of a private file by a shell event falls into one class:
 
-- explained: a prediction of the same event names the path, a pattern that matches it,
-  or a directory above it, with the same effect. A write that keeps the content
-  (`CONTENT_KEEPING_RULES`: `mkdir`, `touch`, `chmod`, `chown`) explains a change of its own
-  path only, never one below it, since a made directory is empty. `chmod -R` and
-  `chown -R` do change attributes below their path: an adapter that records such a change
-  as a write gets it as missed;
+- explained: a prediction of the same event names the path or a pattern that matches it,
+  with the same effect. A prediction under a tree rule (`TREE_RULES`: `rm`, `cp`, `mv`,
+  `shutil.rmtree`, `shutil.copytree`, a rename, ...) also explains a change below its path,
+  since it removes, copies or moves a directory as a whole. Every other prediction, a
+  declared one too, explains a change of its own path only: a written file or a made
+  directory has nothing below it;
 - opaque: no such prediction, but the event is flagged as opaque, so the gap is a known
   one;
 - missed: neither. A missed change means the analysis or a profile claimed to know the
@@ -17,6 +17,15 @@ of a private file by a shell event falls into one class:
 
 The explained share is the main number. An opaque change is a known gap, not a success:
 a high opaque share makes the missed count look good for free.
+
+Known gaps, each of which can only give a missed change, never a false explained one:
+
+- A pattern of trees, as in `rm -rf out/*`, explains the paths it matches but not a change
+  below one of them, such as `out/sub/x`.
+- `cp -r SRC DIR/` is predicted as a write of `DIR/SRC`, the case where `DIR` exists. Where
+  a copy to a missing `DIR` lands is not settled here.
+- `chmod -R` and `chown -R` change attributes below their path. An adapter that records such
+  a change as a write gets it as missed.
 """
 
 from __future__ import annotations
@@ -28,7 +37,7 @@ import duckdb
 
 from fieldkit.enrich import EXTRACTOR as SHELL_EXTRACTOR
 from fieldkit.enrich import OPAQUE_LABEL, PROFILE_EXTRACTOR
-from fieldkit.footprint.commands import CONTENT_KEEPING_RULES
+from fieldkit.footprint.commands import TREE_RULES
 from fieldkit.model import Effect, Origin, Outcome, ResourceKind, Scope
 from fieldkit.resources import file_path, path_matches
 
@@ -193,7 +202,7 @@ class _Prediction:
     def covers(self, path: str) -> bool:
         if self.path == path:
             return True
-        reaches_below = self.rule not in CONTENT_KEEPING_RULES
+        reaches_below = self.rule in TREE_RULES
         if reaches_below and path.startswith(self.path.rstrip("/") + "/"):
             return True
         return self.is_glob and path_matches(self.path, path)

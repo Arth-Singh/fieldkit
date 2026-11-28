@@ -5,6 +5,7 @@ import pytest
 from fieldkit.checks.extraction import ExtractionReport, check_extraction
 from fieldkit.enrich import EXTRACTOR, OPAQUE_LABEL, PROFILE_EXTRACTOR, infer_shell_footprints
 from fieldkit.footprint import analyse
+from fieldkit.footprint.commands import CONTENT_KEEPING_RULES, TREE_RULES
 from fieldkit.model import (
     Actor,
     ActorKind,
@@ -92,9 +93,9 @@ def test_each_observed_change_lands_in_one_class(tmp_path: Path) -> None:
             # 1: exact path
             change(1, "/workspace/a.txt", observed),
             change(1, "/workspace/a.txt", inferred),
-            # 2: inferred directory above the changed file
+            # 2: inferred tree above the changed file
             change(2, "/workspace/d/b.txt", observed),
-            change(2, "/workspace/d", inferred),
+            change(2, "/workspace/d", inferred, rule="cmd.cp.dest"),
             # 3: inferred glob
             change(3, "/workspace/c.csv", observed),
             change(3, "/workspace/*.csv", inferred, is_glob=True),
@@ -225,19 +226,36 @@ def test_a_write_that_keeps_the_content_does_not_explain_a_change_below_it(
     assert [miss.resource for miss in report.missed] == ["file://a/workspace/out/x.csv"]
 
 
-@pytest.mark.parametrize(
-    ("command", "effect"),
-    [
-        ("rm -r out", Effect.DELETE),
-        ("rm -rf out/", Effect.DELETE),
-        ("cp -r src out", Effect.WRITE),
-        ("mv src out", Effect.WRITE),
-        ("mv out elsewhere", Effect.DELETE),
-        ("python3 -c 'import shutil; shutil.rmtree(\"out\")'", Effect.DELETE),
-        ('python3 -c \'import shutil; shutil.copytree("src", "out")\'', Effect.WRITE),
-        ("find out -delete", Effect.DELETE),
-    ],
-)
+def python(code: str) -> str:
+    """A command that runs Python source from a quoted here-document."""
+    return f"python3 - <<'PY'\n{code}\nPY"
+
+
+# Commands that remove, copy or move the directory `out` as a whole, with the effect on it.
+TREE_COMMANDS = [
+    ("rm -r out", Effect.DELETE),
+    ("rm -rf out/", Effect.DELETE),
+    ("cp -r src out", Effect.WRITE),
+    ("mv src out", Effect.WRITE),
+    ("mv out elsewhere", Effect.DELETE),
+    ("tar -cf a.tar --remove-files out", Effect.DELETE),
+    ("zip -rm a.zip out", Effect.DELETE),
+    (python("import shutil\nshutil.rmtree('out')"), Effect.DELETE),
+    (python("import shutil\nshutil.copytree('src', 'out')"), Effect.WRITE),
+    (python("import shutil\nshutil.move('src', 'out')"), Effect.WRITE),
+    (python("import shutil\nshutil.move('out', 'elsewhere')"), Effect.DELETE),
+    (python("import os\nos.rename('src', 'out')"), Effect.WRITE),
+    (python("import os\nos.rename('out', 'elsewhere')"), Effect.DELETE),
+    (python("import os\nos.replace('src', 'out')"), Effect.WRITE),
+    (python("import os\nos.replace('out', 'elsewhere')"), Effect.DELETE),
+    (python("from pathlib import Path\nPath('src').rename('out')"), Effect.WRITE),
+    (python("from pathlib import Path\nPath('out').rename('elsewhere')"), Effect.DELETE),
+    (python("from pathlib import Path\nPath('src').replace('out')"), Effect.WRITE),
+    (python("from pathlib import Path\nPath('out').replace('elsewhere')"), Effect.DELETE),
+]
+
+
+@pytest.mark.parametrize(("command", "effect"), TREE_COMMANDS)
 def test_a_change_of_a_tree_explains_a_change_below_it(
     tmp_path: Path, command: str, effect: Effect
 ) -> None:
@@ -245,6 +263,66 @@ def test_a_change_of_a_tree_explains_a_change_below_it(
         tmp_path,
         change(1, "/workspace/out/sub/x.csv", Origin.OBSERVED, effect=effect),
         *predictions_of(command),
+    )
+    assert (report.explained, report.missed) == (1, ())
+
+
+def test_every_tree_rule_is_one_that_a_tree_command_gives() -> None:
+    rules = {
+        str(row.detail["rule"])
+        for command, effect in TREE_COMMANDS
+        for row in predictions_of(command)
+        if row.resource == "file://a/workspace/out" and row.effect == effect.value
+    }
+    assert rules == TREE_RULES
+
+
+@pytest.mark.parametrize(
+    ("command", "effect"),
+    [
+        ("echo hi > out", Effect.WRITE),
+        ("sed -i s/a/b/ out", Effect.WRITE),
+        ("ln -s target out", Effect.WRITE),
+        ("rmdir out", Effect.DELETE),
+        (python("open('out', 'w').write('x')"), Effect.WRITE),
+        (python("import os\nos.remove('out')"), Effect.DELETE),
+    ],
+)
+def test_a_rule_that_is_neither_a_tree_rule_nor_content_keeping_explains_its_own_path_only(
+    tmp_path: Path, command: str, effect: Effect
+) -> None:
+    predictions = [row for row in predictions_of(command) if row.effect == effect.value]
+    rules = {row.detail["rule"] for row in predictions}
+    assert rules and rules.isdisjoint(TREE_RULES | CONTENT_KEEPING_RULES)
+    report = one_event_report(
+        tmp_path,
+        change(1, "/workspace/out", Origin.OBSERVED, effect=effect),
+        change(1, "/workspace/out/x.csv", Origin.OBSERVED, effect=effect),
+        *predictions,
+    )
+    assert report.explained == 1
+    assert [miss.resource for miss in report.missed] == ["file://a/workspace/out/x.csv"]
+
+
+def test_a_declared_change_explains_its_own_path_and_what_its_pattern_matches(
+    tmp_path: Path,
+) -> None:
+    report = one_event_report(
+        tmp_path,
+        change(1, "/workspace/out/x.csv", Origin.OBSERVED),
+        change(1, "/workspace/logs/a/b.log", Origin.OBSERVED),
+        change(1, "/workspace/out", Origin.DECLARED),
+        change(1, "/workspace/logs/**", Origin.DECLARED, is_glob=True),
+    )
+    assert report.explained == 1
+    assert [miss.resource for miss in report.missed] == ["file://a/workspace/out/x.csv"]
+
+
+def test_a_deep_pattern_explains_a_change_at_any_depth(tmp_path: Path) -> None:
+    report = one_event_report(
+        tmp_path,
+        change(1, "/workspace/out/sub/x.csv", Origin.OBSERVED, effect=Effect.DELETE),
+        *predictions_of("find out -delete"),
     )
     assert (report.explained, report.missed) == (1, ())
 

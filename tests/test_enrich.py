@@ -133,12 +133,15 @@ def test_a_repeated_effect_on_one_resource_gives_one_footprint() -> None:
     ("command", "rule"),
     [
         ("mkdir out && cp -r src out", "cmd.cp.dest"),
+        ("echo hi > out; cp -r src out", "cmd.cp.dest"),
+        ("echo hi > out; touch out", "redirect.out"),
+        ("touch out; echo hi > out", "redirect.out"),
         ("cp -r src out && mkdir out", "cmd.cp.dest"),
         ("touch out; chmod 600 out; mv src out; cp -r new out", "cmd.mv.dest"),
         ("touch out; chmod 600 out", "cmd.touch.path"),
     ],
 )
-def test_the_footprint_of_two_rules_on_one_path_keeps_the_first_that_can_change_content(
+def test_the_footprint_of_two_rules_on_one_path_keeps_the_first_that_reaches_farthest(
     command: str, rule: str
 ) -> None:
     enriched = infer_shell_footprints(make_bundle(event(1, "a", command)))

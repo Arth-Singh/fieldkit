@@ -22,7 +22,7 @@ from itertools import accumulate
 
 from pydantic import Field, ValidationError
 
-from fieldkit.footprint.commands import CONTENT_KEEPING_RULES, DIRECTORY_RULES
+from fieldkit.footprint.commands import CONTENT_KEEPING_RULES, DIRECTORY_RULES, TREE_RULES
 from fieldkit.footprint.inline_python import (
     import_shadowed_reason,
     module_of_entry,
@@ -341,19 +341,25 @@ _SHARED_NAMESPACE = file_namespace(shared_file_resource("/"))
 def _one_effect_per_path(effects: Iterable[PathEffect]) -> list[PathEffect]:
     """Return one effect for each path and kind of effect, in the order of the first.
 
-    When several rules give the same effect on a path, the one kept is the first rule that
-    can change content. A content-keeping write explains a change of its own path only (see
-    `fieldkit.checks.extraction`), so `mkdir out` must not hide the `cp -r src out` after it.
+    When several rules give the same effect on a path, the one kept is the first tree rule
+    (`TREE_RULES`), else the first rule that can change content. Check V1 lets only a tree
+    rule explain a change below its path (see `fieldkit.checks.extraction`), so neither
+    `echo x > out` nor `mkdir out` may hide the `cp -r src out` after it.
     """
     kept: dict[tuple[str, Effect], PathEffect] = {}
     for effect in effects:
         key = (effect.path, effect.effect)
         held = kept.get(key)
-        if held is None or (
-            held.rule in CONTENT_KEEPING_RULES and effect.rule not in CONTENT_KEEPING_RULES
-        ):
+        if held is None or _reach(effect.rule) > _reach(held.rule):
             kept[key] = effect
     return list(kept.values())
+
+
+def _reach(rule: str) -> int:
+    """Rank a rule by what its change can reach: the paths below, the content, or neither."""
+    if rule in TREE_RULES:
+        return 2
+    return 0 if rule in CONTENT_KEEPING_RULES else 1
 
 
 def _reachable_namespaces(actor_id: str) -> tuple[str, str]:

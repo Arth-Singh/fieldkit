@@ -62,6 +62,31 @@ DIRECTORY_RULES = frozenset(
     }
 )
 
+# Rules of changes that reach every path below their own: a directory that is removed, copied
+# or moved as a whole. Check V1 lets only these explain a change below the path they name.
+TREE_RULES = frozenset(
+    {
+        "cmd.cp.dest",
+        "cmd.mv.dest",
+        "cmd.mv.source",
+        "cmd.rm.path",
+        "cmd.tar.member",
+        "cmd.zip.member",
+        "python.os.rename.dest",
+        "python.os.rename.source",
+        "python.os.replace.dest",
+        "python.os.replace.source",
+        "python.path.rename.dest",
+        "python.path.rename.source",
+        "python.path.replace.dest",
+        "python.path.replace.source",
+        "python.shutil.copytree.dest",
+        "python.shutil.move.dest",
+        "python.shutil.move.source",
+        "python.shutil.rmtree",
+    }
+)
+
 # Rules of writes that leave the content of an existing file as it is: they make a directory
 # or change the attributes of a path.
 CONTENT_KEEPING_RULES = DIRECTORY_RULES | frozenset(
