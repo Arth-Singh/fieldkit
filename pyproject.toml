@@ -6,6 +6,7 @@ build-backend = "maturin"
 name = "fieldkit"
 version = "0.1.0"
 description = "Toolkit for embedded AI safety assessments: one event store for agent logs and telemetry, with assessment modules on top."
+readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "duckdb>=1.1",
