@@ -24,6 +24,11 @@ Soundness rests on these rules:
    analyses it, because only the caller knows the commands. Any other such call adds
    `python:subprocess`, and a `runpy.run_path` of a path that is not constant adds
    `python:dynamic-exec`.
+7. A use of `sys.path` adds `python:import-path`, because it can change where an import
+   looks. A read of one item, as in `sys.path[0]`, `len` and `print` are the only uses
+   without the reason. Every use of `sys.modules`, `sys.meta_path`, `sys.path_hooks` and
+   `sys.path_importer_cache` adds the reason: they hold the modules and the objects that
+   load them, so they give a way to every call.
 
 The source can change its own working directory and environment. The analyser does not follow
 the order of such changes. After a call of `os.chdir` or `contextlib.chdir` anywhere in the
@@ -54,8 +59,8 @@ Limits of the import path:
   was in the directory before the run is not seen. Nor is a file from an event with an opaque
   reason, or one that came with a change through a pattern or of a whole directory, as a
   copy of a directory or an archive does.
-- `PYTHONPATH`, a `.pth` file and a change of `sys.path` by the source put other directories
-  in front of the standard library. They are not followed.
+- `PYTHONPATH` and a `.pth` file put other directories in front of the standard library.
+  They are not followed.
 - The names of the standard library are those of the Python that runs the analysis
   (`sys.stdlib_module_names`). The run can use another version, with other names.
 """
@@ -83,6 +88,7 @@ OPAQUE_DYNAMIC_EXEC = "python:dynamic-exec"
 OPAQUE_REFLECTION = "python:reflection"
 OPAQUE_SUBPROCESS = "python:subprocess"
 OPAQUE_IMPORT_STAR = "python:import-star"
+OPAQUE_IMPORT_PATH = "python:import-path"
 
 RULE_RUN_PATH = "python.runpy.run_path"
 
@@ -538,6 +544,11 @@ _PROCESS_PLAIN_KEYWORDS = frozenset(
 # Names through which the source can change the environment of the programs it starts.
 _ENVIRONMENT_NAMES = frozenset({"os.environ", "os.environb", "os.putenv", "os.unsetenv"})
 _CHANGE_DIRECTORY_CALLS = frozenset({"os.chdir", "contextlib.chdir"})
+_IMPORT_PATH_NAME = "sys.path"
+# The loaded modules, and the objects that find and load a module.
+_IMPORT_OBJECT_NAMES = frozenset(
+    {"sys.modules", "sys.meta_path", "sys.path_hooks", "sys.path_importer_cache"}
+)
 # `sys.executable` is the interpreter that runs the source. As the program of a command it is
 # modelled as this command.
 _INTERPRETER_NAME = "sys.executable"
@@ -804,7 +815,7 @@ class _Analyser:
     def _survey(self, nodes: list[ast.AST], calls: list[ast.Call]) -> None:
         """Collect the facts about the whole source that the model of a process call needs."""
         # The nodes whose use cannot change a list: the list of `value[...]` that is read,
-        # and the argument of `len`.
+        # the argument of `len`, and what `print` prints.
         only_read: set[int] = set()
         for node in nodes:
             if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
@@ -817,6 +828,8 @@ class _Analyser:
                     self._process_commands.add(id(command))
             if qualified == "len" and len(call.args) == 1 and not call.keywords:
                 only_read.add(id(call.args[0]))
+            if qualified == "print":
+                only_read.update(map(id, call.args))
         for node in nodes:
             if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
                 self._reads.setdefault(node.id, set()).add(id(node))
@@ -828,6 +841,9 @@ class _Analyser:
                 if qualified == _ARGUMENTS_NAME and id(node) not in only_read:
                     # Any other use can change the list or give it another name.
                     self._arguments = None
+                changes_path = qualified == _IMPORT_PATH_NAME and id(node) not in only_read
+                if changes_path or qualified in _IMPORT_OBJECT_NAMES:
+                    self._add_opaque(OPAQUE_IMPORT_PATH)
 
     def _indirect_references(self, nodes: list[ast.AST], calls: list[ast.Call]) -> None:
         """Report a function with an effect that is used as a value instead of being called.
