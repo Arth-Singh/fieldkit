@@ -74,7 +74,8 @@ class PendingEvent:
     `ts` is the time at which the event begins, and it gives the place in the order. `ends`
     is the time at which the event had ended, when the log bounds that. `source` is the
     place of the event in the files of the run, relative to the source URI of the run.
-    `shell_session` names the shell that ran the event (see `Event.shell_session`).
+    `shell_session` names the shell that ran the event (see `Event.shell_session`), and
+    `shell_cwd` the directory that the log records for its start (see `Event.shell_cwd`).
     """
 
     ts: datetime | None
@@ -90,6 +91,7 @@ class PendingEvent:
     command: str | None = None
     status: int | None = None
     shell_session: str | None = None
+    shell_cwd: str | None = None
 
     def span(self) -> tuple[datetime | None, float]:
         """Return `ts` and `ts_error_s` of the event record: the middle and half the length."""
@@ -126,6 +128,7 @@ def records(
                 command=item.command,
                 status=item.status,
                 shell_session=item.shell_session,
+                shell_cwd=item.shell_cwd,
                 source_uri=f"{source_uri}/{item.source}",
             )
         )
@@ -190,7 +193,8 @@ def call_event(
     """Return the event of call `index` of a turn, with a footprint for each effect it states.
 
     Each turn is one process of the harness, so its calls run in a shell of their own:
-    the shell session of the event is its turn.
+    the shell session of the event is its turn. The event keeps the directory that the log
+    records for the start of the call.
     """
     ts, ends, ts_error_s = span
     return PendingEvent(
@@ -205,6 +209,7 @@ def call_event(
         command=call.command,
         status=call.status,
         shell_session=f"{actor_id}/{turn}",
+        shell_cwd=call.shell_cwd,
         source=source,
         marks=tuple(
             effect_mark(effect, actor_id, harness, shared_path_prefixes, extractor)

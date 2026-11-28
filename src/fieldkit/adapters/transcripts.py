@@ -68,7 +68,7 @@ from __future__ import annotations
 import gzip
 import json
 import re
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TextIO
@@ -125,7 +125,7 @@ class TranscriptAdapter:
                     subject_kind=SubjectKind.ACTOR,
                     subject_id=actor_id,
                     label=LABEL_IGNORED,
-                    value=_ignored(turn.stream for turn in turns),
+                    value=count_ignored(turn.stream.ignored for turn in turns),
                     source=extractor,
                 )
             )
@@ -171,33 +171,12 @@ class TranscriptAdapter:
         for path in files:
             for lines, turn_records in _file_turns(path, self.stream_format):
                 stream = self.stream_format.parse(turn_records)
-                self._check(path, lines, turn_records, stream)
+                stop_at_problem(
+                    self.name, self.stream_format.kind, path, lines, turn_records, stream
+                )
                 evidence.add_turn(self.name, stream, turn_records)
                 number += 1
                 yield _Turn(actor_id, number, path.relative_to(location).as_posix(), lines, stream)
-
-    def _check(
-        self,
-        path: Path,
-        lines: tuple[int, ...],
-        turn_records: list[Mapping[str, Any]],
-        stream: StreamTurn,
-    ) -> None:
-        """Stop at the first record that the parser does not know or cannot read."""
-        problems = [
-            *((position, "of a kind that the parser does not know") for position in stream.unknown),
-            *(
-                (position, "that lacks a key or has a value of the wrong type")
-                for position in stream.malformed
-            ),
-        ]
-        if not problems:
-            return
-        position, problem = min(problems)
-        kind = self.stream_format.kind(turn_records[position])
-        raise ValueError(
-            f"{path}:{lines[position]}: a {self.name} record {problem} (kind {kind!r})"
-        )
 
     def _calls(self, turns: Iterable[_Turn], extractor: str) -> Iterator[PendingEvent]:
         for turn in turns:
@@ -225,7 +204,7 @@ class TranscriptAdapter:
     def _actor(
         self, run_id: str, actor_id: str, files: list[Path], location: Path, turns: list[_Turn]
     ) -> Actor:
-        models = _distinct(turn.stream.model for turn in turns)
+        models = distinct(turn.stream.model for turn in turns)
         return Actor(
             run_id=run_id,
             actor_id=actor_id,
@@ -239,7 +218,7 @@ class TranscriptAdapter:
                 "turns": len(turns),
                 "files": [path.relative_to(location).as_posix() for path in files],
                 "models": models,
-                "sessions": _distinct(turn.stream.session for turn in turns),
+                "sessions": distinct(turn.stream.session for turn in turns),
             },
         )
 
@@ -268,10 +247,10 @@ def _agent_logs(location: Path) -> dict[str, list[Path]]:
             if not files:
                 raise ValueError(f"{entry} holds no log files")
             for path in files:
-                if not path.is_file() or _actor_id(path.name) is None:
+                if not path.is_file() or log_name(path.name) is None:
                     raise ValueError(f"{path} is not a log file: {_LAYOUT}")
         else:
-            name = _actor_id(entry.name)
+            name = log_name(entry.name)
             if name is None:
                 raise ValueError(f"{entry} is not a log file: {_LAYOUT}")
             actor_id, files = name, [entry]
@@ -293,17 +272,46 @@ def _visible(directory: Path) -> list[Path]:
     """Return the entries of a directory that do not start with `.`, in natural order."""
     return sorted(
         (entry for entry in directory.iterdir() if not entry.name.startswith(".")),
-        key=_natural_key,
+        key=lambda entry: natural_key(entry.name),
     )
 
 
-def _natural_key(path: Path) -> tuple[list[str | int], str]:
+def natural_key(name: str) -> tuple[list[str | int], str]:
     """Order names by their text, and the digits in them by their number."""
-    parts = _DIGITS.split(path.name)
-    return [int(part) if index % 2 else part for index, part in enumerate(parts)], path.name
+    parts = _DIGITS.split(name)
+    return [int(part) if index % 2 else part for index, part in enumerate(parts)], name
 
 
-def _actor_id(file_name: str) -> str | None:
+def stop_at_problem(
+    adapter: str,
+    kind: Callable[[Mapping[str, Any]], str],
+    path: Path,
+    lines: tuple[int, ...],
+    turn_records: Sequence[Mapping[str, Any]],
+    stream: StreamTurn,
+) -> None:
+    """Stop at the first record that the parser does not know or cannot read.
+
+    `kind` names the kind of a record, `lines` holds the line number of each record of the
+    turn, and `stream` is the parsed turn.
+    """
+    problems = [
+        *((position, "of a kind that the parser does not know") for position in stream.unknown),
+        *(
+            (position, "that lacks a key or has a value of the wrong type")
+            for position in stream.malformed
+        ),
+    ]
+    if not problems:
+        return
+    position, problem = min(problems)
+    raise ValueError(
+        f"{path}:{lines[position]}: a {adapter} record {problem} "
+        f"(kind {kind(turn_records[position])!r})"
+    )
+
+
+def log_name(file_name: str) -> str | None:
     """Return the name of a log file without its suffix, or None for another file."""
     for suffix in SUFFIXES:
         if file_name.endswith(suffix):
@@ -318,7 +326,7 @@ def _file_turns(
     lines: list[int] = []
     turn_records: list[Mapping[str, Any]] = []
     held: set[str] = set()
-    for number, record in _records(path):
+    for number, record in read_records(path):
         kind = stream_format.kind(record)
         if stream_format.begins_turn(kind, held):
             yield tuple(lines), turn_records
@@ -331,7 +339,7 @@ def _file_turns(
     yield tuple(lines), turn_records
 
 
-def _records(path: Path) -> Iterator[tuple[int, dict[str, Any]]]:
+def read_records(path: Path) -> Iterator[tuple[int, dict[str, Any]]]:
     """Yield the line number and the JSON object of each line that is not blank."""
     for number, line in _lines(path):
         if not line.strip():
@@ -361,15 +369,15 @@ def _open(path: Path) -> TextIO:
     return path.open(encoding="utf-8")
 
 
-def _ignored(streams: Iterable[StreamTurn]) -> dict[str, int]:
-    """Add up the counts of the ignored records of the turns, by kind."""
+def count_ignored(counts: Iterable[Mapping[str, int]]) -> dict[str, int]:
+    """Add up counts of ignored records by kind, such as the `ignored` of several turns."""
     total: dict[str, int] = {}
-    for stream in streams:
-        for kind, count in stream.ignored.items():
+    for by_kind in counts:
+        for kind, count in by_kind.items():
             total[kind] = total.get(kind, 0) + count
     return total
 
 
-def _distinct(values: Iterable[str | None]) -> list[str]:
+def distinct(values: Iterable[str | None]) -> list[str]:
     """Return the values that are set, each once, in order of first appearance."""
     return list(dict.fromkeys(value for value in values if value))

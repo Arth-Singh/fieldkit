@@ -1,8 +1,9 @@
 """Parsers for the native logs of lab coding agents.
 
 One turn of an agent is one stream of JSON records. `fieldkit.streams.claude_code` reads
-Claude Code `stream-json` output and `fieldkit.streams.codex_exec` reads Codex
-`exec --json` output. Both return a `StreamTurn` with the tool calls of the turn in log order.
+Claude Code `stream-json` output and the session logs of Claude Code, and
+`fieldkit.streams.codex_exec` reads Codex `exec --json` output. Each returns a `StreamTurn`
+with the tool calls of the turn in log order. A session log is one turn.
 
 A call carries the effects that the log states directly through a structured tool call,
 such as the file that a `Write` call names. The log does not state the effects of a shell
@@ -61,7 +62,12 @@ class StreamCall:
     result keeps its effects, because the log does not say that it failed.
 
     `position` is the index, among the records of the turn, of the first record that
-    holds the call.
+    holds the call. `call_id` is the id that the log gives the call.
+
+    `shell_cwd` is the directory the shell was in when a shell call began, as the log
+    records it (see `fieldkit.model.Event.shell_cwd`): an absolute, normalised path, or None
+    when the format or the record does not settle it. `started_agent` is the id of the agent
+    that the call started, when the log names one.
     """
 
     operation: str
@@ -72,15 +78,21 @@ class StreamCall:
     ended: datetime | None
     effects: tuple[StreamEffect, ...]
     position: int
+    call_id: str | None = None
+    shell_cwd: str | None = None
+    started_agent: str | None = None
 
 
 @dataclass(frozen=True)
 class StreamTurn:
     """The tool calls of one turn in log order.
 
-    `cwd` is the directory in which the turn started, `model` the model it started with and
-    `session` the id of the session or thread that the log names. `last_logged` is the
-    latest time that a record of the turn holds, when the format times its records.
+    `cwd` is the directory in which the turn started, `model` the model that the log names
+    for it and `session` the id of the session or thread that the log names. `models` lists
+    every model that the records of a session log name, in order; for such a log `model` is
+    the one model of `models`, or None when it lists several.
+    `last_logged` is the latest time that a record of the turn holds, when the format times
+    its records.
 
     Each record of the turn is read, ignored or skipped. The parser ignores a record of a
     kind that the format has and that holds no tool call: `ignored` counts those records
@@ -98,6 +110,7 @@ class StreamTurn:
     ignored: dict[str, int] = field(default_factory=dict)
     session: str | None = None
     last_logged: datetime | None = None
+    models: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

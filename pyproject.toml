@@ -38,6 +38,7 @@ swarmform = "fieldkit.adapters.swarmform:SwarmFormAdapter"
 inspect = "fieldkit.adapters.inspect_log:InspectAdapter"
 claude-code = "fieldkit.adapters.transcripts:ClaudeCodeAdapter"
 codex = "fieldkit.adapters.transcripts:CodexAdapter"
+claude-code-session = "fieldkit.adapters.sessions:ClaudeCodeSessionAdapter"
 
 # The Python sources stay in src/fieldkit. The Rust core is built into the extension
 # module fieldkit._core, next to them.
