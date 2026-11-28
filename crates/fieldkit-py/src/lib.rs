@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use fieldkit_core::flow::{self, FlowScan, Origin, ScanOptions, Transfer};
-use fieldkit_core::trace::{self, Reach, RunEvents, TraceOptions};
+use fieldkit_core::trace::{self, CarryingVersion, Feed, Reach, RunEvents, Step, TraceOptions};
 use pyo3::exceptions::{
     PyFileNotFoundError, PyNotADirectoryError, PyOSError, PyPermissionError, PyValueError,
 };
@@ -101,18 +101,75 @@ mod core_module {
             ];
             actors.append(PyTuple::new(py, row)?)?;
         }
-        let versions = PyList::empty(py);
-        for version in &found.versions {
-            let row = [
-                names.get(py, &version.resource),
-                names.get(py, &version.write_event),
-                version.write_seq.into_bound_py_any(py)?,
-                names.get(py, &version.writer),
-                flag(py, version.certain),
-            ];
-            versions.append(PyTuple::new(py, row)?)?;
-        }
+        let versions = version_rows(py, &mut names, &found.versions)?;
         Ok((found.timed, actors, versions))
+    }
+
+    /// Follow the file transfers backward from events of any number of runs. The store is
+    /// read once.
+    ///
+    /// `events` holds a run id and event ids of that run for each run. Returns one list
+    /// for each run, in that order, with one element for each event of the run: whether
+    /// the moments are times, the source actors and the file versions on a chain into the
+    /// event. The tuples have the fields of `SourceActor`, `Feed`, `Step` and
+    /// `CarryingVersion` of `fieldkit.crossrun.trace`, in their order.
+    #[pyfunction]
+    fn trace_backward<'py>(
+        py: Python<'py>,
+        store_root: PathBuf,
+        events: Vec<(String, Vec<String>)>,
+        read_origins: Vec<String>,
+        write_origins: Vec<String>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let read_origins = origins(&read_origins)?;
+        let write_origins = origins(&write_origins)?;
+        let found = py
+            .detach(|| {
+                let options = TraceOptions {
+                    read_origins: &read_origins,
+                    write_origins: &write_origins,
+                };
+                let event_ids: Vec<Vec<&str>> = events
+                    .iter()
+                    .map(|(_, event_ids)| event_ids.iter().map(String::as_str).collect())
+                    .collect();
+                let events: Vec<RunEvents<'_>> = events
+                    .iter()
+                    .zip(&event_ids)
+                    .map(|((run_id, _), event_ids)| RunEvents { run_id, event_ids })
+                    .collect();
+                trace::trace_backward(&store_root, &options, &events)
+            })
+            .map_err(python_error)?;
+
+        let mut names = SharedNames::default();
+        let runs = PyList::empty(py);
+        for traces_of_run in &found {
+            let traces = PyList::empty(py);
+            for found in traces_of_run {
+                let actors = PyList::empty(py);
+                for actor in &found.actors {
+                    let certain = match &actor.certain {
+                        Some(feed) => feed_row(py, &mut names, feed)?.into_any(),
+                        None => py.None().into_bound(py),
+                    };
+                    let row = [
+                        names.get(py, &actor.actor),
+                        feed_row(py, &mut names, &actor.possible)?.into_any(),
+                        certain,
+                    ];
+                    actors.append(PyTuple::new(py, row)?)?;
+                }
+                let row = [
+                    flag(py, found.timed),
+                    actors.into_any(),
+                    version_rows(py, &mut names, &found.versions)?.into_any(),
+                ];
+                traces.append(PyTuple::new(py, row)?)?;
+            }
+            runs.append(traces)?;
+        }
+        Ok(runs)
     }
 
     /// The transfers one step back from events of any number of runs: what the actor of
@@ -243,8 +300,37 @@ fn reach_row<'py>(
     names: &mut SharedNames<'py>,
     reach: &Reach,
 ) -> PyResult<Bound<'py, PyTuple>> {
-    let steps = PyList::empty(py);
-    for step in &reach.steps {
+    let row = [
+        reach.moment.into_bound_py_any(py)?,
+        names.get(py, &reach.event),
+        reach.seq.into_bound_py_any(py)?,
+        names.get(py, &reach.seed),
+        step_rows(py, names, &reach.steps)?.into_any(),
+    ];
+    PyTuple::new(py, row)
+}
+
+/// A feed as a tuple with the fields of `fieldkit.crossrun.trace.Feed`.
+fn feed_row<'py>(
+    py: Python<'py>,
+    names: &mut SharedNames<'py>,
+    feed: &Feed,
+) -> PyResult<Bound<'py, PyTuple>> {
+    let row = [
+        feed.moment.into_bound_py_any(py)?,
+        step_rows(py, names, &feed.steps)?.into_any(),
+    ];
+    PyTuple::new(py, row)
+}
+
+/// The steps of a witness chain as tuples with the fields of `Step`.
+fn step_rows<'py>(
+    py: Python<'py>,
+    names: &mut SharedNames<'py>,
+    steps: &[Step],
+) -> PyResult<Bound<'py, PyList>> {
+    let rows = PyList::empty(py);
+    for step in steps {
         let row = [
             names.get(py, &step.writer),
             names.get(py, &step.write_event),
@@ -252,16 +338,29 @@ fn reach_row<'py>(
             names.get(py, &step.reader),
             names.get(py, &step.read_event),
         ];
-        steps.append(PyTuple::new(py, row)?)?;
+        rows.append(PyTuple::new(py, row)?)?;
     }
-    let row = [
-        reach.moment.into_bound_py_any(py)?,
-        names.get(py, &reach.event),
-        reach.seq.into_bound_py_any(py)?,
-        names.get(py, &reach.seed),
-        steps.into_any(),
-    ];
-    PyTuple::new(py, row)
+    Ok(rows)
+}
+
+/// File versions as tuples with the fields of `CarryingVersion`.
+fn version_rows<'py>(
+    py: Python<'py>,
+    names: &mut SharedNames<'py>,
+    versions: &[CarryingVersion],
+) -> PyResult<Bound<'py, PyList>> {
+    let rows = PyList::empty(py);
+    for version in versions {
+        let row = [
+            names.get(py, &version.resource),
+            names.get(py, &version.write_event),
+            version.write_seq.into_bound_py_any(py)?,
+            names.get(py, &version.writer),
+            flag(py, version.certain),
+        ];
+        rows.append(PyTuple::new(py, row)?)?;
+    }
+    Ok(rows)
 }
 
 fn flag(py: Python<'_>, value: bool) -> Bound<'_, PyAny> {
