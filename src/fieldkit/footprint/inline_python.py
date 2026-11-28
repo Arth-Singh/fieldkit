@@ -26,9 +26,9 @@ Soundness rests on these rules:
    `python:dynamic-exec`.
 
 The source can change its own working directory and environment. The analyser does not follow
-the order of such changes. After an `os.chdir` call anywhere in the source, every relative
-path is unknown. When the source uses `os.environ`, `os.putenv` or `os.unsetenv`, or passes
-`env=`, the environment of a program it starts is unknown.
+the order of such changes. After a call of `os.chdir` or `contextlib.chdir` anywhere in the
+source, every relative path is unknown. When the source uses `os.environ`, `os.putenv` or
+`os.unsetenv`, or passes `env=`, the environment of a program it starts is unknown.
 
 The caller can give the words of the command line and the path of the program file. Then
 `sys.argv[N]` and `__file__` are constants, as long as the source only reads them: an index
@@ -537,6 +537,7 @@ _PROCESS_PLAIN_KEYWORDS = frozenset(
 )
 # Names through which the source can change the environment of the programs it starts.
 _ENVIRONMENT_NAMES = frozenset({"os.environ", "os.environb", "os.putenv", "os.unsetenv"})
+_CHANGE_DIRECTORY_CALLS = frozenset({"os.chdir", "contextlib.chdir"})
 # `sys.executable` is the interpreter that runs the source. As the program of a command it is
 # modelled as this command.
 _INTERPRETER_NAME = "sys.executable"
@@ -859,6 +860,7 @@ class _Analyser:
         if (
             qualified in _DYNAMIC_EXEC_CALLS
             or qualified in _REFLECTION_CALLS
+            or qualified in _CHANGE_DIRECTORY_CALLS
             or qualified in _OPEN_CALLS
             or qualified in _ONE_PATH_CALLS
             or qualified in _TWO_PATH_CALLS
@@ -1159,7 +1161,7 @@ class _Analyser:
             self._add_opaque(OPAQUE_REFLECTION)
         elif qualified in _OPEN_CALLS:
             self._builtin_open(call)
-        elif qualified == "os.chdir":
+        elif qualified in _CHANGE_DIRECTORY_CALLS:
             self._changes_directory = True
         elif qualified == "runpy.run_path":
             self._run_path(call)

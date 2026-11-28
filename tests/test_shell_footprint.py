@@ -980,6 +980,25 @@ PYTHON_CASES: list[Row] = [
         ["python:dynamic-path"],
     ),
     (
+        "chdir-of-contextlib-makes-relative-paths-unknown",
+        "import contextlib\nwith contextlib.chdir('/elsewhere'):\n"
+        "    open('rel.txt')\nopen('/abs.txt')",
+        "R /abs.txt",
+        ["python:dynamic-path"],
+    ),
+    (
+        "chdir-of-contextlib-under-another-name",
+        "from contextlib import chdir as go\nwith go('/elsewhere'):\n    open('rel.txt')",
+        "",
+        ["python:dynamic-path"],
+    ),
+    (
+        "chdir-of-contextlib-as-a-value",
+        "import contextlib\nenter = [contextlib.chdir]\nopen('rel.txt')",
+        "R /work/rel.txt",
+        ["python:indirect-call:contextlib.chdir"],
+    ),
+    (
         "chdir-makes-the-directory-of-a-program-unknown",
         "import os, subprocess\nos.chdir('/elsewhere')\n"
         "subprocess.run(['cat', 'rel.txt', '/abs.txt'])",
