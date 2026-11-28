@@ -34,9 +34,12 @@ one event with one effect on one resource, and its `detail` says how many calls 
 it holds. A call that only tests whether a file is there (a stat, an access, an open
 without a read) is a read too, as the static analysis takes `[ -e FILE ]`: it tells the
 process that the file exists, its size and its time. `detail.probe_calls` counts such
-calls, and a read footprint without `bytes` moved no content. A call that failed because
-it was not allowed gives a footprint with the outcome `denied`; a call that failed for
-another reason (the file was not there, the name was taken) gives none and is counted.
+calls, and a read footprint without `bytes` moved no content. A write footprint whose
+calls all make a directory (`mkdir`, `mkdirat`) has `detail.makes_directory`: it makes no
+version of a file. A rename of a directory stays a plain write of its new name. A call
+that failed because it was not allowed gives a footprint with the outcome `denied`; a
+call that failed for another reason (the file was not there, the name was taken) gives
+none and is counted.
 
 Snapshots. Before it takes a snapshot, the environment stops the processes of the
 workstation; then it lists every path under the roots it watches (`SNAPSHOT_ROOTS`) with
@@ -472,6 +475,7 @@ class _Joined:
     calls: int = 0
     bytes: int = 0
     syscalls: set[str] = field(default_factory=set)
+    kinds: set[Kind] = field(default_factory=set)
     unfinished: int = 0
     creations_if_absent: int = 0
     probe_calls: int = 0
@@ -483,6 +487,8 @@ class _Joined:
             "first_us": self.first_us,
             "last_us": self.last_us,
         }
+        if self.kinds == {Kind.MAKE_DIRECTORY}:
+            detail["makes_directory"] = True
         if data:
             detail["bytes"] = self.bytes
         if self.unfinished:
@@ -561,6 +567,7 @@ class _Trace:
         joined.last_us = max(joined.last_us, operation.end_us)
         joined.calls += 1
         joined.syscalls.add(operation.call)
+        joined.kinds.add(operation.kind)
         joined.unfinished += not operation.finished
         if operation.kind in _DATA_KINDS:
             self.data_keys.add(key)

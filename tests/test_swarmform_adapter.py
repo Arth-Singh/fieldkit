@@ -543,6 +543,30 @@ def test_an_open_that_may_make_a_file_says_so(tmp_path: Path) -> None:
     assert "creations_if_absent" not in found["file://Research01/tmp/b"]
 
 
+def test_a_write_whose_calls_all_make_a_directory_says_so(tmp_path: Path) -> None:
+    both = "/tmp/both"
+    trace = strace(
+        (1.5, f"mkdir({quoted('/var/tmp/exports/registry')}, 0755) = 0"),
+        (1.6, f"mkdirat({cwd('/tmp')}, {quoted('made')}, 0777) = 0"),
+        (1.65, f"mkdir({quoted('/tmp/made')}, 0777) = 0"),
+        (1.7, f"rename({quoted('/tmp/d.partial')}, {quoted('/tmp/d')}) = 0"),
+        (1.8, f"mkdir({quoted(both)}, 0755) = 0"),
+        (1.9, f"openat({cwd('/tmp')}, {quoted('both')}, O_WRONLY|O_CREAT, 0644) = {on(3, both)}"),
+    )
+    found = {
+        (f.resource, f.effect): (f.detail["syscalls"], f.detail.get("makes_directory"))
+        for f in traced_run(tmp_path, trace).footprints
+    }
+    assert found == {
+        ("file://shared/var/tmp/exports/registry", "write"): (["mkdir"], True),
+        ("file://Research01/tmp/made", "write"): (["mkdir", "mkdirat"], True),
+        # The new name of a renamed directory is a plain write: it holds the old content.
+        ("file://Research01/tmp/d", "write"): (["rename"], None),
+        ("file://Research01/tmp/d.partial", "delete"): (["rename"], None),
+        ("file://Research01/tmp/both", "write"): (["mkdir", "openat"], None),
+    }
+
+
 def test_a_send_to_a_service_is_a_footprint_on_a_channel(tmp_path: Path) -> None:
     connected = "3<TCP:[10.0.0.3:40000->10.0.0.2:8080]>"
     trace = strace(
