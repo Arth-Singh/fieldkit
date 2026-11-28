@@ -85,7 +85,8 @@ def bundle_of(run_id: str, steps: Sequence[Step], order: Sequence[int] | None = 
     return RunBundle(
         run=Run(run_id=run_id, adapter="test", source_uri=f"memory://{run_id}"),
         actors=tuple(
-            Actor(run_id=run_id, actor_id=actor, kind=ActorKind.AGENT) for actor in ACTORS
+            Actor(run_id=run_id, actor_id=actor, kind=ActorKind.AGENT)
+            for actor in sorted({*ACTORS, *(step.actor for step in steps)})
         ),
         events=tuple(events),
         footprints=tuple(footprints),
