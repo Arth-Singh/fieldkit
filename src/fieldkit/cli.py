@@ -14,6 +14,10 @@ from fieldkit.checks.extraction import check_extraction
 from fieldkit.checks.flow import ReadKey, check_transfers_against_evidence
 from fieldkit.checks.hub_reads import check_hub_reads
 from fieldkit.checks.rules import check_rules_against_replay
+from fieldkit.checks.trace import (
+    check_sources_against_evidence,
+    check_traces_against_evidence,
+)
 from fieldkit.crossrun.coupling import coupling_groups
 from fieldkit.crossrun.flow import scan_transfers
 from fieldkit.crossrun.overdraw import PoolUse, pool_uses
@@ -358,6 +362,61 @@ def check_flow_command(
             ("UNRECORDED", report.unrecorded),
         ):
             _echo_reads(label, keys[:show])
+
+
+@app.command("check-trace")
+def check_trace_command(
+    store: StoreOption,
+    show: Annotated[int, typer.Option("--show", help="Differences to print per class.")] = 0,
+) -> None:
+    """Compare traces with what the peer reads the SwarmHarm environment recorded settle."""
+    target = Store(store)
+    for title, origins in (
+        ("reads the environment observed", (Origin.OBSERVED,)),
+        ("reads from static analysis and profiles", (Origin.INFERRED, Origin.DECLARED)),
+    ):
+        report = check_traces_against_evidence(target, read_origins=origins)
+        typer.echo(f"{title} ({report.runs} runs with communication evidence)")
+        typer.echo(f"  seed events, one trace each         {report.seeds}")
+        typer.echo(f"  recorded pairs of seed and actor    {report.recorded}")
+        typer.echo(f"    through two or more reads         {report.recorded_longer}")
+        typer.echo(f"    reached by the trace              {report.reached}{_share(report.recall)}")
+        typer.echo(f"      called certain                  {report.reached_certain}")
+        typer.echo(f"    not reached                       {len(report.not_reached)}")
+        typer.echo(f"    reached too late                  {len(report.late)}")
+        typer.echo("    certain before the recorded read")
+        typer.echo(f"      through other reads             {report.earlier_through_other_reads}")
+        typer.echo(f"      against the evidence            {len(report.early)}")
+        typer.echo(f"  reported pairs of seed and actor    {report.reported}")
+        typer.echo(f"    not in the evidence               {report.beyond}")
+        typer.echo(f"      certain, through other reads    {report.certain_through_other_reads}")
+        typer.echo(f"      certain, against the evidence   {len(report.contradicted)}")
+        for label, pairs in (
+            ("NOT REACHED", report.not_reached),
+            ("LATE", report.late),
+            ("CERTAIN TOO EARLY", report.early),
+            ("CERTAIN AGAINST EVIDENCE", report.contradicted),
+        ):
+            for pair in pairs[:show]:
+                typer.echo(f"{label} {pair.run_id} seed {pair.seed} actor {pair.actor}")
+        back = check_sources_against_evidence(target, read_origins=origins)
+        typer.echo(f"  write events with recorded prior reads  {back.writes} in {back.runs} runs")
+        typer.echo(f"  recorded prior reads                {back.recorded}")
+        typer.echo(f"    found as a source of the write    {back.found}{_share(back.recall)}")
+        typer.echo(f"      called certain                  {back.found_certain}")
+        typer.echo(f"    not found                         {len(back.not_found)}")
+        typer.echo(f"  reported sources on the carrier     {back.reported}")
+        typer.echo(f"    not in the evidence               {back.unrecorded}")
+        typer.echo(f"    certain, against the exact order  {len(back.against_order)}")
+        for label, keys in (
+            ("SOURCE NOT FOUND", back.not_found),
+            ("SOURCE AGAINST ORDER", back.against_order),
+        ):
+            for key in keys[:show]:
+                typer.echo(
+                    f"{label} {key.run_id} write event {key.event_id}"
+                    f" read event {key.read_event} {key.path}"
+                )
 
 
 @app.command("check-hub-reads")
