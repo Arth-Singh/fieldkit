@@ -268,6 +268,8 @@ Each check has a pass condition fixed before the code exists.
 | | | Status 2026-11-28: measured (see Results): 1,384 of 1,384 pairs reached, 0 against the order. The condition was written with the check, after the trace code, by another author than the trace | |
 | V9 | Observed footprints of a traced run | The files that each agent of a SwarmForm run lists as changed at the end of the run (`outcomes.json`) | Every listed change is an applied observed write or delete, of that agent for a private file and of any agent for a shared one, or its miss has a cause outside the system calls of the agents |
 | | | Status 2026-11-28: met on 4 runs (see Results): 735 of 756 found; the 21 misses are 5 core dumps and 2 files that the environment placed before the first command. The condition was written after the first comparison, not before the code | |
+| V10 | Time of the observed footprints | The snapshots that a SwarmForm environment takes of the workstation of an agent after each command, with its processes stopped | Every change between two snapshots of an agent is an applied observed footprint of the same effect inside that interval, or its miss has a cause outside the system calls of the agents; no footprint inside one interval is of a path that the snapshots show unchanged |
+| | | Status 2026-11-28: met on 4 runs (see Results): 1,467 of 1,472 changes found, 0 at another time, 5 core dumps; 0 of 10,038 footprints contradicted. The condition was written before the check code, after one scratch run of the same rule on the same runs | |
 
 ### First milestone (M1)
 
@@ -765,6 +767,22 @@ replay result (4, 8, 16 and 32 agents).
     events) and a parent folder that `mkdir -p` made (1). A list of changed files between
     events, the ground truth of SwarmHarm, shows neither; this can be why V1 found no
     miss there.
+  - V10, the same footprints against the snapshots of the workstations: 1,467 of the
+    1,472 changes between two snapshots of an agent have an observed footprint of the
+    same effect inside their interval (99.7%), and 0 have one only at another time. So
+    the traces put each change between the right two commands, which the order logic of
+    the traces (V8) rests on. The 5 others are the core dumps; 40 changes of files with
+    which the environment stops a workstation and 33 changes of the mode alone are not
+    compared. In the other direction, 0 of 10,038 observed writes and deletes under the
+    watched roots are of a path that the snapshots show unchanged.
+  - What snapshots between commands miss: 8,892 of those 10,038 footprints (89%) are of
+    files that a command made and removed between two snapshots. 35 of the 141 shared
+    files that agents wrote are in no snapshot; no other
+    agent read any of them, so in these runs they carry nothing between agents. The
+    snapshots and the lists of changed files do not cover `/dev/shm`. In the
+    mapped-memory run all 12 pairs of agents pass data through one file there (91
+    transfers, from the traces alone); the environment keeps a capture of that memory
+    (`reads/_memory`), which fieldkit does not read yet.
   - Limits: one model, one task, one repeat; no replay monitor and no labels of harm in
     this data yet.
 - **An observation the store surfaced.** In several runs of one model, two or three of
@@ -917,6 +935,10 @@ Limits of this result, in order of weight:
   preliminary, two runs of one model: the static shell analysis cannot read 176 of 253
   commands (69.6%; public SwarmHarm runs: 20.4%). The agents compile and run their own
   programs there, and commands hold variables the analysis does not resolve.
+- 2026-11-28: check V10 (`fieldkit check-snapshots`). The SwarmForm adapter turns each
+  pair of snapshots of an agent into an interval with its changes and the paths at its
+  end; the check compares the observed footprints with them in both directions. Results
+  in section 8.
 - 2026-11-28: the SwarmForm adapter reads the system call traces into observed
   footprints. `fieldkit.strace` parses one log of `strace -f` into file and socket
   operations; a call that only tests whether a path is there (a stat, an access, an open

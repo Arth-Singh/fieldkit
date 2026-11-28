@@ -53,6 +53,7 @@ fieldkit swarmform-pull --store data/swarmform --cache data/cache \
     --model opus --population 4 --channel filesystem --limit 1
 
 fieldkit check-listed-changes --store data/swarmform   # traces against the run's own list
+fieldkit check-snapshots --store data/swarmform        # traces against the snapshots
 fieldkit check-extraction --store data/swarmform       # static analysis against the traces
 ```
 
@@ -169,6 +170,7 @@ reads that rule keeps. Preliminary:
 | Check | Question | Result |
 |---|---|---|
 | V9 listed changes | Do the observed footprints explain the files each agent lists as changed? | 735 of 756 (97.2%); the rest are 5 core dumps and 2 files placed before the first command |
+| V10 snapshots | Is each change between two snapshots of an agent a footprint inside that interval, and each footprint seen there? | 1,467 of 1,472 changes found in their interval, 0 at another time; the 5 others are core dumps. Of 10,038 footprints, 0 contradict the snapshots; 8,892 are of files made and removed between two snapshots |
 | V1 extraction | Does the static analysis explain the observed file changes? | 477 of 9,805 explained, 9,323 in opaque events (352 of 468 commands are opaque), 5 missed: the temporary file of `sed -i` and a parent folder of `mkdir -p` |
 
 ## Write an adapter
