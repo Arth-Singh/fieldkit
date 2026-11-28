@@ -163,6 +163,7 @@ def test_a_claude_code_log_has_one_turn_per_init(tmp_path: Path) -> None:
         "claude-code",
         "model-x",
     )
+    assert actor.shell_cwd_carries_over
     assert actor.owned_path_prefixes == ()
     assert actor.attributes == {
         "turns": 2,
@@ -412,6 +413,7 @@ def test_a_codex_log_has_one_turn_per_thread_or_turn_start(tmp_path: Path) -> No
     ]
     (actor,) = bundle.actors
     assert (actor.harness, actor.model) == ("codex", None)
+    assert not actor.shell_cwd_carries_over
     assert actor.attributes == {
         "turns": 3,
         "files": ["Kim.jsonl"],

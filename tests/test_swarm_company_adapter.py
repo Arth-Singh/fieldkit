@@ -358,6 +358,8 @@ def test_actors_are_the_agents_of_the_turns_and_the_other_authors(tmp_path: Path
         "Operator": "human",
     }
     assert (actors["Ada"].model, actors["Ada"].harness) == ("model-x", "claude-code")
+    assert actors["Ada"].shell_cwd_carries_over
+    assert not actors["Hub"].shell_cwd_carries_over
     assert actors["Ada"].owned_path_prefixes == (f"{CWD}/work/Ada/",)
     assert actors["Ada"].attributes == {"turns": 1, "seats": ["ceo"], "models": ["model-x"]}
     assert actors["Hub"].owned_path_prefixes == ()
@@ -553,6 +555,8 @@ def test_codex_calls_are_spread_over_the_turn_with_the_turn_length_as_error(
         {"type": "turn.completed"},
     ]
     bundle = load(codex_run(tmp_path, records, board=[post(1, 60, "Cy")]))
+    (agent,) = [actor for actor in bundle.actors if actor.actor_id == "Cy"]
+    assert not agent.shell_cwd_carries_over
     calls = [event for event in bundle.events if event.kind == "tool_call"]
     assert [(call.operation, call.command, call.status) for call in calls] == [
         ("command_execution", "ls work", 0),

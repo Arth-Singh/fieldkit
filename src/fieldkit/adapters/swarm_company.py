@@ -589,6 +589,10 @@ def _agent_actors(
                 model=models[0] if len(models) == 1 else None,
                 harness=harnesses[agent],
                 owned_path_prefixes=(f"{cwd.rstrip('/')}/work/{agent}/",) if cwd else (),
+                # The Bash tool of Claude Code keeps its directory from one call to the next.
+                shell_cwd_carries_over=any(
+                    (_harness(turn.backend) or harnesses[agent]) == CLAUDE_CODE for turn in own
+                ),
                 attributes={
                     "turns": len(own),
                     "seats": _distinct(turn.seat for turn in own),

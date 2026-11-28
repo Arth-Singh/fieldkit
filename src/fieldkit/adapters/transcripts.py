@@ -232,6 +232,9 @@ class TranscriptAdapter:
             kind=ActorKind.AGENT,
             model=models[0] if len(models) == 1 else None,
             harness=self.name,
+            # The Bash tool of Claude Code keeps one shell, and so its directory, from one
+            # call to the next. Codex runs each command in a shell of its own.
+            shell_cwd_carries_over=self.name == claude_code.FORMAT.name,
             attributes={
                 "turns": len(turns),
                 "files": [path.relative_to(location).as_posix() for path in files],
