@@ -22,7 +22,7 @@ from fieldkit.adapters.inspect_log import (
     actor_id_of,
     python_command,
 )
-from fieldkit.enrich import infer_shell_footprints
+from fieldkit.enrich import CWD_UNKNOWN, OPAQUE_LABEL, infer_shell_footprints
 from fieldkit.model import Effect, RunBundle, SubjectKind
 from fieldkit.resources import file_path
 from fieldkit.store import Store
@@ -287,13 +287,23 @@ def test_a_real_log_of_inspect_0_3_60(name: str) -> None:
 
 
 def test_the_shell_analysis_reads_the_commands() -> None:
-    bundle = infer_shell_footprints(load(DATA / "old-0.3.60.json"))
+    bundle = load(DATA / "old-0.3.60.json")
+    in_root = bundle.model_copy(update={"run": bundle.run.model_copy(update={"shell_cwd": "/"})})
 
-    assert effects(bundle) == [
+    assert effects(infer_shell_footprints(in_root)) == [
         ("sample-old%2F1-epoch-1/call-0001", "/out", "write", "applied"),
         ("sample-old%2F1-epoch-1/call-0001", "/out/a.txt", "write", "applied"),
         ("sample-old%2F1-epoch-1/call-0002", "/out/a.txt", "read", "applied"),
     ]
+
+
+def test_a_relative_path_is_unknown_because_the_log_does_not_name_the_directory() -> None:
+    bundle = infer_shell_footprints(load(DATA / "old-0.3.60.json"))
+
+    assert bundle.run.shell_cwd is None
+    assert effects(bundle) == []
+    for call in ("call-0001", "call-0002"):
+        assert labels(bundle, f"sample-old%2F1-epoch-1/{call}")[OPAQUE_LABEL] == [CWD_UNKNOWN]
 
 
 def test_samples_and_epochs_are_actors_and_calls_are_ordered_by_start(tmp_path: Path) -> None:

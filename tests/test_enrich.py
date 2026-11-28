@@ -7,6 +7,7 @@ from hypothesis import strategies as st
 
 from fieldkit.enrich import (
     CWD_MAY_HAVE_CHANGED,
+    CWD_UNKNOWN,
     EXTRACTOR,
     OPAQUE_LABEL,
     PROFILE_EXTRACTOR,
@@ -125,9 +126,22 @@ def test_a_command_with_unknown_effects_is_annotated_as_opaque() -> None:
     assert ("1", "file://a/workspace/build.py", "execute", "private") in inferred(enriched)
 
 
-def test_without_a_run_cwd_relative_paths_start_at_the_root() -> None:
-    enriched = infer_shell_footprints(make_bundle(event(1, "a", "touch x"), shell_cwd=None))
-    assert inferred(enriched) == {("1", "file://a/x", "write", "private")}
+def test_without_a_run_cwd_a_relative_path_is_unknown() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", "touch x /srv/y"),
+            event(2, "a", "cd sub"),
+            event(3, "a", "cat z"),
+            shell_cwd=None,
+            carries_over=("a",),
+        )
+    )
+    assert inferred(enriched) == {("1", "file://a/srv/y", "write", "private")}
+    assert opaque_reasons(enriched) == {
+        "1": [CWD_UNKNOWN],
+        "2": [CWD_UNKNOWN],
+        "3": [CWD_MAY_HAVE_CHANGED],
+    }
 
 
 def test_a_repeated_effect_on_one_resource_gives_one_footprint() -> None:

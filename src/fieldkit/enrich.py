@@ -69,6 +69,8 @@ CHANGE_EFFECTS = (Effect.WRITE.value, Effect.DELETE.value)
 # The reason for a relative path of a command that starts where an earlier command of the same
 # shell may have moved it (see `Actor.shell_cwd_carries_over`).
 CWD_MAY_HAVE_CHANGED = "cwd-may-have-changed"
+# The reason for a relative path in a run without a `Run.shell_cwd`.
+CWD_UNKNOWN = "cwd-unknown"
 # A start directory that `analyse` reads as unknown: it is not absolute.
 _UNKNOWN_DIRECTORY = ""
 
@@ -124,7 +126,9 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
     the profile declares reaches the file. The contents live only during this call: no
     footprint or annotation holds one.
 
-    When the shell of an actor keeps its directory from one command to the next
+    A command starts in `Run.shell_cwd`. Without one, the start directory is unknown, and
+    each relative path gives the reason `CWD_UNKNOWN`. When the shell of an actor keeps its
+    directory from one command to the next
     (`Actor.shell_cwd_carries_over`), each event of the actor after one that may have changed
     the directory (see `ShellAnalysis.changes_directory`) starts in an unknown directory: a
     relative path in it gives the reason `CWD_MAY_HAVE_CHANGED`. The new directory is never
@@ -152,7 +156,6 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
     always exact, and a name cannot be used before it exists.
     """
     run = bundle.run
-    cwd = run.shell_cwd or "/"
     carries_over = {actor.actor_id for actor in bundle.actors if actor.shell_cwd_carries_over}
     # The actors whose shell may have left the directory it started in.
     moved: set[str] = set()
@@ -180,11 +183,16 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
         changes.advance(event.seq)
         contents.advance(event.seq)
         namespaces = _reachable_namespaces(event.actor_id)
-        has_moved = event.actor_id in moved
+        if event.actor_id in moved:
+            cwd, cwd_reason = _UNKNOWN_DIRECTORY, CWD_MAY_HAVE_CHANGED
+        elif run.shell_cwd is None:
+            cwd, cwd_reason = _UNKNOWN_DIRECTORY, CWD_UNKNOWN
+        else:
+            cwd, cwd_reason = run.shell_cwd, None
         analysis = analyse(
             event.command,
-            cwd=_UNKNOWN_DIRECTORY if has_moved else cwd,
-            cwd_reason=CWD_MAY_HAVE_CHANGED if has_moved else None,
+            cwd=cwd,
+            cwd_reason=cwd_reason,
             launchers=launchers,
             files=contents.known(namespaces),
             changed=contents.doubted(namespaces),
