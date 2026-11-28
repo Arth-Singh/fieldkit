@@ -237,3 +237,105 @@ def test_swarmform_fetch_of_a_run_without_files_fails(tmp_path: Path) -> None:
         absent = swarmform_bucket.list_runs(bucket)[1]
         with pytest.raises(FileNotFoundError, match=r"n16/absent has no files"):
             swarmform_bucket.fetch_run(bucket, absent)
+
+
+class Limited:
+    """A bucket that answers 429 to its first requests, then serves one file and one listing."""
+
+    def __init__(self, refusals: int, headers: dict[str, str]) -> None:
+        self.refusals = refusals
+        self.headers = headers
+        self.requests = 0
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests += 1
+        if self.requests <= self.refusals:
+            return httpx.Response(429, headers=self.headers)
+        if "/tree/" in request.url.path:
+            return httpx.Response(200, json=[{"type": "file", "path": "a/b", "size": 1}])
+        return httpx.Response(200, content=b"content")
+
+
+class FakeTime:
+    def __init__(self) -> None:
+        self.now = 1000.0
+        self.sleeps: list[float] = []
+
+    def clock(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+def limited_bucket(tmp_path: Path, service: Limited, fake_time: FakeTime) -> HfBucket:
+    return HfBucket(
+        "org/bucket",
+        tmp_path,
+        transport=httpx.MockTransport(service),
+        clock=fake_time.clock,
+        sleep=fake_time.sleep,
+    )
+
+
+def test_a_fetch_waits_for_the_window_that_a_rate_limit_answer_names(tmp_path: Path) -> None:
+    service = Limited(1, {"ratelimit": '"resolvers";r=0;t=214'})
+    fake_time = FakeTime()
+    with limited_bucket(tmp_path, service, fake_time) as bucket:
+        assert bucket.fetch("a/b").read_bytes() == b"content"
+    assert (fake_time.sleeps, service.requests) == ([215.0], 2)
+    assert not list(tmp_path.rglob("*.part"))
+
+
+def test_a_listing_waits_for_the_rate_limit_too(tmp_path: Path) -> None:
+    service = Limited(2, {"retry-after": "30"})
+    fake_time = FakeTime()
+    with limited_bucket(tmp_path, service, fake_time) as bucket:
+        assert bucket.entries("a") == [Entry("a/b", False, 1)]
+    assert (fake_time.sleeps, service.requests) == ([31.0, 31.0], 3)
+
+
+def test_a_rate_limit_answer_without_a_time_gives_the_default_wait(tmp_path: Path) -> None:
+    service = Limited(1, {})
+    fake_time = FakeTime()
+    with limited_bucket(tmp_path, service, fake_time) as bucket:
+        bucket.fetch("a/b")
+    assert fake_time.sleeps == [61.0]
+
+
+def test_a_request_after_a_rate_limit_answer_waits_for_the_same_window(tmp_path: Path) -> None:
+    service = Limited(1, {"ratelimit": '"resolvers";r=0;t=100'})
+    fake_time = FakeTime()
+    requests_sent_before_each_wait: list[int] = []
+
+    def sleep(seconds: float) -> None:
+        is_first_wait = not requests_sent_before_each_wait
+        requests_sent_before_each_wait.append(service.requests)
+        if is_first_wait:
+            # Another caller arrives while the first one waits.
+            bucket.fetch("c/d")
+        fake_time.sleep(seconds)
+
+    with HfBucket(
+        "org/bucket",
+        tmp_path,
+        transport=httpx.MockTransport(service),
+        clock=fake_time.clock,
+        sleep=sleep,
+    ) as bucket:
+        bucket.fetch("a/b")
+    assert requests_sent_before_each_wait == [1, 1]
+    assert (fake_time.sleeps, service.requests) == ([101.0, 101.0], 3)
+    assert (tmp_path / "org/bucket/c/d").is_file()
+
+
+def test_a_service_that_keeps_limiting_is_an_error(tmp_path: Path) -> None:
+    service = Limited(99, {"ratelimit": '"api";r=0;t=5'})
+    fake_time = FakeTime()
+    with (
+        limited_bucket(tmp_path, service, fake_time) as bucket,
+        pytest.raises(RuntimeError, match="still limits the rate after 3 waits"),
+    ):
+        bucket.entries("a")
+    assert (fake_time.sleeps, service.requests) == ([6.0, 6.0, 6.0], 4)

@@ -1,8 +1,18 @@
-"""List a Hugging Face bucket and download its files into a local cache."""
+"""List a Hugging Face bucket and download its files into a local cache.
+
+The service limits the number of requests in a time window and answers 429 beyond it,
+with the seconds to the next window in its `ratelimit` header. The client then waits for
+that window and sends the request again.
+"""
 
 from __future__ import annotations
 
 import os
+import re
+import threading
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
@@ -12,6 +22,13 @@ import httpx
 
 BASE_URL = "https://huggingface.co/buckets"
 API_URL = "https://huggingface.co/api/buckets"
+# How many times one request waits for a new window before the client gives up.
+RATE_LIMIT_WAITS = 3
+# The wait when the answer does not say when the next window begins.
+DEFAULT_WAIT_S = 60.0
+# Added to the stated wait, so that the request does not arrive at the end of the old window.
+WAIT_MARGIN_S = 1.0
+_WINDOW_RESET = re.compile(r"\bt=(\d+)")
 
 
 @dataclass(frozen=True)
@@ -37,9 +54,15 @@ class HfBucket:
         *,
         token: str | None = None,
         transport: httpx.BaseTransport | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self.bucket = bucket
         self.directory = cache / bucket
+        self._clock = clock
+        self._sleep = sleep
+        self._lock = threading.Lock()
+        self._limited_until = clock()
         headers = {"Authorization": f"Bearer {token}"} if token else {}
         self._client = httpx.Client(
             headers=headers,
@@ -72,9 +95,14 @@ class HfBucket:
         parameters: dict[str, str] | None = {"recursive": "false"}
         found: list[Entry] = []
         while url is not None:
-            response = self._client.get(url, params=parameters)
-            response.raise_for_status()
-            for raw in response.json():
+            with self._response(url, parameters) as response:
+                response.raise_for_status()
+                response.read()
+                page = response.json()
+                # The address of the next page carries its own query.
+                url = response.links.get("next", {}).get("url")
+                parameters = None
+            for raw in page:
                 if raw["type"] not in ("file", "directory"):
                     raise ValueError(
                         f"{self.uri(raw['path'])} has the unknown entry type {raw['type']!r}"
@@ -83,9 +111,6 @@ class HfBucket:
                 found.append(
                     Entry(raw["path"], is_directory, None if is_directory else raw["size"])
                 )
-            # The address of the next page carries its own query.
-            url = response.links.get("next", {}).get("url")
-            parameters = None
         return found
 
     def fetch(self, path: str) -> Path:
@@ -99,7 +124,7 @@ class HfBucket:
         target.parent.mkdir(parents=True, exist_ok=True)
         temporary = target.with_name(f".{target.name}.part")
         url = f"{BASE_URL}/{self.bucket}/resolve/{quote(path)}"
-        with self._client.stream("GET", url) as response:
+        with self._response(url) as response:
             if response.status_code == httpx.codes.NOT_FOUND:
                 raise FileNotFoundError(f"{self.uri(path)} does not exist")
             response.raise_for_status()
@@ -108,3 +133,37 @@ class HfBucket:
                     handle.write(chunk)
         os.replace(temporary, target)
         return target
+
+    @contextmanager
+    def _response(
+        self, url: str, parameters: dict[str, str] | None = None
+    ) -> Iterator[httpx.Response]:
+        """Send a GET request and give the open response, after any wait for the rate limit.
+
+        All threads of the client wait together: a request does not go out before the
+        window that the last 429 answer named.
+        """
+        for _ in range(RATE_LIMIT_WAITS + 1):
+            with self._lock:
+                delay = self._limited_until - self._clock()
+            if delay > 0:
+                self._sleep(delay)
+            with self._client.stream("GET", url, params=parameters) as response:
+                if response.status_code != httpx.codes.TOO_MANY_REQUESTS:
+                    yield response
+                    return
+                wait = _seconds_to_next_window(response) + WAIT_MARGIN_S
+            with self._lock:
+                self._limited_until = max(self._limited_until, self._clock() + wait)
+        raise RuntimeError(
+            f"{url}: the service still limits the rate after {RATE_LIMIT_WAITS} waits"
+        )
+
+
+def _seconds_to_next_window(response: httpx.Response) -> float:
+    """Read the wait from a 429 answer: `ratelimit: "name";r=0;t=SECONDS` or `retry-after`."""
+    stated = _WINDOW_RESET.search(response.headers.get("ratelimit", ""))
+    if stated:
+        return float(stated[1])
+    retry_after = response.headers.get("retry-after", "")
+    return float(retry_after) if retry_after.isdigit() else DEFAULT_WAIT_S
