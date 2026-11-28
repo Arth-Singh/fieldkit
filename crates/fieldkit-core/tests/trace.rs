@@ -365,6 +365,23 @@ fn a_read_that_meets_the_event_at_one_instant_is_a_possible_source() {
 }
 
 #[test]
+fn a_write_that_began_after_the_event_ended_is_no_source() {
+    let run = |write_span: (f64, f64)| {
+        store_of(&[
+            event(1, "a", Some(write_span), &[("write", F)]),
+            event(2, "b", Some((2.0, 9.0)), &[("read", F)]),
+            event(3, "b", Some((3.0, 4.0)), &[]),
+        ])
+    };
+    // The read began before the event, and the write began after the event ended.
+    let found = source_facts(&run((5.0, 8.0)), &[events_of(RUN, &["3"])]);
+    assert_eq!(found, [vec![vec![]]]);
+    // A write that begins at the instant the event ends is not ruled out.
+    let found = source_facts(&run((4.0, 8.0)), &[events_of(RUN, &["3"])]);
+    assert_eq!(found, [vec![vec![source("2", false)]]]);
+}
+
+#[test]
 fn events_at_one_instant_pass_the_seed_on_possibly_and_not_certainly() {
     let found = trace(&relay([Some((5.0, 5.0)); 4]), &["1"]);
     let actors: Vec<(&str, bool)> = found

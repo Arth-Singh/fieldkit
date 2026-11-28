@@ -17,6 +17,7 @@ from fieldkit.crossrun.trace import (
     BackwardTrace,
     SourceActor,
     Trace,
+    sources_of_each,
     trace_backward,
     trace_backward_each,
     trace_forward,
@@ -98,13 +99,47 @@ def detours(draw: st.DrawFn) -> list[Step]:
 
 
 @st.composite
+def with_a_late_write(draw: st.DrawFn, steps: list[Step]) -> list[Step]:
+    """Make one read long, and add an event of the reader inside it and a later write of
+    the file by another actor.
+
+    The read overlaps the write, so the scan reports a transfer from the write into the
+    reader. The read began before the added event. The write began after that event ended,
+    so the reader did not hold its content at the event.
+    """
+    reads = [
+        (place, footprint.path)
+        for place, step in enumerate(steps)
+        for footprint in step.footprints
+        if footprint.effect is Effect.READ
+    ]
+    if not reads:
+        return steps
+    place, file = draw(st.sampled_from(reads))
+    reader, footprints, time = steps[place]
+    assert time is not None
+    middle = time[0]
+    writer = draw(st.sampled_from([actor for actor in RELAY_ACTORS if actor != reader]))
+    later = middle + draw(st.integers(1, 7)) * MICROSECONDS // 2
+    return [
+        *steps[:place],
+        Step(reader, footprints, (middle, 4.0)),
+        *steps[place + 1 :],
+        Step(reader, [], (middle, 0.0)),
+        Step(writer, [Fp(Effect.WRITE, file)], (later, 0.0)),
+    ]
+
+
+@st.composite
 def cases(draw: st.DrawFn) -> Case:
     """A case of the tests of the trace forward, or a braid or a detour with footprints in
-    any order."""
+    any order. Some braids and detours get a late write."""
     kind = draw(st.sampled_from(["forward", "braid", "detour"]))
     if kind == "forward":
         return draw(forward_cases())
     steps = draw(braids() if kind == "braid" else detours())
+    if draw(st.sampled_from([True, False, False])):
+        steps = draw(with_a_late_write(steps))
     count = sum(len(step.footprints) for step in steps)
     return Case(steps, draw(st.permutations(range(count))), [], tuple(Origin), tuple(Origin))
 
@@ -287,3 +322,47 @@ def test_each_witness_chain_into_the_event_follows_the_rules_step_by_step(case: 
         assert {version.writer for version in trace.versions} == {
             source.actor for source in trace.actors
         }
+
+
+@settings(max_examples=150, deadline=None)
+@given(case=cases())
+def test_the_sources_of_an_event_are_the_last_steps_of_the_trace_backward(case: Case) -> None:
+    origins = {"read_origins": case.read_origins, "write_origins": case.write_origins}
+    event_ids = event_ids_of(case)
+    with tempfile.TemporaryDirectory() as directory:
+        store = Store(Path(directory))
+        store.write_run(bundle_of("r", case.steps, case.order))
+        traces = trace_backward_each(store, events_by_run={"r": event_ids}, **origins)["r"]
+        sources = sources_of_each(store, events_by_run={"r": event_ids}, **origins)["r"]
+        with store.connect() as connection:
+            followed = follow_run(connection, run_id="r", named_events=event_ids, **origins)
+    only_source = {step: link.only_source for step, link in links_by_step(followed).items()}
+    for event_id in event_ids:
+        trace = traces[event_id]
+        versions = {
+            (version.resource, version.write_event): version.certain for version in trace.versions
+        }
+        last_steps = {
+            (source.transfer.write_event, source.transfer.resource, source.transfer.read_event): (
+                source.certain
+            )
+            for source in sources[event_id]
+        }
+        # Each source is one step into the event, so its version lies on a chain into it.
+        # A version is certain exactly when a read before the event had no other version to
+        # see, for the versions that the actor of the event read itself.
+        for (write_event, resource, read_event), before in last_steps.items():
+            assert (resource, write_event) in versions
+            if before and only_source[write_event, resource, read_event]:
+                assert versions[resource, write_event]
+        assert {source.transfer.writer for source in sources[event_id]} <= {
+            actor.actor for actor in trace.actors
+        }
+        # Each chain ends with a source, and no actor is behind an event without sources.
+        assert bool(trace.actors) == bool(last_steps)
+        for actor in trace.actors:
+            last = actor.possible.steps[-1]
+            assert (last.write_event, last.resource, last.read_event) in last_steps
+            if actor.certain is not None:
+                last = actor.certain.steps[-1]
+                assert last_steps[last.write_event, last.resource, last.read_event]

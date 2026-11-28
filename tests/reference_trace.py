@@ -160,7 +160,8 @@ def sources_of_each(
         for link in followed.links:
             if link.read.actor != event.actor:
                 continue
-            if link.read.start <= event.end:
+            # The reader may hold the content from `max(r.start, w.start)`: rule 3.
+            if max(link.read.start, link.write.start) <= event.end:
                 sources.append(Source(link.transfer, link.read.end < event.start))
         found[event_id] = tuple(sources)
     return found

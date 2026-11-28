@@ -13,6 +13,7 @@ from fieldkit.crossrun.trace import (
     Trace,
     sources_of,
     sources_of_each,
+    trace_backward,
     trace_forward,
 )
 from fieldkit.model import Effect, Origin
@@ -581,6 +582,25 @@ def test_a_read_that_meets_the_event_at_one_instant_is_a_possible_source(tmp_pat
         ("1", F, "2", False),
         ("1", G, "4", False),
     ]
+
+
+def test_a_write_that_began_after_the_event_ended_is_no_source(tmp_path: Path) -> None:
+    # The read of b lasts from second 2 to 9, so it began before event 3. The scan reports
+    # a transfer from each write that overlaps it. What a wrote from second 5 on, b did not
+    # hold at second 4.
+    steps: list[Step] = [("a", [write(F)]), ("b", [read(F)]), ("b", [])]
+
+    def sources_with(write_span: tuple[float, float], directory: str) -> list[object]:
+        store = Store(tmp_path / directory)
+        store.write_run(make_run("r", steps, [write_span, (2, 9), (3, 4)]))
+        return sources(sources_of(store, run_id="r", event_id="3"))
+
+    assert sources_with((5, 8), "after") == []
+    # A write that begins at the instant the event ends is not ruled out.
+    assert sources_with((4, 8), "met") == [("1", F, "2", False)]
+    # The sources are the last steps of the trace backward from the event.
+    store = Store(tmp_path / "after")
+    assert trace_backward(store, run_id="r", event_id="3").actors == ()
 
 
 @pytest.mark.parametrize("spans", [None, [(0, 1), (5, 9)]], ids=["without times", "timed"])

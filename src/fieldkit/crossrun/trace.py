@@ -383,9 +383,14 @@ def sources_of(
 
     These are the transfers into the actor of the event that the actor read before the
     event, or may have read before it. A read that ended before the event began is before
-    it (`certain`). A read may be before the event unless it began after the event ended;
-    the reads of the event itself are of this kind. The transfers come in the order of the
-    scan result.
+    it (`certain`). A transfer may have been read before the event unless its read or its
+    write began after the event ended: the reader may hold the content from
+    `max(r.start, w.start)`, as rule 3 says. The reads of the event itself are of this
+    kind. The transfers come in the order of the scan result.
+
+    These are the transfers that end a chain of `trace_backward` from the event. A source
+    that is `certain` is not always a certain origin: that also asks that the write is the
+    only version the read can have seen.
 
     Raises the errors of `trace_forward`. For many events, `sources_of_each` reads the
     store once.

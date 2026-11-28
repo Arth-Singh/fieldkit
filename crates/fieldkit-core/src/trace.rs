@@ -379,8 +379,13 @@ pub fn trace_backward(
 /// event, or may have read before it.
 ///
 /// A transfer into the actor counts as read before the event when its read ended before
-/// the event began. It may have been read before unless its read began after the event
-/// ended. The reads of the event itself are of this second kind.
+/// the event began. It may have been read before unless its read or its write began after
+/// the event ended: the reader may hold the content from `max(r.start, w.start)`, as rule 3
+/// says. The reads of the event itself are of this second kind.
+///
+/// These are the transfers that end a chain of the trace backward from the event. A
+/// source that is read before the event is not always a certain origin: that also asks
+/// that the write is the only version the read can have seen.
 ///
 /// `events` names events of any number of runs, and the store is read once for all of
 /// them. The result has one list for each run, in the order of `events`, with one list for
@@ -406,7 +411,7 @@ pub fn sources_of(
             }
             let sources_of_event = |event: &Occurrence| {
                 (links_of_reader.get(&event.actor).into_iter().flatten())
-                    .filter(|link| link.read.start <= event.end)
+                    .filter(|link| link.read.start <= event.end && link.write.start <= event.end)
                     .map(|link| Source {
                         transfer: rows.transfer(run_id, link),
                         certain: link.read.end < event.start,
