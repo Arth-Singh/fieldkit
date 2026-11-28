@@ -659,6 +659,12 @@ def test_a_relative_path_starts_from_the_working_directory_that_the_process_move
     ) == ["/workspace/a", "/tmp/ref/b", "/tmp/out/c", "/tmp/out/d", "/var/tmp/exports/e"]
 
 
+def test_after_a_move_to_a_descriptor_without_a_path_the_directory_is_unknown() -> None:
+    found_here, stats = counted((7, "fchdir(3) = 0"), (7, make("a")))
+    assert made(found_here) == ["a"]
+    assert stats.unresolved_paths == {"mkdir": 1}
+
+
 def test_the_kernel_can_tell_a_working_directory_that_differs_from_the_given_one() -> None:
     assert made(
         found(
@@ -976,6 +982,15 @@ def test_a_server_of_a_unix_socket_binds_accepts_and_receives_on_the_path() -> N
     ]
 
 
+def test_a_bind_that_failed_gives_the_socket_no_address() -> None:
+    assert facts(
+        found(
+            (7, f"bind(3<UNIX-STREAM:[50]>, {unix_address(HUB)}, 110) = -1 EADDRINUSE (In use)"),
+            (7, f"write(3<UNIX-STREAM:[50]>, {quoted('a')}, 1) = -1 ENOTCONN (Not connected)"),
+        )
+    ) == [("bind", HUB, None), ("send", "socket:[50]", None)]
+
+
 def test_a_socket_keeps_the_address_of_its_bind_when_strace_prints_no_path() -> None:
     assert facts(
         found(
@@ -1098,6 +1113,21 @@ def test_a_message_to_a_named_address_goes_there() -> None:
         ("receive", "udp:127.0.0.11:53", None),
         ("send", "udp:127.0.0.11:53", None),
         ("receive", "udp:0.0.0.0:5000", None),
+    ]
+
+
+def test_a_call_with_many_messages_returns_their_number_and_gives_no_size() -> None:
+    socket = "3<UDP:[0.0.0.0:5000]>"
+    messages = (
+        f"[{{msg_hdr={{msg_name=NULL, msg_namelen=0, msg_iov=[{{iov_base={quoted('ab')},"
+        " iov_len=2}], msg_iovlen=1, msg_controllen=0, msg_flags=0}, msg_len=2}]"
+    )
+    assert found(
+        (7, f"sendmmsg({socket}, {messages}, 1, MSG_NOSIGNAL) = 1"),
+        (7, f"recvmmsg({socket}, {messages}, 1, 0, NULL) = 1"),
+    ) == [
+        operation(1, "sendmmsg", Kind.SEND, "udp:0.0.0.0:5000"),
+        operation(2, "recvmmsg", Kind.RECEIVE, "udp:0.0.0.0:5000"),
     ]
 
 
@@ -1271,6 +1301,7 @@ def test_a_last_line_without_a_line_end_counts() -> None:
     whole = list(operations([SAMPLE]))
     assert list(operations([SAMPLE.rstrip(b"\n")], stats=stats)) == whole
     assert stats.lines == 8
+    assert list(operations([SAMPLE.rstrip(b"\n"), b""])) == whole
 
 
 def test_an_empty_log_has_no_operations() -> None:
