@@ -4370,6 +4370,18 @@ RUN_CASES: list[Row] = [
         "X /work/env.sh",
         ["exec:/work/env.sh", "unresolved:$OUT"],
     ),
+    (
+        "sourced-file-without-a-known-content-can-change-the-directory",
+        ". ./env.sh; cat x; cat /etc/hosts",
+        "X /work/env.sh, R /etc/hosts",
+        ["exec:/work/env.sh", "unresolved:x"],
+    ),
+    (
+        "sourced-file-with-a-known-content-that-changes-the-directory",
+        script("env.sh", "cd /srv") + "source env.sh; cat x",
+        "W /work/env.sh, X /work/env.sh, R /srv/x",
+        [],
+    ),
 ]
 
 # The content is known, and the way the file runs is not one that the analysis follows.

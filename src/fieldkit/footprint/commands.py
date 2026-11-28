@@ -2402,8 +2402,9 @@ def _source(context: CommandContext, arguments: Sequence[Argument]) -> None:
         return
     rule = "cmd.source.script"
     if not context.execute(arguments[0], arguments[1:], rule, Interpreter.SOURCED):
-        # What the file assigns is not known.
+        # What the file assigns, and where it moves the shell, are not known.
         context.forget_variables(None)
+        context.change_directory(None)
 
 
 def _trap(context: CommandContext, arguments: Sequence[Argument]) -> None:
