@@ -17,6 +17,7 @@ from fieldkit.checks.flow import ReadKey, check_transfers_against_evidence
 from fieldkit.checks.hub_reads import check_hub_reads
 from fieldkit.checks.listed_changes import check_listed_changes
 from fieldkit.checks.rules import check_rules_against_replay
+from fieldkit.checks.snapshots import check_snapshots
 from fieldkit.checks.trace import (
     check_backward_against_evidence,
     check_sources_against_evidence,
@@ -577,6 +578,42 @@ def check_listed_changes_command(
     for change in report.not_found[:show]:
         kind = "shared" if change.is_shared else "private"
         typer.echo(f"NOT FOUND {change.run_id} {change.actor_id} {kind} {change.path}")
+
+
+@app.command("check-snapshots")
+def check_snapshots_command(
+    store: StoreOption,
+    show: Annotated[int, typer.Option("--show", help="Differences to print per class.")] = 0,
+) -> None:
+    """Compare the observed footprints with the snapshots that a SwarmForm run took."""
+    report = check_snapshots(Store(store))
+    scope = f"{report.runs} runs, {report.intervals} intervals"
+    typer.echo(f"changes between two snapshots of an agent ({scope})")
+    typer.echo(f"  changes                                {report.changes}")
+    typer.echo(f"    made by the environment              {report.by_environment}")
+    typer.echo(f"    of the mode or owner only            {report.attributes_only}")
+    typer.echo(f"  compared                               {report.compared_changes}")
+    typer.echo(f"    found as a footprint in the interval {report.found}{_share(report.recall)}")
+    typer.echo(f"    not found                            {len(report.not_found)}")
+    elsewhere = sum(miss.elsewhere for miss in report.not_found)
+    typer.echo(f"      with a footprint at another time   {elsewhere}")
+    typer.echo("observed writes and deletes under the watched roots")
+    typer.echo(f"  footprints                             {report.footprints}")
+    typer.echo(f"    across intervals or before the first {report.across_intervals}")
+    typer.echo(f"    seen as a change                     {report.seen}")
+    typer.echo(f"    path made and removed in between     {report.transient}")
+    typer.echo(f"    path unchanged in the snapshots      {len(report.contradicted)}")
+    typer.echo(f"  outside the watched roots              {report.outside_roots}")
+    for miss in report.not_found[:show]:
+        typer.echo(
+            f"NOT FOUND {miss.run_id} {miss.actor_id} {miss.event_id} {miss.change} {miss.kind}"
+            f" {miss.path}{' (footprint at another time)' if miss.elsewhere else ''}"
+        )
+    for item in report.contradicted[:show]:
+        typer.echo(
+            f"UNCHANGED {item.run_id} {item.actor_id} {item.event_id} {item.effect} {item.path}"
+            f" (interval ends with {item.interval_event_id})"
+        )
 
 
 @app.command("check-hub-reads")
