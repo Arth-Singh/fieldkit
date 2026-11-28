@@ -3,7 +3,8 @@ from pathlib import Path
 import pytest
 
 from fieldkit.checks.extraction import ExtractionReport, check_extraction
-from fieldkit.enrich import EXTRACTOR, OPAQUE_LABEL, PROFILE_EXTRACTOR
+from fieldkit.enrich import EXTRACTOR, OPAQUE_LABEL, PROFILE_EXTRACTOR, infer_shell_footprints
+from fieldkit.footprint import analyse
 from fieldkit.model import (
     Actor,
     ActorKind,
@@ -45,8 +46,12 @@ def change(
     effect: Effect = Effect.WRITE,
     is_glob: bool = False,
     calls: int = 0,
+    rule: str | None = None,
 ) -> Footprint:
     observed = origin == Origin.OBSERVED
+    predicted: dict[str, object] = {"is_glob": is_glob}
+    if rule is not None:
+        predicted["rule"] = rule
     return Footprint(
         run_id=RUN_ID,
         event_id=str(seq),
@@ -62,7 +67,7 @@ def change(
             Origin.INFERRED: EXTRACTOR,
             Origin.DECLARED: PROFILE_EXTRACTOR,
         }[origin],
-        detail={"service_calls_since_snapshot": calls} if observed else {"is_glob": is_glob},
+        detail={"service_calls_since_snapshot": calls} if observed else predicted,
     )
 
 
@@ -175,6 +180,107 @@ def test_one_observed_change_confirms_every_prediction_that_covers_it(tmp_path: 
     )
     assert (report.explained_static, report.explained_declared) == (1, 0)
     assert report.unconfirmed_predictions == 1
+
+
+def predictions_of(command: str) -> list[Footprint]:
+    """The changes that static analysis predicts for `command`, run in `/workspace`."""
+    analysis = analyse(command, cwd="/workspace", launchers=[])
+    return [
+        change(
+            1,
+            effect.path,
+            Origin.INFERRED,
+            effect=effect.effect,
+            is_glob=effect.is_glob,
+            rule=effect.rule,
+        )
+        for effect in analysis.effects
+        if effect.effect in (Effect.WRITE, Effect.DELETE)
+    ]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "mkdir out",
+        "touch out",
+        "chmod 755 out",
+        "chown user out",
+        "python3 -c 'import os; os.makedirs(\"out\")'",
+        "python3 -c 'import pathlib; pathlib.Path(\"out\").mkdir()'",
+    ],
+)
+def test_a_write_that_keeps_the_content_does_not_explain_a_change_below_it(
+    tmp_path: Path, command: str
+) -> None:
+    report = one_event_report(
+        tmp_path,
+        change(1, "/workspace/out", Origin.OBSERVED),
+        change(1, "/workspace/out/x.csv", Origin.OBSERVED),
+        *predictions_of(command),
+    )
+    assert report.explained == 1
+    assert [miss.resource for miss in report.missed] == ["file://a/workspace/out/x.csv"]
+
+
+@pytest.mark.parametrize(
+    ("command", "effect"),
+    [
+        ("rm -r out", Effect.DELETE),
+        ("rm -rf out/", Effect.DELETE),
+        ("cp -r src out", Effect.WRITE),
+        ("mv src out", Effect.WRITE),
+        ("mv out elsewhere", Effect.DELETE),
+        ("python3 -c 'import shutil; shutil.rmtree(\"out\")'", Effect.DELETE),
+        ('python3 -c \'import shutil; shutil.copytree("src", "out")\'', Effect.WRITE),
+        ("find out -delete", Effect.DELETE),
+    ],
+)
+def test_a_change_of_a_tree_explains_a_change_below_it(
+    tmp_path: Path, command: str, effect: Effect
+) -> None:
+    report = one_event_report(
+        tmp_path,
+        change(1, "/workspace/out/sub/x.csv", Origin.OBSERVED, effect=effect),
+        *predictions_of(command),
+    )
+    assert (report.explained, report.missed) == (1, ())
+
+
+def test_a_made_directory_does_not_hide_a_copy_into_it(tmp_path: Path) -> None:
+    bundle = RunBundle(
+        run=Run(run_id=RUN_ID, adapter="test", source_uri="memory://run", shell_cwd="/workspace"),
+        actors=(Actor(run_id=RUN_ID, actor_id="a", kind=ActorKind.AGENT),),
+        events=(event(1, command="mkdir out && cp -r src out"),),
+        footprints=(change(1, "/workspace/out/sub/x.csv", Origin.OBSERVED),),
+    )
+    store = Store(tmp_path)
+    store.write_run(infer_shell_footprints(bundle))
+    with store.connect() as connection:
+        report = check_extraction(connection)
+    assert (report.explained, report.missed) == (1, ())
+
+
+def test_a_change_of_the_root_explains_every_change(tmp_path: Path) -> None:
+    report = one_event_report(
+        tmp_path,
+        change(1, "/workspace/x.csv", Origin.OBSERVED, effect=Effect.DELETE),
+        change(1, "/", Origin.INFERRED, effect=Effect.DELETE, rule="cmd.rm.path"),
+    )
+    assert (report.explained, report.missed) == (1, ())
+
+
+def test_equal_predictions_of_one_event_are_each_confirmed(tmp_path: Path) -> None:
+    report = one_event_report(
+        tmp_path,
+        change(1, "/workspace/a", Origin.OBSERVED),
+        change(1, "/workspace/a", Origin.INFERRED, rule="cmd.cp.dest"),
+        change(1, "/workspace/a", Origin.INFERRED, rule="redirect.out"),
+        change(1, "/workspace/a", Origin.DECLARED),
+        change(1, "/workspace/a", Origin.DECLARED),
+    )
+    assert report.explained == 1
+    assert report.unconfirmed_predictions == 0
 
 
 def test_a_star_does_not_reach_into_a_directory_below(tmp_path: Path) -> None:

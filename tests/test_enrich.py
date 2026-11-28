@@ -129,6 +129,27 @@ def test_a_repeated_effect_on_one_resource_gives_one_footprint() -> None:
     assert inferred(enriched) == {("1", "file://a/workspace/a.txt", "read", "private")}
 
 
+@pytest.mark.parametrize(
+    ("command", "rule"),
+    [
+        ("mkdir out && cp -r src out", "cmd.cp.dest"),
+        ("cp -r src out && mkdir out", "cmd.cp.dest"),
+        ("touch out; chmod 600 out; mv src out; cp -r new out", "cmd.mv.dest"),
+        ("touch out; chmod 600 out", "cmd.touch.path"),
+    ],
+)
+def test_the_footprint_of_two_rules_on_one_path_keeps_the_first_that_can_change_content(
+    command: str, rule: str
+) -> None:
+    enriched = infer_shell_footprints(make_bundle(event(1, "a", command)))
+    rules = [
+        row.detail["rule"]
+        for row in enriched.footprints
+        if row.resource == "file://a/workspace/out" and row.origin == Origin.INFERRED.value
+    ]
+    assert rules == [rule]
+
+
 def test_every_other_part_of_the_bundle_is_kept() -> None:
     limit = ResourceLimit(
         run_id=RUN_ID, resource="pool://ops", capacity=10.0, reserved=8.0, source="test"

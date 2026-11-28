@@ -5,7 +5,11 @@ declared footprint from the profile of a program the command runs. Each observed
 of a private file by a shell event falls into one class:
 
 - explained: a prediction of the same event names the path, a pattern that matches it,
-  or a directory above it, with the same effect;
+  or a directory above it, with the same effect. A write that keeps the content
+  (`CONTENT_KEEPING_RULES`: `mkdir`, `touch`, `chmod`, `chown`) explains a change of its own
+  path only, never one below it, since a made directory is empty. `chmod -R` and
+  `chown -R` do change attributes below their path: an adapter that records such a change
+  as a write gets it as missed;
 - opaque: no such prediction, but the event is flagged as opaque, so the gap is a known
   one;
 - missed: neither. A missed change means the analysis or a profile claimed to know the
@@ -24,6 +28,7 @@ import duckdb
 
 from fieldkit.enrich import EXTRACTOR as SHELL_EXTRACTOR
 from fieldkit.enrich import OPAQUE_LABEL, PROFILE_EXTRACTOR
+from fieldkit.footprint.commands import CONTENT_KEEPING_RULES
 from fieldkit.model import Effect, Origin, Outcome, ResourceKind, Scope
 from fieldkit.resources import file_path, path_matches
 
@@ -121,12 +126,15 @@ def check_extraction(connection: duckdb.DuckDBPyConnection) -> ExtractionReport:
           AND effect IN {CHANGE_EFFECTS}
         """
     ).fetchall()
-    for run_id, event_id, effect, resource, detail, origin in predicted_rows:
+    for row, (run_id, event_id, effect, resource, detail, origin) in enumerate(predicted_rows):
+        info = json.loads(detail)
         predicted.setdefault((run_id, event_id, effect), []).append(
             _Prediction(
+                row,
                 file_path(resource),
-                bool(json.loads(detail).get("is_glob")),
+                bool(info.get("is_glob")),
                 origin == Origin.DECLARED.value,
+                info.get("rule"),
             )
         )
 
@@ -135,7 +143,7 @@ def check_extraction(connection: duckdb.DuckDBPyConnection) -> ExtractionReport:
     opaque = 0
     ambiguous = 0
     missed: list[MissedChange] = []
-    confirmed: set[tuple[str, str, str, _Prediction]] = set()
+    confirmed: set[int] = set()
     for run_id, event_id, resource, effect, command, calls, is_opaque in observed:
         if calls > 0:
             ambiguous += 1
@@ -150,13 +158,12 @@ def check_extraction(connection: duckdb.DuckDBPyConnection) -> ExtractionReport:
             is_declared_only = all(prediction.declared for prediction in covering)
             explained_declared += is_declared_only
             explained_static += not is_declared_only
-            confirmed.update((run_id, event_id, effect, prediction) for prediction in covering)
+            confirmed.update(prediction.row for prediction in covering)
         elif is_opaque:
             opaque += 1
         else:
             missed.append(MissedChange(run_id, event_id, resource, effect, command))
 
-    predicted_total = sum(len(rows) for rows in predicted.values())
     return ExtractionReport(
         shell_events=shell_events,
         opaque_shell_events=opaque_events,
@@ -166,18 +173,28 @@ def check_extraction(connection: duckdb.DuckDBPyConnection) -> ExtractionReport:
         opaque=opaque,
         missed=tuple(missed),
         ambiguous_changes=ambiguous,
-        unconfirmed_predictions=predicted_total - len(confirmed),
+        unconfirmed_predictions=len(predicted_rows) - len(confirmed),
     )
 
 
 @dataclass(frozen=True)
 class _Prediction:
+    """One predicted footprint: `row` tells it apart from an equal one of the same event.
+
+    `rule` is the rule of an inferred footprint, else None.
+    """
+
+    row: int
     path: str
     is_glob: bool
     declared: bool
+    rule: str | None
 
     def covers(self, path: str) -> bool:
-        if self.path == path or path.startswith(self.path.rstrip("/") + "/"):
+        if self.path == path:
+            return True
+        reaches_below = self.rule not in CONTENT_KEEPING_RULES
+        if reaches_below and path.startswith(self.path.rstrip("/") + "/"):
             return True
         return self.is_glob and path_matches(self.path, path)
 

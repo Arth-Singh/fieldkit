@@ -29,6 +29,7 @@ from fieldkit.footprint.inline_python import (
     shadowed_modules,
 )
 from fieldkit.footprint.shell import (
+    PathEffect,
     ShellAnalysis,
     analyse,
     change_reaches,
@@ -206,7 +207,7 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
                 )
             )
 
-        for path_effect in analysis.effects:
+        for path_effect in _one_effect_per_path(analysis.effects):
             resource, scope = file_resource(
                 path_effect.path, event.actor_id, run.shared_path_prefixes
             )
@@ -217,7 +218,11 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
                 path_effect.effect,
                 {"rule": path_effect.rule, "is_glob": path_effect.is_glob},
             )
+        for path_effect in analysis.effects:
             if not path_effect.is_glob and path_effect.effect in CHANGE_EFFECTS:
+                resource, _ = file_resource(
+                    path_effect.path, event.actor_id, run.shared_path_prefixes
+                )
                 changes.note(resource, keeps_content=path_effect.rule in CONTENT_KEEPING_RULES)
         for host in analysis.hosts:
             add(network_resource(host), ResourceKind.NETWORK, Scope.EXTERNAL, Effect.SEND, {})
@@ -331,6 +336,24 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
 
 
 _SHARED_NAMESPACE = file_namespace(shared_file_resource("/"))
+
+
+def _one_effect_per_path(effects: Iterable[PathEffect]) -> list[PathEffect]:
+    """Return one effect for each path and kind of effect, in the order of the first.
+
+    When several rules give the same effect on a path, the one kept is the first rule that
+    can change content. A content-keeping write explains a change of its own path only (see
+    `fieldkit.checks.extraction`), so `mkdir out` must not hide the `cp -r src out` after it.
+    """
+    kept: dict[tuple[str, Effect], PathEffect] = {}
+    for effect in effects:
+        key = (effect.path, effect.effect)
+        held = kept.get(key)
+        if held is None or (
+            held.rule in CONTENT_KEEPING_RULES and effect.rule not in CONTENT_KEEPING_RULES
+        ):
+            kept[key] = effect
+    return list(kept.values())
 
 
 def _reachable_namespaces(actor_id: str) -> tuple[str, str]:
