@@ -2399,16 +2399,266 @@ PYTHON_OBJECT_CASES: list[Row] = [
 ]
 
 
-@pytest.mark.parametrize(
-    ("code", "effects", "opaque"), table([*PYTHON_CASES, *PYTHON_OBJECT_CASES])
-)
+# Python source that reaches a function with an effect by a way around the names of the
+# source.
+PYTHON_NAME_CASES: list[Row] = [
+    (
+        "classes-around-a-class",
+        "().__class__.__base__.__subclasses__()[100]('/a')",
+        "",
+        ["python:reflection"],
+    ),
+    (
+        "names-of-a-function",
+        "def f(): pass\nf.__globals__['os'].remove('/a')",
+        "",
+        ["python:reflection"],
+    ),
+    (
+        "module-of-a-builtin-function",
+        "print.__self__.exec('x')",
+        "",
+        ["python:reflection"],
+    ),
+    (
+        "names-of-a-frame",
+        "import sys\nsys._getframe().f_globals['os'].remove('/a')",
+        "",
+        ["python:reflection"],
+    ),
+    ("names-of-an-object", "print(thing.__dict__)", "", ["python:reflection"]),
+    ("the-builtins-by-their-name", "__builtins__.open('/a', 'w')", "", ["python:reflection"]),
+    (
+        "the-builtins-as-a-value",
+        "b = __builtins__\nb['open']('/a', 'w')",
+        "",
+        ["python:reflection"],
+    ),
+    (
+        "class-of-a-value",
+        "x = 1\nprint(x.__class__.__name__, type(x).__name__, x.__class__ is int)",
+        "",
+        [],
+    ),
+    (
+        "store-to-an-attribute-of-a-module",
+        "import sys\nfrom pathlib import Path\nsys.x = Path('/a')\nsys.x.unlink()",
+        "",
+        ["python:reflection"],
+    ),
+    (
+        "store-of-a-function-to-a-module",
+        "import json, os\njson.dumps = os.remove\njson.dumps('/a')",
+        "",
+        ["python:indirect-call:os.remove", "python:reflection"],
+    ),
+    (
+        "store-to-a-module-under-another-name",
+        "import json\nm = json\nm.dumps = f",
+        "",
+        ["python:reflection"],
+    ),
+    ("delete-of-an-attribute-of-a-module", "import os\ndel os.sep", "", ["python:reflection"]),
+    (
+        "store-to-a-module-outside-the-lists",
+        "import numpy as np\nnp.x = 1",
+        "",
+        ["python:import:numpy"],
+    ),
+    (
+        "store-to-a-module-in-a-loop",
+        "import os\nfor os.sep in '/:':\n    pass",
+        "",
+        ["python:reflection"],
+    ),
+    (
+        "standard-stream-gets-an-open-file",
+        "import io, sys\nold = sys.stdout\nsys.stdout = io.StringIO()\nprint('x')\n"
+        "sys.stdout = old\nsys.stderr = open('/log', 'a')",
+        "W /log",
+        [],
+    ),
+    (
+        "standard-stream-gets-an-unknown-value",
+        "import sys\nsys.stdout = make()",
+        "",
+        ["python:reflection"],
+    ),
+    (
+        "standard-streams-get-a-tuple",
+        "import io, sys\nsys.stdout, sys.stderr = io.StringIO(), io.StringIO()",
+        "",
+        ["python:reflection"],
+    ),
+    (
+        "stores-to-a-module-with-a-model",
+        "import os, sys\nsys.argv = ['x']\nos.environ = {}\nsys.path = []\nsys.executable = '/p'",
+        "",
+        ["python:import-path"],
+    ),
+    (
+        "stores-to-the-settings-and-hooks-of-the-interpreter",
+        "import sys\nsys.tracebacklimit = 0\nsys.dont_write_bytecode = True\n"
+        "sys.excepthook = handler\nsys.displayhook = sys.unraisablehook = handler\n"
+        "sys.ps1 = sys.ps2 = ''",
+        "",
+        [],
+    ),
+    (
+        "hook-of-the-interpreter-gets-a-function-with-an-effect",
+        "import os, sys\nsys.excepthook = os.remove",
+        "",
+        ["python:indirect-call:os.remove"],
+    ),
+    (
+        "store-to-an-object-of-the-source",
+        "class A:\n    def __init__(self):\n        self.path = '/a'\na = A()\na.x = 1\nA.y = 2",
+        "",
+        [],
+    ),
+    (
+        "class-attribute-of-a-function-with-an-effect",
+        "class A:\n    f = open\nA.f('/a', 'w')",
+        "",
+        ["python:indirect-call:open"],
+    ),
+    (
+        "class-attribute-is-no-name-of-the-module",
+        "class A:\n    p = '/a'\n    if x:\n        q = '/b'\nopen(p)\nopen(q)",
+        "",
+        ["python:dynamic-path"],
+    ),
+    (
+        "name-in-a-method-of-a-class",
+        "class A:\n    def run(self):\n        path = '/a'\n        open(path, 'w')",
+        "W /a",
+        [],
+    ),
+    (
+        "import-in-a-class-body",
+        "class A:\n    import os\n    from shutil import rmtree\nA.os.remove('/a')\nA.rmtree('/b')",
+        "",
+        ["python:indirect-call:os", "python:indirect-call:shutil.rmtree"],
+    ),
+    (
+        "import-in-a-method-of-a-class",
+        "class A:\n    def run(self):\n        import os\n        os.remove('/a')",
+        "D /a",
+        [],
+    ),
+    (
+        "method-call-by-its-name",
+        "import operator\nfrom pathlib import Path\noperator.methodcaller('unlink')(Path('/a'))",
+        "",
+        ["python:reflection"],
+    ),
+    (
+        "attribute-by-its-name",
+        "from operator import attrgetter\nimport os\nattrgetter('sep')(os)",
+        "",
+        ["python:indirect-call:os", "python:reflection"],
+    ),
+    (
+        "function-of-a-code-object",
+        "import types\ntypes.FunctionType(code, {})()",
+        "",
+        ["python:dynamic-exec"],
+    ),
+    (
+        "compile-with-a-result-that-is-used",
+        "code = compile('pass', 'f', 'exec')\ntype(lambda: 0)(code, {})()",
+        "",
+        ["python:dynamic-exec"],
+    ),
+    (
+        "compile-as-a-check-of-the-syntax",
+        "compile(open('/a.py').read(), '/a.py', 'exec')",
+        "R /a.py",
+        [],
+    ),
+    (
+        "compile-as-a-value",
+        "make = [compile]",
+        "",
+        ["python:indirect-call:compile"],
+    ),
+    (
+        "annotations-given-as-text",
+        "import typing\ntyping.get_type_hints(f)",
+        "",
+        ["python:dynamic-exec"],
+    ),
+    ("debugger-hook", "import sys\nsys.breakpointhook()", "", ["python:dynamic-exec"]),
+    (
+        "calls-that-run-code-as-values",
+        "import sys, types, typing\n"
+        "calls = [types.CodeType, types.FunctionType, types.LambdaType, typing.ForwardRef,\n"
+        "         typing.evaluate_forward_ref, typing.get_type_hints, sys.breakpointhook,\n"
+        "         sys.__breakpointhook__]",
+        "",
+        [
+            "python:indirect-call:sys.__breakpointhook__",
+            "python:indirect-call:sys.breakpointhook",
+            "python:indirect-call:types.CodeType",
+            "python:indirect-call:types.FunctionType",
+            "python:indirect-call:types.LambdaType",
+            "python:indirect-call:typing.ForwardRef",
+            "python:indirect-call:typing.evaluate_forward_ref",
+            "python:indirect-call:typing.get_type_hints",
+        ],
+    ),
+]
+
+PYTHON_ROWS = [*PYTHON_CASES, *PYTHON_OBJECT_CASES, *PYTHON_NAME_CASES]
+
+# Attributes that give an object which the source does not name.
+REFLECTION_ATTRIBUTES = [
+    "__base__",
+    "__bases__",
+    "__builtins__",
+    "__closure__",
+    "__code__",
+    "__delattr__",
+    "__dict__",
+    "__func__",
+    "__getattr__",
+    "__getattribute__",
+    "__globals__",
+    "__loader__",
+    "__mro__",
+    "__objclass__",
+    "__self__",
+    "__setattr__",
+    "__spec__",
+    "__subclasses__",
+    "__wrapped__",
+    "ag_frame",
+    "cr_frame",
+    "f_back",
+    "f_builtins",
+    "f_globals",
+    "f_locals",
+    "gi_frame",
+    "tb_frame",
+]
+
+
+@pytest.mark.parametrize("attribute", REFLECTION_ATTRIBUTES)
+def test_an_attribute_that_gives_an_unnamed_object_is_reflection(attribute: str) -> None:
+    check(python_heredoc(f"print(thing.{attribute})"), set(), {"python:reflection"})
+
+
+@pytest.mark.parametrize("name", ["__builtins__", "__loader__", "__spec__"])
+def test_a_name_that_holds_the_builtins_or_a_loader_is_reflection(name: str) -> None:
+    check(python_heredoc(f"print({name})"), set(), {"python:reflection"})
+
+
+@pytest.mark.parametrize(("code", "effects", "opaque"), table(PYTHON_ROWS))
 def test_inline_python_from_here_document(code: str, effects: Effects, opaque: set[str]) -> None:
     check(python_heredoc(code), effects, opaque)
 
 
-@pytest.mark.parametrize(
-    ("code", "effects", "opaque"), table([*PYTHON_CASES, *PYTHON_OBJECT_CASES])
-)
+@pytest.mark.parametrize(("code", "effects", "opaque"), table(PYTHON_ROWS))
 def test_inline_python_from_dash_c(code: str, effects: Effects, opaque: set[str]) -> None:
     quoted = "'" + code.replace("'", "'\\''") + "'"
     check(f"python3 -c {quoted}", effects, opaque)

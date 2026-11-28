@@ -22,9 +22,17 @@ Soundness rests on these rules:
    module (`extractall`, `add`, the `write` of an `ElementTree`) on a value that the analyser
    does not know, when the source imports that module.
 4. Dynamic execution (`exec`, `eval`, `__import__`) and reflection (`getattr`, `globals`, ...)
-   are reported, because they can hide any of the calls above.
+   are reported, because they can hide any of the calls above. Dynamic execution is also a
+   function made of a code object (`types.FunctionType`), a `compile` whose result is used,
+   and `typing.get_type_hints`, which evaluates annotations given as text. Reflection is
+   also: an attribute that leads to an object which the source does not name
+   (`__subclasses__`, `__globals__`, `__dict__`, `__self__`, `f_globals`, ...), the name
+   `__builtins__`, `operator.attrgetter` and `operator.methodcaller`, and a store to an
+   attribute of a known module, as in `json.dumps = os.remove`.
 5. A function with an effect that is used as a value, as in `map(os.remove, names)`, adds
-   `python:indirect-call:<name>`, because the analyser does not see the call.
+   `python:indirect-call:<name>`, because the analyser does not see the call. A name that
+   the body of a class binds is an attribute of the class: `class A: f = open` is such a use
+   of `open`, and `class A: import os` adds `python:indirect-call:os`.
 6. A call that starts another program (`subprocess.run`, `os.system`, `runpy.run_path`, ...) is
    returned as a `PythonCommand` when the program and its arguments are constant. The caller
    analyses it, because only the caller knows the commands. Any other such call adds
@@ -35,6 +43,10 @@ Soundness rests on these rules:
    without the reason. Every use of `sys.modules`, `sys.meta_path`, `sys.path_hooks` and
    `sys.path_importer_cache` adds the reason: they hold the modules and the objects that
    load them, so they give a way to every call.
+
+Limit of the names: the class of a value, `type(value)` or `value.__class__`, is no reason.
+A call of it makes another object of that class. For a raw open file, an archive or a
+`subprocess.Popen`, that call has an effect that the analyser does not see.
 
 The source can change its own working directory and environment. The analyser does not follow
 the order of such changes. After a call of `os.chdir` or `contextlib.chdir` anywhere in the
@@ -889,8 +901,98 @@ _FILE_NAME = "__file__"
 _HTTP_VERBS = frozenset({"get", "post", "put", "patch", "delete", "head", "options"})
 _HTTP_CLIENTS = frozenset({"requests", "httpx"})
 _HTTP_CONNECTIONS = frozenset({"http.client.HTTPConnection", "http.client.HTTPSConnection"})
-_DYNAMIC_EXEC_CALLS = frozenset({"exec", "eval", "__import__", "breakpoint"})
-_REFLECTION_CALLS = frozenset({"getattr", "setattr", "delattr", "globals", "locals", "vars"})
+# Makes a code object. Only a call whose result is not used, a check of the syntax, is
+# known to run nothing: `type(function)(code, {})` makes a function of a code object.
+_COMPILE_CALL = "compile"
+# Calls that run text or a code object as Python. `typing.get_type_hints` evaluates the
+# annotations that the source gives as text.
+_DYNAMIC_EXEC_CALLS = frozenset(
+    {
+        "__import__",
+        "breakpoint",
+        "eval",
+        "exec",
+        "sys.__breakpointhook__",
+        "sys.breakpointhook",
+        "types.CodeType",
+        "types.FunctionType",
+        "types.LambdaType",
+        "typing.ForwardRef",
+        "typing.evaluate_forward_ref",
+        "typing.get_type_hints",
+    }
+)
+# Calls that read or change an attribute by a name that is a value, or give all the names.
+_REFLECTION_CALLS = frozenset(
+    {
+        "delattr",
+        "getattr",
+        "globals",
+        "locals",
+        "operator.attrgetter",
+        "operator.methodcaller",
+        "setattr",
+        "vars",
+    }
+)
+# Attributes that lead to an object that the source does not name: the classes around a
+# class, the module and the names of a function, the function of a method, the code of a
+# function, the frames of the run.
+_REFLECTION_ATTRIBUTES = frozenset(
+    {
+        "__base__",
+        "__bases__",
+        "__builtins__",
+        "__closure__",
+        "__code__",
+        "__delattr__",
+        "__dict__",
+        "__func__",
+        "__getattr__",
+        "__getattribute__",
+        "__globals__",
+        "__loader__",
+        "__mro__",
+        "__objclass__",
+        "__self__",
+        "__setattr__",
+        "__spec__",
+        "__subclasses__",
+        "__wrapped__",
+        "ag_frame",
+        "cr_frame",
+        "f_back",
+        "f_builtins",
+        "f_globals",
+        "f_locals",
+        "gi_frame",
+        "tb_frame",
+    }
+)
+# Names that every module has, and that hold the builtins and the objects that load modules.
+_REFLECTION_NAMES = frozenset({"__builtins__", "__loader__", "__spec__"})
+# Attributes of a module that the source can store. The store has a model, or the
+# attribute is a setting or a hook of the interpreter and no name that a call goes through.
+_STORED_NAMES = frozenset(
+    {
+        "os.environ",
+        "os.environb",
+        "sys.argv",
+        "sys.displayhook",
+        "sys.dont_write_bytecode",
+        "sys.excepthook",
+        "sys.executable",
+        "sys.meta_path",
+        "sys.modules",
+        "sys.path",
+        "sys.path_hooks",
+        "sys.path_importer_cache",
+        "sys.ps1",
+        "sys.ps2",
+        "sys.tracebacklimit",
+        "sys.unraisablehook",
+    }
+)
 
 # Path method -> (effect, rule) on the path itself.
 _PATH_METHODS: dict[str, tuple[Effect, str]] = {
@@ -1025,8 +1127,20 @@ def _collect_bindings(tree: ast.Module) -> _Bindings:
                 else:
                     qualified = f"{node.module}.{alias.name}"
                     imported.setdefault(alias.asname or alias.name, set()).add(qualified)
-        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
             other.add(node.name)
+        elif isinstance(node, ast.ClassDef):
+            other.add(node.name)
+            for part in _class_scope(node):
+                if isinstance(part, ast.Name) and not isinstance(part.ctx, ast.Load):
+                    other.add(part.id)
+                elif isinstance(part, ast.Import):
+                    opaque.extend(f"python:indirect-call:{alias.name}" for alias in part.names)
+                elif isinstance(part, ast.ImportFrom):
+                    module = "." * part.level + (part.module or "")
+                    opaque.extend(
+                        f"python:indirect-call:{module}.{alias.name}" for alias in part.names
+                    )
         elif isinstance(node, ast.arg):
             other.add(node.arg)
         elif isinstance(node, ast.ExceptHandler | ast.MatchAs | ast.MatchStar):
@@ -1058,6 +1172,24 @@ def _collect_bindings(tree: ast.Module) -> _Bindings:
         opaque=opaque,
         modules=tuple(modules),
     )
+
+
+def _class_scope(node: ast.ClassDef) -> list[ast.AST]:
+    """Return the nodes of the body of a class that bind the attributes of the class.
+
+    `class A: f = open` makes `A.f`, and `class A: import os` makes `A.os`. So such a name
+    has no one known value, and the calls through such a module are not seen. The body of a
+    function or of a class in the class has its own names.
+    """
+    found: list[ast.AST] = []
+    pending: list[ast.AST] = list(node.body)
+    while pending:
+        part = pending.pop()
+        if isinstance(part, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef | ast.Lambda):
+            continue
+        found.append(part)
+        pending.extend(ast.iter_child_nodes(part))
+    return found
 
 
 def _check_module(top_level: str, opaque: list[str], modules: dict[str, None]) -> None:
@@ -1224,6 +1356,8 @@ class _Analyser:
         self._reads: dict[str, set[int]] = {}
         # id of every node that is the command of a process call.
         self._process_commands: set[int] = set()
+        # id of every call that is a statement: nothing uses its result.
+        self._unused_results: set[int] = set()
         # The methods that have a file effect when the receiver is not a known value.
         self._file_methods = _FILE_METHOD_NAMES.union(
             *(_EFFECT_METHODS.get(module, ()) for module in self._bindings.modules)
@@ -1237,6 +1371,7 @@ class _Analyser:
         calls = [node for node in nodes if isinstance(node, ast.Call)]
         calls.sort(key=lambda call: (call.lineno, call.col_offset))
         self._survey(nodes, calls)
+        self._reflection(nodes)
         for call in calls:
             self._call(call)
         self._indirect_references(nodes, calls)
@@ -1249,6 +1384,8 @@ class _Analyser:
         for node in nodes:
             if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
                 only_read.add(id(node.value))
+            if isinstance(node, ast.Expr):
+                self._unused_results.add(id(node.value))
         for call in calls:
             qualified = self._qualified_name(call.func)
             if qualified in _PROCESS_CALLS:
@@ -1273,6 +1410,42 @@ class _Analyser:
                 changes_path = qualified == _IMPORT_PATH_NAME and id(node) not in only_read
                 if changes_path or qualified in _IMPORT_OBJECT_NAMES:
                     self._add_opaque(OPAQUE_IMPORT_PATH)
+
+    def _reflection(self, nodes: list[ast.AST]) -> None:
+        """Report the ways to an object that go around the names of the source."""
+        stored_values = {
+            id(target): node.value
+            for node in nodes
+            if isinstance(node, ast.Assign)
+            for target in node.targets
+        }
+        for node in nodes:
+            if isinstance(node, ast.Name) and node.id in _REFLECTION_NAMES:
+                self._add_opaque(OPAQUE_REFLECTION)
+            if not isinstance(node, ast.Attribute):
+                continue
+            if node.attr in _REFLECTION_ATTRIBUTES:
+                self._add_opaque(OPAQUE_REFLECTION)
+            if not isinstance(node.ctx, ast.Load) and self._changes_module(
+                node, stored_values.get(id(node))
+            ):
+                self._add_opaque(OPAQUE_REFLECTION)
+
+    def _changes_module(self, target: ast.Attribute, value: ast.expr | None) -> bool:
+        """True when a store or a delete gives a name of a known module another meaning.
+
+        `json.dumps = os.remove` and `sys.x = Path("/a")` are such stores. A standard stream
+        can get another open file, because an open file has no effect of its own.
+        """
+        qualified = self._qualified_name(target)
+        if qualified is None or qualified in _STORED_NAMES:
+            return False
+        root = qualified.partition(".")[0]
+        if root not in _PURE_MODULES and root not in _MODELLED_MODULES:
+            return False
+        if qualified in _STANDARD_STREAMS and value is not None:
+            return self._evaluate(value) != _Object(_FILE)
+        return True
 
     def _indirect_references(self, nodes: list[ast.AST], calls: list[ast.Call]) -> None:
         """Report a function with an effect that is used as a value instead of being called.
@@ -1308,7 +1481,8 @@ class _Analyser:
     def _has_effect(self, qualified: str) -> bool:
         """True when calling this name can have an effect, modelled or not."""
         if (
-            qualified in _DYNAMIC_EXEC_CALLS
+            qualified == _COMPILE_CALL
+            or qualified in _DYNAMIC_EXEC_CALLS
             or qualified in _REFLECTION_CALLS
             or qualified in _CHANGE_DIRECTORY_CALLS
             or qualified in _OPEN_CALLS
@@ -1665,6 +1839,9 @@ class _Analyser:
         root, _, rest = qualified.partition(".")
         if qualified in _DYNAMIC_EXEC_CALLS:
             self._add_opaque(OPAQUE_DYNAMIC_EXEC)
+        elif qualified == _COMPILE_CALL:
+            if id(call) not in self._unused_results:
+                self._add_opaque(OPAQUE_DYNAMIC_EXEC)
         elif qualified in _REFLECTION_CALLS:
             self._add_opaque(OPAQUE_REFLECTION)
         elif qualified in _OPEN_CALLS:
