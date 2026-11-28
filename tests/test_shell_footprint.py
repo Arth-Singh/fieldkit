@@ -3519,6 +3519,32 @@ def test_a_new_text_for_a_given_file_takes_its_place() -> None:
 
 
 @pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("python3 s.py", ("/work/s.py",)),
+        ("bash d/u.sh in.txt; python3 s.py; python3 s.py", ("/work/d/u.sh", "/work/s.py")),
+        (". d/u.sh in.txt", ("/work/d/u.sh",)),
+        ("frobnicate; python3 s.py", ("/work/s.py",)),
+        ("python3 s.py; rm s.py", ("/work/s.py",)),
+        ("if [ -f flag ]; then python3 s.py; fi", ("/work/s.py",)),
+        ("python3 s.py &", ("/work/s.py",)),
+        ("cat s.py", ()),
+        ("python3 other.py", ()),
+        ("date > s.py; python3 s.py", ()),
+        ("echo 'open(\"b.txt\")' > s.py; python3 s.py", ()),
+    ],
+)
+def test_the_given_contents_that_ran_are_named(command: str, expected: tuple[str, ...]) -> None:
+    assert run_with(command).given_runs == expected
+
+
+def test_a_given_content_that_runs_through_its_interpreter_line_is_named() -> None:
+    result = analyse("./t.sh", cwd=CWD, files={"/work/t.sh": "#!/bin/sh\ncat a.txt\n"})
+    assert (R, "/work/a.txt") in effects_of(result)
+    assert result.given_runs == ("/work/t.sh",)
+
+
+@pytest.mark.parametrize(
     ("changed", "is_pattern", "path", "expected"),
     [
         ("/work/s.py", False, "/work/s.py", True),
@@ -3722,6 +3748,8 @@ def check_invariants(
     for doubt in result.doubts:
         assert doubt.reasons
         assert set(doubt.reasons) <= reasons
+    executed = {e.path for e in result.effects if e.effect is X}
+    assert set(result.given_runs) <= set(files or {}) & executed
     again = analyse(command, cwd=cwd, launchers=launchers or [], files=files, changed=changed)
     assert again == result
 

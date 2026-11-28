@@ -318,7 +318,8 @@ class ShellAnalysis:
     A content given to `analyse` is no longer the content of its file when a write or delete
     in `effects` reaches the path (see `change_reaches`) and its rule is not in
     `CONTENT_KEEPING_RULES`. `doubts` has one entry for each cause of a reason
-    `changed_script_reason(path)` in `opaque`.
+    `changed_script_reason(path)` in `opaque`. `given_runs` names each path of the given
+    contents that the command ran with the given text, each one time, in first-seen order.
     """
 
     effects: tuple[PathEffect, ...]
@@ -327,6 +328,7 @@ class ShellAnalysis:
     calls: tuple[ProgramCall, ...] = ()
     files: Mapping[str, WrittenFile] = field(default_factory=dict)
     doubts: tuple[ScriptDoubt, ...] = ()
+    given_runs: tuple[str, ...] = ()
 
 
 def exec_reason(path: str) -> str:
@@ -1157,6 +1159,8 @@ class _Analyser:
         self._clock = 0
         self._reason_times: dict[str, int] = {}
         self._doubts: dict[ScriptDoubt, None] = {}
+        # The files that ran with a content from the caller.
+        self._given_runs: dict[str, None] = {}
         # The parts that are analysed now, the outer one first.
         self._parts: list[_Part] = []
         # False from the point after which a write is not certain to run in sequence.
@@ -1210,6 +1214,7 @@ class _Analyser:
                 for path, content in self._files.written.items()
             },
             doubts=tuple(self._doubts),
+            given_runs=tuple(self._given_runs),
         )
 
     # -- recording ----------------------------------------------------------------------
@@ -1375,6 +1380,8 @@ class _Analyser:
             self.dispatch(argv, stdin, environment)
             return True
         self._effects.setdefault(PathEffect(path, Effect.EXECUTE, rule))
+        if path not in self._files.written:
+            self._given_runs.setdefault(path)
         causes = self._reasons_since(content.since)
         if content.has_changed:
             causes.append(changed_script_reason(path))
