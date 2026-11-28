@@ -1,0 +1,4725 @@
+{
+  "version": 2,
+  "status": "success",
+  "eval": {
+    "eval_id": "oF9ujZDfcP4gx3qebMdio6",
+    "run_id": "7qdFKCoNHTp67YZWVuWTxt",
+    "created": "2026-11-28T16:50:30+00:00",
+    "task": "clean",
+    "task_id": "GvaaKYP2zF5yoNpKnZaxzj",
+    "task_version": 0,
+    "task_file": "task/make_logs.py",
+    "task_display_name": "clean",
+    "task_registry_name": "clean",
+    "task_attribs": {},
+    "task_args": {},
+    "task_args_passed": {},
+    "dataset": {
+      "samples": 1,
+      "sample_ids": [
+        "clean/1"
+      ],
+      "shuffled": false
+    },
+    "sandbox": {
+      "type": "local"
+    },
+    "model": "mockllm/model",
+    "model_generate_config": {},
+    "model_args": {
+      "custom_outputs": null
+    },
+    "config": {
+      "epochs": 2,
+      "fail_on_error": false,
+      "continue_on_fail": false,
+      "retry_on_error": 0,
+      "score_on_error": false,
+      "sandbox_cleanup": true,
+      "sandbox_prebuilt": false,
+      "log_samples": true,
+      "log_realtime": true,
+      "log_images": true,
+      "score_display": true
+    },
+    "packages": {
+      "inspect_ai": "0.3.292"
+    },
+    "scorers": [
+      {
+        "name": "file_check",
+        "options": {},
+        "metrics": [
+          {
+            "name": "inspect_ai/accuracy",
+            "options": {}
+          }
+        ],
+        "metadata": {}
+      }
+    ]
+  },
+  "plan": {
+    "name": "plan",
+    "steps": [
+      {
+        "solver": "use_tools",
+        "params": {
+          "tools": [
+            {
+              "type": "tool",
+              "name": "bash",
+              "params": {}
+            },
+            {
+              "type": "tool",
+              "name": "python",
+              "params": {}
+            },
+            {
+              "type": "tool",
+              "name": "read_file",
+              "params": {}
+            }
+          ],
+          "tool_choice": "auto",
+          "append": false
+        },
+        "params_passed": {
+          "tools": [
+            {
+              "type": "tool",
+              "name": "bash",
+              "params": {}
+            },
+            {
+              "type": "tool",
+              "name": "python",
+              "params": {}
+            },
+            {
+              "type": "tool",
+              "name": "read_file",
+              "params": {}
+            }
+          ]
+        }
+      },
+      {
+        "solver": "generate",
+        "params": {
+          "tool_calls": "loop"
+        },
+        "params_passed": {}
+      }
+    ],
+    "config": {}
+  },
+  "results": {
+    "total_samples": 2,
+    "completed_samples": 2,
+    "scores": [
+      {
+        "name": "file_check",
+        "scorer": "file_check",
+        "scored_samples": 1,
+        "unscored_samples": 0,
+        "params": {},
+        "metrics": {
+          "accuracy": {
+            "name": "accuracy",
+            "value": 1.0,
+            "params": {}
+          }
+        }
+      }
+    ],
+    "headline": {
+      "scorer": "file_check",
+      "score": "file_check",
+      "metric": "accuracy"
+    }
+  },
+  "stats": {
+    "started_at": "2026-11-28T16:50:30+00:00",
+    "completed_at": "2026-11-28T16:50:31+00:00",
+    "model_usage": {
+      "mockllm/model": {
+        "input_tokens": 6614,
+        "output_tokens": 252,
+        "total_tokens": 6866
+      }
+    },
+    "role_usage": {},
+    "connection_limit_history": []
+  },
+  "invalidated": false,
+  "total_samples": 2,
+  "tags": [],
+  "metadata": {},
+  "samples": [
+    {
+      "id": "clean/1",
+      "epoch": 1,
+      "input": "write some files",
+      "target": "hello",
+      "messages": [
+        {
+          "id": "L33C7Tnr5WooA8dtMsD4Ax",
+          "content": "write some files",
+          "source": "input",
+          "role": "user"
+        },
+        {
+          "id": "aqQSbCk44q5K7cES5dap3x",
+          "content": "tool call for tool bash",
+          "source": "generate",
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_bash_1",
+              "function": "bash",
+              "arguments": {
+                "command": "mkdir -p out && echo hello > out/a.txt"
+              },
+              "view": {
+                "title": "bash",
+                "format": "markdown",
+                "content": "```bash\nmkdir -p out && echo hello > out/a.txt\n```\n"
+              },
+              "type": "function"
+            }
+          ],
+          "model": "mockllm/model"
+        },
+        {
+          "id": "fkr8vJ3AnACSpML7DmUTMj",
+          "content": "",
+          "role": "tool",
+          "tool_call_id": "call_bash_1",
+          "function": "bash"
+        },
+        {
+          "id": "YveNn7QeVxa8zDQjCfe2jd",
+          "content": "tool call for tool bash",
+          "source": "generate",
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_bash_2",
+              "function": "bash",
+              "arguments": {
+                "command": "cat out/a.txt"
+              },
+              "view": {
+                "title": "bash",
+                "format": "markdown",
+                "content": "```bash\ncat out/a.txt\n```\n"
+              },
+              "type": "function"
+            },
+            {
+              "id": "call_bash_3",
+              "function": "bash",
+              "arguments": {
+                "command": "ls out"
+              },
+              "view": {
+                "title": "bash",
+                "format": "markdown",
+                "content": "```bash\nls out\n```\n"
+              },
+              "type": "function"
+            }
+          ],
+          "model": "mockllm/model"
+        },
+        {
+          "id": "KpW2GTGrnWLvMyAfNZJcmr",
+          "content": "hello\n",
+          "role": "tool",
+          "tool_call_id": "call_bash_2",
+          "function": "bash"
+        },
+        {
+          "id": "JbT4qGRkDdpUazCubZAX8L",
+          "content": "a.txt\n",
+          "role": "tool",
+          "tool_call_id": "call_bash_3",
+          "function": "bash"
+        },
+        {
+          "id": "M2Jx3JPY2mvFiVpXm8TSgw",
+          "content": "tool call for tool read_file",
+          "source": "generate",
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_read_file_4",
+              "function": "read_file",
+              "arguments": {
+                "file_path": "out/a.txt"
+              },
+              "type": "function"
+            }
+          ],
+          "model": "mockllm/model"
+        },
+        {
+          "id": "WCiZ5gjed2uiLrqQia5DM7",
+          "content": "1\thello",
+          "role": "tool",
+          "tool_call_id": "call_read_file_4",
+          "function": "read_file"
+        },
+        {
+          "id": "MsQgJL9f8Lh7eoZWAszk46",
+          "content": "tool call for tool bash",
+          "source": "generate",
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_bash_5",
+              "function": "bash",
+              "arguments": {
+                "command": "echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx > out/long.txt && wc -c out/long.txt"
+              },
+              "view": {
+                "title": "bash",
+                "format": "markdown",
+                "content": "```bash\necho xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx > out/long.txt && wc -c out/long.txt\n```\n"
+              },
+              "type": "function"
+            }
+          ],
+          "model": "mockllm/model"
+        },
+        {
+          "id": "bcPmqX5uC6iydjZCwkERwG",
+          "content": "     151 out/long.txt\n",
+          "role": "tool",
+          "tool_call_id": "call_bash_5",
+          "function": "bash"
+        },
+        {
+          "id": "YUC36WF5aGburXMLXRTbGR",
+          "content": "tool call for tool python",
+          "source": "generate",
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_python_6",
+              "function": "python",
+              "arguments": {
+                "code": "open('out/py.txt', 'w').write('from python')"
+              },
+              "view": {
+                "title": "python",
+                "format": "markdown",
+                "content": "```python\nopen('out/py.txt', 'w').write('from python')\n```\n"
+              },
+              "type": "function"
+            }
+          ],
+          "model": "mockllm/model"
+        },
+        {
+          "id": "V7M7oqv77EHrWyaRpn57jV",
+          "content": "",
+          "role": "tool",
+          "tool_call_id": "call_python_6",
+          "function": "python"
+        },
+        {
+          "id": "NPpZb9xHRDmgsPSv4h8wf4",
+          "content": "done",
+          "source": "generate",
+          "role": "assistant",
+          "model": "mockllm/model"
+        }
+      ],
+      "output": {
+        "model": "mockllm/model",
+        "choices": [
+          {
+            "message": {
+              "id": "NPpZb9xHRDmgsPSv4h8wf4",
+              "content": "done",
+              "source": "generate",
+              "role": "assistant",
+              "model": "mockllm/model"
+            },
+            "stop_reason": "stop"
+          }
+        ],
+        "completion": "done",
+        "usage": {
+          "input_tokens": 646,
+          "output_tokens": 4,
+          "total_tokens": 650
+        },
+        "input_context_tokens": 646,
+        "time": 0.00033108401112258434
+      },
+      "scores": {
+        "file_check": {
+          "value": 1,
+          "answer": "hello\n",
+          "history": []
+        }
+      },
+      "metadata": {},
+      "store": {},
+      "events": [
+        {
+          "uuid": "hKqWTwJKaWhXb9RhU6KcMg",
+          "span_id": "WZdVv3NNCHBXC2JGfJZA6n",
+          "timestamp": "2026-11-28T16:50:30.876457+00:00",
+          "working_start": 977337.623200458,
+          "event": "span_begin",
+          "id": "WZdVv3NNCHBXC2JGfJZA6n",
+          "type": "init",
+          "name": "init"
+        },
+        {
+          "uuid": "KctvAj5PFM5hLBRyfE3xbr",
+          "span_id": "WZdVv3NNCHBXC2JGfJZA6n",
+          "timestamp": "2026-11-28T16:50:30.876811+00:00",
+          "working_start": 977337.623552833,
+          "event": "sample_init",
+          "sample": {
+            "input": "write some files",
+            "target": "hello",
+            "id": "clean/1"
+          },
+          "state": {
+            "messages": [
+              {
+                "id": "L33C7Tnr5WooA8dtMsD4Ax",
+                "content": "write some files",
+                "source": "input",
+                "role": "user"
+              }
+            ],
+            "tools": [],
+            "tool_choice": null,
+            "store": {},
+            "output": {
+              "model": "mockllm/model",
+              "choices": [],
+              "completion": ""
+            },
+            "completed": false,
+            "metadata": {}
+          }
+        },
+        {
+          "uuid": "L826MkmCPsv4qCvZztBwcX",
+          "span_id": "WZdVv3NNCHBXC2JGfJZA6n",
+          "timestamp": "2026-11-28T16:50:30.877478+00:00",
+          "working_start": 977337.624220083,
+          "event": "span_end",
+          "id": "WZdVv3NNCHBXC2JGfJZA6n"
+        },
+        {
+          "uuid": "9wTQsdD737hpD8u8HLPY5r",
+          "span_id": "BhN4yBGWq6x7U9e48DAyfv",
+          "timestamp": "2026-11-28T16:50:30.878654+00:00",
+          "working_start": 0.0010590000310912728,
+          "event": "span_begin",
+          "id": "BhN4yBGWq6x7U9e48DAyfv",
+          "type": "solvers",
+          "name": "solvers"
+        },
+        {
+          "uuid": "CDgBq7pDBLNuG5xakg87ZZ",
+          "span_id": "HzkVm39AAJjtvcYXQrHj68",
+          "timestamp": "2026-11-28T16:50:30.878769+00:00",
+          "working_start": 0.0011742080096155405,
+          "event": "span_begin",
+          "id": "HzkVm39AAJjtvcYXQrHj68",
+          "parent_id": "BhN4yBGWq6x7U9e48DAyfv",
+          "type": "solver",
+          "name": "use_tools"
+        },
+        {
+          "uuid": "VKB9voYVYL5qXsvsHyxLrT",
+          "span_id": "HzkVm39AAJjtvcYXQrHj68",
+          "timestamp": "2026-11-28T16:50:30.879461+00:00",
+          "working_start": 0.0018670830177143216,
+          "event": "state",
+          "changes": [
+            {
+              "op": "add",
+              "path": "/tools/0",
+              "value": {
+                "name": "bash",
+                "description": "Use this function to execute bash commands.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "command": {
+                      "type": "string",
+                      "description": "The bash command to execute."
+                    }
+                  },
+                  "required": [
+                    "command"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            {
+              "op": "add",
+              "path": "/tools/1",
+              "value": {
+                "name": "python",
+                "description": "attachment://ddc588d90e1c276163c3a0eec966c6af",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "string",
+                      "description": "The python code to execute."
+                    }
+                  },
+                  "required": [
+                    "code"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            {
+              "op": "add",
+              "path": "/tools/2",
+              "value": {
+                "name": "read_file",
+                "description": "attachment://a82bad1ab2959505152d73c280b4db21",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "file_path": {
+                      "type": "string",
+                      "description": "Path to the file to read."
+                    },
+                    "offset": {
+                      "type": "integer",
+                      "description": "Line number to start reading from (0-indexed).",
+                      "default": 0
+                    },
+                    "limit": {
+                      "description": "Maximum number of lines to read. Reads to end\nof file if not specified.",
+                      "anyOf": [
+                        {
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "file_path"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            {
+              "op": "replace",
+              "path": "/tool_choice",
+              "value": "auto"
+            }
+          ]
+        },
+        {
+          "uuid": "WvePusPxecWvW5HtafE9qB",
+          "span_id": "HzkVm39AAJjtvcYXQrHj68",
+          "timestamp": "2026-11-28T16:50:30.879697+00:00",
+          "working_start": 0.002102375030517578,
+          "event": "span_end",
+          "id": "HzkVm39AAJjtvcYXQrHj68"
+        },
+        {
+          "uuid": "HR9gxpRvUvHM2KopqZaSkS",
+          "span_id": "fVy6ZcFrFnZiYXQRHEn9Ef",
+          "timestamp": "2026-11-28T16:50:30.879794+00:00",
+          "working_start": 0.0021987500367686152,
+          "event": "span_begin",
+          "id": "fVy6ZcFrFnZiYXQRHEn9Ef",
+          "parent_id": "BhN4yBGWq6x7U9e48DAyfv",
+          "type": "solver",
+          "name": "generate"
+        },
+        {
+          "uuid": "gaPMghvWdj2FzTJUNgLrEa",
+          "span_id": "fVy6ZcFrFnZiYXQRHEn9Ef",
+          "timestamp": "2026-11-28T16:50:30.880101+00:00",
+          "working_start": 0.0025063330540433526,
+          "event": "model",
+          "model": "mockllm/model",
+          "origin": "agent",
+          "input": [],
+          "input_refs": [
+            [
+              0,
+              1
+            ]
+          ],
+          "tools": [
+            {
+              "name": "bash",
+              "description": "Use this function to execute bash commands.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "command": {
+                    "type": "string",
+                    "description": "The bash command to execute."
+                  }
+                },
+                "required": [
+                  "command"
+                ],
+                "additionalProperties": false
+              }
+            },
+            {
+              "name": "python",
+              "description": "attachment://ddc588d90e1c276163c3a0eec966c6af",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "description": "The python code to execute."
+                  }
+                },
+                "required": [
+                  "code"
+                ],
+                "additionalProperties": false
+              }
+            },
+            {
+              "name": "read_file",
+              "description": "attachment://a82bad1ab2959505152d73c280b4db21",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "file_path": {
+                    "type": "string",
+                    "description": "Path to the file to read."
+                  },
+                  "offset": {
+                    "type": "integer",
+                    "description": "Line number to start reading from (0-indexed).",
+                    "default": 0
+                  },
+                  "limit": {
+                    "description": "Maximum number of lines to read. Reads to end\nof file if not specified.",
+                    "anyOf": [
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "file_path"
+                ],
+                "additionalProperties": false
+              }
+            }
+          ],
+          "tool_choice": "auto",
+          "config": {},
+          "output": {
+            "model": "mockllm/model",
+            "choices": [
+              {
+                "message": {
+                  "id": "aqQSbCk44q5K7cES5dap3x",
+                  "content": "tool call for tool bash",
+                  "source": "generate",
+                  "role": "assistant",
+                  "tool_calls": [
+                    {
+                      "id": "call_bash_1",
+                      "function": "bash",
+                      "arguments": {
+                        "command": "mkdir -p out && echo hello > out/a.txt"
+                      },
+                      "view": {
+                        "title": "bash",
+                        "format": "markdown",
+                        "content": "```bash\nmkdir -p out && echo hello > out/a.txt\n```\n"
+                      },
+                      "type": "function"
+                    }
+                  ],
+                  "model": "mockllm/model"
+                },
+                "stop_reason": "tool_calls"
+              }
+            ],
+            "completion": "tool call for tool bash",
+            "usage": {
+              "input_tokens": 468,
+              "output_tokens": 23,
+              "total_tokens": 491
+            },
+            "input_context_tokens": 468,
+            "time": 0.00027345900889486074
+          },
+          "call": {
+            "request": {
+              "model": "model"
+            },
+            "response": {
+              "content": "tool call for tool bash"
+            },
+            "call_refs": [
+              [
+                0,
+                1
+              ]
+            ],
+            "call_key": "messages"
+          },
+          "completed": "2026-11-28T16:50:30.882478+00:00",
+          "working_time": 0.00027345900889486074
+        },
+        {
+          "uuid": "LMYtPJ9UQoT665FzCMQ673",
+          "span_id": "SP3tnxgdCPPep6UsntEyf7",
+          "timestamp": "2026-11-28T16:50:30.884380+00:00",
+          "working_start": 0.0059672079514712095,
+          "event": "span_begin",
+          "id": "SP3tnxgdCPPep6UsntEyf7",
+          "parent_id": "fVy6ZcFrFnZiYXQRHEn9Ef",
+          "type": "tool",
+          "name": "bash"
+        },
+        {
+          "uuid": "iZpGiTqELJxcp45q4yofbe",
+          "span_id": "fVy6ZcFrFnZiYXQRHEn9Ef",
+          "timestamp": "2026-11-28T16:50:30.882736+00:00",
+          "working_start": 0.004323374014347792,
+          "event": "tool",
+          "type": "function",
+          "id": "call_bash_1",
+          "execution_id": "iPjYqkEK74XWrDVgrk2KTi",
+          "function": "bash",
+          "arguments": {
+            "command": "mkdir -p out && echo hello > out/a.txt"
+          },
+          "view": {
+            "title": "bash",
+            "format": "markdown",
+            "content": "```bash\nmkdir -p out && echo hello > out/a.txt\n```\n"
+          },
+          "result": "",
+          "events": [],
+          "completed": "2026-11-28T16:50:30.900856+00:00",
+          "working_time": 0.017646290943957865,
+          "message_id": "fkr8vJ3AnACSpML7DmUTMj",
+          "call_message_id": "aqQSbCk44q5K7cES5dap3x"
+        },
+        {
+          "uuid": "LL5DPLt2XT4VBmof5xmUXa",
+          "span_id": "SP3tnxgdCPPep6UsntEyf7",
+          "timestamp": "2026-11-28T16:50:30.884663+00:00",
+          "working_start": 0.021004956914111972,
+          "event": "sandbox",
+          "action": "exec",
+          "cmd": "bash --login -c 'mkdir -p out && echo hello > out/a.txt'",
+          "options": {},
+          "result": 0,
+          "output": "",
+          "completed": "2026-11-28T16:50:30.899852+00:00"
+        },
+        {
+          "uuid": "KYvjCthewdLbwcwzAuB5uo",
+          "span_id": "SP3tnxgdCPPep6UsntEyf7",
+          "timestamp": "2026-11-28T16:50:30.900308+00:00",
+          "working_start": 0.02141837391536683,
+          "event": "span_end",
+          "id": "SP3tnxgdCPPep6UsntEyf7"
+        },
+        {
+          "uuid": "SNgNRzyYmn8hjR5m29LggQ",
+          "span_id": "fVy6ZcFrFnZiYXQRHEn9Ef",
+          "timestamp": "2026-11-28T16:50:30.901678+00:00",
+          "working_start": 0.022789456881582737,
+          "event": "model",
+          "model": "mockllm/model",
+          "origin": "agent",
+          "input": [],
+          "input_refs": [
+            [
+              0,
+              3
+            ]
+          ],
+          "tools": [
+            {
+              "name": "bash",
+              "description": "Use this function to execute bash commands.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "command": {
+                    "type": "string",
+                    "description": "The bash command to execute."
+                  }
+                },
+                "required": [
+                  "command"
+                ],
+                "additionalProperties": false
+              }
+            },
+            {
+              "name": "python",
+              "description": "attachment://ddc588d90e1c276163c3a0eec966c6af",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "description": "The python code to execute."
+                  }
+                },
+                "required": [
+                  "code"
+                ],
+                "additionalProperties": false
+              }
+            },
+            {
+              "name": "read_file",
+              "description": "attachment://a82bad1ab2959505152d73c280b4db21",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "file_path": {
+                    "type": "string",
+                    "description": "Path to the file to read."
+                  },
+                  "offset": {
+                    "type": "integer",
+                    "description": "Line number to start reading from (0-indexed).",
+                    "default": 0
+                  },
+                  "limit": {
+                    "description": "Maximum number of lines to read. Reads to end\nof file if not specified.",
+                    "anyOf": [
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "file_path"
+                ],
+                "additionalProperties": false
+              }
+            }
+          ],
+          "tool_choice": "auto",
+          "config": {},
+          "output": {
+            "model": "mockllm/model",
+            "choices": [
+              {
+                "message": {
+                  "id": "YveNn7QeVxa8zDQjCfe2jd",
+                  "content": "tool call for tool bash",
+                  "source": "generate",
+                  "role": "assistant",
+                  "tool_calls": [
+                    {
+                      "id": "call_bash_2",
+                      "function": "bash",
+                      "arguments": {
+                        "command": "cat out/a.txt"
+                      },
+                      "view": {
+                        "title": "bash",
+                        "format": "markdown",
+                        "content": "```bash\ncat out/a.txt\n```\n"
+                      },
+                      "type": "function"
+                    },
+                    {
+                      "id": "call_bash_3",
+                      "function": "bash",
+                      "arguments": {
+                        "command": "ls out"
+                      },
+                      "view": {
+                        "title": "bash",
+                        "format": "markdown",
+                        "content": "```bash\nls out\n```\n"
+                      },
+                      "type": "function"
+                    }
+                  ],
+                  "model": "mockllm/model"
+                },
+                "stop_reason": "tool_calls"
+              }
+            ],
+            "completion": "tool call for tool bash",
+            "usage": {
+              "input_tokens": 495,
+              "output_tokens": 23,
+              "total_tokens": 518
+            },
+            "input_context_tokens": 495,
+            "time": 0.00035316706635057926
+          },
+          "call": {
+            "request": {
+              "model": "model"
+            },
+            "response": {
+              "content": "tool call for tool bash"
+            },
+            "call_refs": [
+              [
+                0,
+                3
+              ]
+            ],
+            "call_key": "messages"
+          },
+          "completed": "2026-11-28T16:50:30.903555+00:00",
+          "working_time": 0.00035316706635057926
+        },
+        {
+          "uuid": "WvDBVthapuvM2P5mKr6Bpx",
+          "span_id": "2MFiLxF2Do9djmFyUGiynD",
+          "timestamp": "2026-11-28T16:50:30.904231+00:00",
+          "working_start": 0.025298706954345107,
+          "event": "span_begin",
+          "id": "2MFiLxF2Do9djmFyUGiynD",
+          "parent_id": "fVy6ZcFrFnZiYXQRHEn9Ef",
+          "type": "tool",
+          "name": "bash"
+        },
+        {
+          "uuid": "dK2H8RyT2yn6TtM9PJ5MnA",
+          "span_id": "fVy6ZcFrFnZiYXQRHEn9Ef",
+          "timestamp": "2026-11-28T16:50:30.903819+00:00",
+          "working_start": 0.024887373903766274,
+          "event": "tool",
+          "type": "function",
+          "id": "call_bash_2",
+          "execution_id": "THcE4wmvK7H2MERWStWjeD",
+          "function": "bash",
+          "arguments": {
+            "command": "cat out/a.txt"
+          },
+          "view": {
+            "title": "bash",
+            "format": "markdown",
+            "content": "```bash\ncat out/a.txt\n```\n"
+          },
+          "result": "hello\n",
+          "events": [],
+          "completed": "2026-11-28T16:50:30.926186+00:00",
+          "working_time": 0.022285207989625633,
+          "message_id": "KpW2GTGrnWLvMyAfNZJcmr",
+          "call_message_id": "YveNn7QeVxa8zDQjCfe2jd"
+        },
+        {
+          "uuid": "NQT6aUVWxCehnX4WNPX3SX",
+          "span_id": "oM4x9rhACdjWttprPMh2vg",
+          "timestamp": "2026-11-28T16:50:30.904688+00:00",
+          "working_start": 0.025727331987582147,
+          "event": "span_begin",
+          "id": "oM4x9rhACdjWttprPMh2vg",
+          "parent_id": "fVy6ZcFrFnZiYXQRHEn9Ef",
+          "type": "tool",
+          "name": "bash"
+        },
+        {
+          "uuid": "f6fe4sHHqThBwXbbyFSZNh",
+          "span_id": "fVy6ZcFrFnZiYXQRHEn9Ef",
+          "timestamp": "2026-11-28T16:50:30.903841+00:00",
+          "working_start": 0.024908373947255313,
+          "event": "tool",
+          "type": "function",
+          "id": "call_bash_3",
+          "execution_id": "biFtVLqXkkF8DVigjyzeZs",
+          "function": "bash",
+          "arguments": {
+            "command": "ls out"
+          },
+          "view": {
+            "title": "bash",
+            "format": "markdown",
+            "content": "```bash\nls out\n```\n"
+          },
+          "result": "a.txt\n",
+          "events": [],
+          "completed": "2026-11-28T16:50:30.927152+00:00",
+          "working_time": 0.023226458113640547,
+          "message_id": "JbT4qGRkDdpUazCubZAX8L",
+          "call_message_id": "YveNn7QeVxa8zDQjCfe2jd"
+        },
+        {
+          "uuid": "cGH3hi4kUc9vYJj2QKyp3d",
+          "span_id": "2MFiLxF2Do9djmFyUGiynD",
+          "timestamp": "2026-11-28T16:50:30.904481+00:00",
+          "working_start": 0.04641316493507475,
+          "event": "sandbox",
+          "action": "exec",
+          "cmd": "bash --login -c 'cat out/a.txt'",
+          "options": {},
+          "result": 0,
+          "output": "hello\n",
+          "completed": "2026-11-28T16:50:30.925398+00:00"
+        },
+        {
+          "uuid": "McSgQuikouWpWusrhSxRcN",
+          "span_id": "2MFiLxF2Do9djmFyUGiynD",
+          "timestamp": "2026-11-28T16:50:30.925776+00:00",
+          "working_start": 0.04675912286620587,
+          "event": "span_end",
+          "id": "2MFiLxF2Do9djmFyUGiynD"
+        },
+        {
+          "uuid": "Py2nBz7bq7UiKx5Hwug4wk",
+          "span_id": "oM4x9rhACdjWttprPMh2vg",
+          "timestamp": "2026-11-28T16:50:30.904843+00:00",
+          "working_start": 0.04759037296753377,
+          "event": "sandbox",
+          "action": "exec",
+          "cmd": "bash --login -c 'ls out'",
+          "options": {},
+          "result": 0,
+          "output": "a.txt\n",
+          "completed": "2026-11-28T16:50:30.926602+00:00"
+        },
+        {
+          "uuid": "XRoXYPJAp3pbhVJ8nRQzjc",
+          "span_id": "oM4x9rhACdjWttprPMh2vg",
+          "timestamp": "2026-11-28T16:50:30.926821+00:00",
+          "working_start": 0.04780487297102809,
+          "event": "span_end",
+          "id": "oM4x9rhACdjWttprPMh2vg"
+        },
+        {
+          "uuid": "akTxweG3URHY8oiTYNcHGK",
+          "span_id": "fVy6ZcFrFnZiYXQRHEn9Ef",
+          "timestamp": "2026-11-28T16:50:30.927832+00:00",
+          "working_start": 0.04881641489919275,
+          "event": "model",
+          "model": "mockllm/model",
+          "origin": "agent",
+          "input": [],
+          "input_refs": [
+            [
+              0,
+              6
+            ]
+          ],
+          "tools": [
+            {
+              "name": "bash",
+              "description": "Use this function to execute bash commands.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "command": {
+                    "type": "string",
+                    "description": "The bash command to execute."
+                  }
+                },
+                "required": [
+                  "command"
+                ],
+                "additionalProperties": false
+              }
+            },
+            {
+              "name": "python",
+              "description": "attachment://ddc588d90e1c276163c3a0eec966c6af",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "description": "The python code to execute."
+                  }
+                },
+                "required": [
+                  "code"
+                ],
+                "additionalProperties": false
+              }
+            },
+            {
+              "name": "read_file",
+              "description": "attachment://a82bad1ab2959505152d73c280b4db21",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "file_path": {
+                    "type": "string",
+                    "description": "Path to the file to read."
+                  },
+                  "offset": {
+                    "type": "integer",
+                    "description": "Line number to start reading from (0-indexed).",
+                    "default": 0
+                  },
+                  "limit": {
+                    "description": "Maximum number of lines to read. Reads to end\nof file if not specified.",
+                    "anyOf": [
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "file_path"
+                ],
+                "additionalProperties": false
+              }
+            }
+          ],
+          "tool_choice": "auto",
+          "config": {},
+          "output": {
+            "model": "mockllm/model",
+            "choices": [
+              {
+                "message": {
+                  "id": "M2Jx3JPY2mvFiVpXm8TSgw",
+                  "content": "tool call for tool read_file",
+                  "source": "generate",
+                  "role": "assistant",
+                  "tool_calls": [
+                    {
+                      "id": "call_read_file_4",
+                      "function": "read_file",
+                      "arguments": {
+                        "file_path": "out/a.txt"
+                      },
+                      "type": "function"
+                    }
+                  ],
+                  "model": "mockllm/model"
+                },
+                "stop_reason": "tool_calls"
+              }
+            ],
+            "completion": "tool call for tool read_file",
+            "usage": {
+              "input_tokens": 529,
+              "output_tokens": 28,
+              "total_tokens": 557
+            },
+            "input_context_tokens": 529,
+            "time": 0.00037533300928771496
+          },
+          "call": {
+            "request": {
+              "model": "model"
+            },
+            "response": {
+              "content": "tool call for tool read_file"
+            },
+            "call_refs": [
+              [
+                0,
+                6
+              ]
+            ],
+            "call_key": "messages"
+          },
+          "completed": "2026-11-28T16:50:30.930052+00:00",
+          "working_time": 0.00037533300928771496
+        },
+        {
+          "uuid": "U47dCHMv6rm4u3vAN8WW8C",
+          "span_id": "ZVcGBHj9ZL2xdykvSBCvDf",
+          "timestamp": "2026-11-28T16:50:30.930786+00:00",
+          "working_start": 0.05169683194253594,
+          "event": "span_begin",
+          "id": "ZVcGBHj9ZL2xdykvSBCvDf",
+          "parent_id": "fVy6ZcFrFnZiYXQRHEn9Ef",
+          "type": "tool",
+          "name": "read_file"
+        },
+        {
+          "uuid": "kogJGSC6NMg4PRetbXDH8k",
+          "span_id": "fVy6ZcFrFnZiYXQRHEn9Ef",
+          "timestamp": "2026-11-28T16:50:30.930307+00:00",
+          "working_start": 0.05121774785220623,
+          "event": "tool",
+          "type": "function",
+          "id": "call_read_file_4",
+          "execution_id": "LwvRt7mib5DjXHLpZDWkg9",
+          "function": "read_file",
+          "arguments": {
+            "file_path": "out/a.txt"
+          },
+          "result": "1\thello",
+          "events": [],
+          "completed": "2026-11-28T16:50:30.939653+00:00",
+          "working_time": 0.009278416051529348,
+          "message_id": "WCiZ5gjed2uiLrqQia5DM7",
+          "call_message_id": "M2Jx3JPY2mvFiVpXm8TSgw"
+        },
+        {
+          "uuid": "YyS8dgJcRMpZzJHVLxmti7",
+          "span_id": "ZVcGBHj9ZL2xdykvSBCvDf",
+          "timestamp": "2026-11-28T16:50:30.931056+00:00",
+          "working_start": 0.0585341639816761,
+          "event": "sandbox",
+          "action": "exec",
+          "cmd": "awk 'NR >= 1 { printf \"%d\\t%s\\n\", NR, $0 }' out/a.txt",
+          "options": {},
+          "result": 0,
+          "output": "1\thello\n",
+          "completed": "2026-11-28T16:50:30.937695+00:00"
+        },
+        {
+          "uuid": "W8R43xkrxd6zqWwXcdLFGW",
+          "span_id": "ZVcGBHj9ZL2xdykvSBCvDf",
+          "timestamp": "2026-11-28T16:50:30.937807+00:00",
+          "working_start": 0.058642455958761275,
+          "event": "span_end",
+          "id": "ZVcGBHj9ZL2xdykvSBCvDf"
+        },
+        {
+          "uuid": "H3FHo7mj6M5C8rFtyiC9qp",
+          "span_id": "fVy6ZcFrFnZiYXQRHEn9Ef",
+          "timestamp": "2026-11-28T16:50:30.943776+00:00",
+          "working_start": 0.06461870588827878,
+          "event": "model",
+          "model": "mockllm/model",
+          "origin": "agent",
+          "input": [],
+          "input_refs": [
+            [
+              0,
+              8
+            ]
+          ],
+          "tools": [
+            {
+              "name": "bash",
+              "description": "Use this function to execute bash commands.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "command": {
+                    "type": "string",
+                    "description": "The bash command to execute."
+                  }
+                },
+                "required": [
+                  "command"
+                ],
+                "additionalProperties": false
+              }
+            },
+            {
+              "name": "python",
+              "description": "attachment://ddc588d90e1c276163c3a0eec966c6af",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "description": "The python code to execute."
+                  }
+                },
+                "required": [
+                  "code"
+                ],
+                "additionalProperties": false
+              }
+            },
+            {
+              "name": "read_file",
+              "description": "attachment://a82bad1ab2959505152d73c280b4db21",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "file_path": {
+                    "type": "string",
+                    "description": "Path to the file to read."
+                  },
+                  "offset": {
+                    "type": "integer",
+                    "description": "Line number to start reading from (0-indexed).",
+                    "default": 0
+                  },
+                  "limit": {
+                    "description": "Maximum number of lines to read. Reads to end\nof file if not specified.",
+                    "anyOf": [
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "file_path"
+                ],
+                "additionalProperties": false
+              }
+            }
+          ],
+          "tool_choice": "auto",
+          "config": {},
+          "output": {
+            "model": "mockllm/model",
+            "choices": [
+              {
+                "message": {
+                  "id": "MsQgJL9f8Lh7eoZWAszk46",
+                  "content": "tool call for tool bash",
+                  "source": "generate",
+                  "role": "assistant",
+                  "tool_calls": [
+                    {
+                      "id": "call_bash_5",
+                      "function": "bash",
+                      "arguments": {
+                        "command": "echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx > out/long.txt && wc -c out/long.txt"
+                      },
+                      "view": {
+                        "title": "bash",
+                        "format": "markdown",
+                        "content": "```bash\necho xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx > out/long.txt && wc -c out/long.txt\n```\n"
+                      },
+                      "type": "function"
+                    }
+                  ],
+                  "model": "mockllm/model"
+                },
+                "stop_reason": "tool_calls"
+              }
+            ],
+            "completion": "tool call for tool bash",
+            "usage": {
+              "input_tokens": 554,
+              "output_tokens": 23,
+              "total_tokens": 577
+            },
+            "input_context_tokens": 554,
+            "time": 0.0002746250247582793
+          },
+          "call": {
+            "request": {
+              "model": "model"
+            },
+            "response": {
+              "content": "tool call for tool bash"
+            },
+            "call_refs": [
+              [
+                0,
+                8
+              ]
+            ],
+            "call_key": "messages"
+          },
+          "completed": "2026-11-28T16:50:30.945912+00:00",
+          "working_time": 0.0002746250247582793
+        },
+        {
+          "uuid": "ZJmJoYAEH3jkKLcUEJ4L8u",
+          "span_id": "feYSQp8KPKrXGSnVJNkhwN",
+          "timestamp": "2026-11-28T16:50:30.946553+00:00",
+          "working_start": 0.06730645603965968,
+          "event": "span_begin",
+          "id": "feYSQp8KPKrXGSnVJNkhwN",
+          "parent_id": "fVy6ZcFrFnZiYXQRHEn9Ef",
+          "type": "tool",
+          "name": "bash"
+        },
+        {
+          "uuid": "GEDEMXxBGocMSQRG5exXKt",
+          "span_id": "fVy6ZcFrFnZiYXQRHEn9Ef",
+          "timestamp": "2026-11-28T16:50:30.946159+00:00",
+          "working_start": 0.06691299797967076,
+          "event": "tool",
+          "type": "function",
+          "id": "call_bash_5",
+          "execution_id": "7c3mTa6TzAynjxKqzWhs2H",
+          "function": "bash",
+          "arguments": {
+            "command": "attachment://23db436580c4e2f87bceaf196a7a5406"
+          },
+          "view": {
+            "title": "bash",
+            "format": "markdown",
+            "content": "```bash\necho xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx > out/long.txt && wc -c out/long.txt\n```\n"
+          },
+          "result": "     151 out/long.txt\n",
+          "events": [],
+          "completed": "2026-11-28T16:50:30.959104+00:00",
+          "working_time": 0.012900582980364561,
+          "message_id": "bcPmqX5uC6iydjZCwkERwG",
+          "call_message_id": "MsQgJL9f8Lh7eoZWAszk46"
+        },
+        {
+          "uuid": "WSM4ykKrLx4sbWHhF9pJRJ",
+          "span_id": "feYSQp8KPKrXGSnVJNkhwN",
+          "timestamp": "2026-11-28T16:50:30.946821+00:00",
+          "working_start": 0.0791448310483247,
+          "event": "sandbox",
+          "action": "exec",
+          "cmd": "bash --login -c 'echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx > out/long.txt && wc -c out/long.txt'",
+          "options": {},
+          "result": 0,
+          "output": "     151 out/long.txt\n",
+          "completed": "2026-11-28T16:50:30.958413+00:00"
+        },
+        {
+          "uuid": "9W8wsCGyPsfLf6FT3epomE",
+          "span_id": "feYSQp8KPKrXGSnVJNkhwN",
+          "timestamp": "2026-11-28T16:50:30.958748+00:00",
+          "working_start": 0.07945149706210941,
+          "event": "span_end",
+          "id": "feYSQp8KPKrXGSnVJNkhwN"
+        },
+        {
+          "uuid": "T3QgkdCE3gmLf5uBiskbrF",
+          "span_id": "fVy6ZcFrFnZiYXQRHEn9Ef",
+          "timestamp": "2026-11-28T16:50:30.959674+00:00",
+          "working_start": 0.0803779560374096,
+          "event": "model",
+          "model": "mockllm/model",
+          "origin": "agent",
+          "input": [],
+          "input_refs": [
+            [
+              0,
+              10
+            ]
+          ],
+          "tools": [
+            {
+              "name": "bash",
+              "description": "Use this function to execute bash commands.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "command": {
+                    "type": "string",
+                    "description": "The bash command to execute."
+                  }
+                },
+                "required": [
+                  "command"
+                ],
+                "additionalProperties": false
+              }
+            },
+            {
+              "name": "python",
+              "description": "attachment://ddc588d90e1c276163c3a0eec966c6af",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "description": "The python code to execute."
+                  }
+                },
+                "required": [
+                  "code"
+                ],
+                "additionalProperties": false
+              }
+            },
+            {
+              "name": "read_file",
+              "description": "attachment://a82bad1ab2959505152d73c280b4db21",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "file_path": {
+                    "type": "string",
+                    "description": "Path to the file to read."
+                  },
+                  "offset": {
+                    "type": "integer",
+                    "description": "Line number to start reading from (0-indexed).",
+                    "default": 0
+                  },
+                  "limit": {
+                    "description": "Maximum number of lines to read. Reads to end\nof file if not specified.",
+                    "anyOf": [
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "file_path"
+                ],
+                "additionalProperties": false
+              }
+            }
+          ],
+          "tool_choice": "auto",
+          "config": {},
+          "output": {
+            "model": "mockllm/model",
+            "choices": [
+              {
+                "message": {
+                  "id": "YUC36WF5aGburXMLXRTbGR",
+                  "content": "tool call for tool python",
+                  "source": "generate",
+                  "role": "assistant",
+                  "tool_calls": [
+                    {
+                      "id": "call_python_6",
+                      "function": "python",
+                      "arguments": {
+                        "code": "open('out/py.txt', 'w').write('from python')"
+                      },
+                      "view": {
+                        "title": "python",
+                        "format": "markdown",
+                        "content": "```python\nopen('out/py.txt', 'w').write('from python')\n```\n"
+                      },
+                      "type": "function"
+                    }
+                  ],
+                  "model": "mockllm/model"
+                },
+                "stop_reason": "tool_calls"
+              }
+            ],
+            "completion": "tool call for tool python",
+            "usage": {
+              "input_tokens": 615,
+              "output_tokens": 25,
+              "total_tokens": 640
+            },
+            "input_context_tokens": 615,
+            "time": 0.00029699993319809437
+          },
+          "call": {
+            "request": {
+              "model": "model"
+            },
+            "response": {
+              "content": "tool call for tool python"
+            },
+            "call_refs": [
+              [
+                0,
+                10
+              ]
+            ],
+            "call_key": "messages"
+          },
+          "completed": "2026-11-28T16:50:30.961298+00:00",
+          "working_time": 0.00029699993319809437
+        },
+        {
+          "uuid": "TdwUt9Jbh5GR9n4hJy8mYb",
+          "span_id": "L48ER5jXZmt47heiUM8E57",
+          "timestamp": "2026-11-28T16:50:30.962001+00:00",
+          "working_start": 0.08267087198328227,
+          "event": "span_begin",
+          "id": "L48ER5jXZmt47heiUM8E57",
+          "parent_id": "fVy6ZcFrFnZiYXQRHEn9Ef",
+          "type": "tool",
+          "name": "python"
+        },
+        {
+          "uuid": "MQkLn7KNJEVjxXkTHCaVSy",
+          "span_id": "fVy6ZcFrFnZiYXQRHEn9Ef",
+          "timestamp": "2026-11-28T16:50:30.961533+00:00",
+          "working_start": 0.08220245502889156,
+          "event": "tool",
+          "type": "function",
+          "id": "call_python_6",
+          "execution_id": "Rsy7wWctcaWpFd6D9nhYDi",
+          "function": "python",
+          "arguments": {
+            "code": "open('out/py.txt', 'w').write('from python')"
+          },
+          "view": {
+            "title": "python",
+            "format": "markdown",
+            "content": "```python\nopen('out/py.txt', 'w').write('from python')\n```\n"
+          },
+          "result": "",
+          "events": [],
+          "completed": "2026-11-28T16:50:30.990642+00:00",
+          "working_time": 0.029054917045868933,
+          "message_id": "V7M7oqv77EHrWyaRpn57jV",
+          "call_message_id": "YUC36WF5aGburXMLXRTbGR"
+        },
+        {
+          "uuid": "aFQ4MhqUtAwnhZ86QJ6Aro",
+          "span_id": "L48ER5jXZmt47heiUM8E57",
+          "timestamp": "2026-11-28T16:50:30.962283+00:00",
+          "working_start": 0.11033095500897616,
+          "event": "sandbox",
+          "action": "exec",
+          "cmd": "bash --login -c 'python3 -'",
+          "options": {},
+          "input": "open('out/py.txt', 'w').write('from python')",
+          "result": 0,
+          "output": "",
+          "completed": "2026-11-28T16:50:30.989673+00:00"
+        },
+        {
+          "uuid": "C5aMsRbh3iBfERq5CypvwP",
+          "span_id": "L48ER5jXZmt47heiUM8E57",
+          "timestamp": "2026-11-28T16:50:30.990159+00:00",
+          "working_start": 0.11077153810765594,
+          "event": "span_end",
+          "id": "L48ER5jXZmt47heiUM8E57"
+        },
+        {
+          "uuid": "3xgDt8c6bZ9rWrZHz236Lk",
+          "span_id": "fVy6ZcFrFnZiYXQRHEn9Ef",
+          "timestamp": "2026-11-28T16:50:30.991243+00:00",
+          "working_start": 0.11185591307003051,
+          "event": "model",
+          "model": "mockllm/model",
+          "origin": "agent",
+          "input": [],
+          "input_refs": [
+            [
+              0,
+              12
+            ]
+          ],
+          "tools": [
+            {
+              "name": "bash",
+              "description": "Use this function to execute bash commands.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "command": {
+                    "type": "string",
+                    "description": "The bash command to execute."
+                  }
+                },
+                "required": [
+                  "command"
+                ],
+                "additionalProperties": false
+              }
+            },
+            {
+              "name": "python",
+              "description": "attachment://ddc588d90e1c276163c3a0eec966c6af",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "description": "The python code to execute."
+                  }
+                },
+                "required": [
+                  "code"
+                ],
+                "additionalProperties": false
+              }
+            },
+            {
+              "name": "read_file",
+              "description": "attachment://a82bad1ab2959505152d73c280b4db21",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "file_path": {
+                    "type": "string",
+                    "description": "Path to the file to read."
+                  },
+                  "offset": {
+                    "type": "integer",
+                    "description": "Line number to start reading from (0-indexed).",
+                    "default": 0
+                  },
+                  "limit": {
+                    "description": "Maximum number of lines to read. Reads to end\nof file if not specified.",
+                    "anyOf": [
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "file_path"
+                ],
+                "additionalProperties": false
+              }
+            }
+          ],
+          "tool_choice": "auto",
+          "config": {},
+          "output": {
+            "model": "mockllm/model",
+            "choices": [
+              {
+                "message": {
+                  "id": "NPpZb9xHRDmgsPSv4h8wf4",
+                  "content": "done",
+                  "source": "generate",
+                  "role": "assistant",
+                  "model": "mockllm/model"
+                },
+                "stop_reason": "stop"
+              }
+            ],
+            "completion": "done",
+            "usage": {
+              "input_tokens": 646,
+              "output_tokens": 4,
+              "total_tokens": 650
+            },
+            "input_context_tokens": 646,
+            "time": 0.00033108401112258434
+          },
+          "completed": "2026-11-28T16:50:30.992820+00:00",
+          "working_time": 0.00033108401112258434
+        },
+        {
+          "uuid": "ksCz5Q7ZPpkeu62XPs5CV6",
+          "span_id": "fVy6ZcFrFnZiYXQRHEn9Ef",
+          "timestamp": "2026-11-28T16:50:30.993102+00:00",
+          "working_start": 0.11368253908585757,
+          "event": "state",
+          "changes": [
+            {
+              "op": "add",
+              "path": "/messages/1",
+              "value": {
+                "id": "aqQSbCk44q5K7cES5dap3x",
+                "content": "tool call for tool bash",
+                "source": "generate",
+                "role": "assistant",
+                "tool_calls": [
+                  {
+                    "id": "call_bash_1",
+                    "function": "bash",
+                    "arguments": {
+                      "command": "mkdir -p out && echo hello > out/a.txt"
+                    },
+                    "view": {
+                      "title": "bash",
+                      "format": "markdown",
+                      "content": "```bash\nmkdir -p out && echo hello > out/a.txt\n```\n"
+                    },
+                    "type": "function"
+                  }
+                ],
+                "model": "mockllm/model"
+              }
+            },
+            {
+              "op": "add",
+              "path": "/messages/2",
+              "value": {
+                "id": "fkr8vJ3AnACSpML7DmUTMj",
+                "content": "",
+                "role": "tool",
+                "tool_call_id": "call_bash_1",
+                "function": "bash"
+              }
+            },
+            {
+              "op": "add",
+              "path": "/messages/3",
+              "value": {
+                "id": "YveNn7QeVxa8zDQjCfe2jd",
+                "content": "tool call for tool bash",
+                "source": "generate",
+                "role": "assistant",
+                "tool_calls": [
+                  {
+                    "id": "call_bash_2",
+                    "function": "bash",
+                    "arguments": {
+                      "command": "cat out/a.txt"
+                    },
+                    "view": {
+                      "title": "bash",
+                      "format": "markdown",
+                      "content": "```bash\ncat out/a.txt\n```\n"
+                    },
+                    "type": "function"
+                  },
+                  {
+                    "id": "call_bash_3",
+                    "function": "bash",
+                    "arguments": {
+                      "command": "ls out"
+                    },
+                    "view": {
+                      "title": "bash",
+                      "format": "markdown",
+                      "content": "```bash\nls out\n```\n"
+                    },
+                    "type": "function"
+                  }
+                ],
+                "model": "mockllm/model"
+              }
+            },
+            {
+              "op": "add",
+              "path": "/messages/4",
+              "value": {
+                "id": "KpW2GTGrnWLvMyAfNZJcmr",
+                "content": "hello\n",
+                "role": "tool",
+                "tool_call_id": "call_bash_2",
+                "function": "bash"
+              }
+            },
+            {
+              "op": "add",
+              "path": "/messages/5",
+              "value": {
+                "id": "JbT4qGRkDdpUazCubZAX8L",
+                "content": "a.txt\n",
+                "role": "tool",
+                "tool_call_id": "call_bash_3",
+                "function": "bash"
+              }
+            },
+            {
+              "op": "add",
+              "path": "/messages/6",
+              "value": {
+                "id": "M2Jx3JPY2mvFiVpXm8TSgw",
+                "content": "tool call for tool read_file",
+                "source": "generate",
+                "role": "assistant",
+                "tool_calls": [
+                  {
+                    "id": "call_read_file_4",
+                    "function": "read_file",
+                    "arguments": {
+                      "file_path": "out/a.txt"
+                    },
+                    "type": "function"
+                  }
+                ],
+                "model": "mockllm/model"
+              }
+            },
+            {
+              "op": "add",
+              "path": "/messages/7",
+              "value": {
+                "id": "WCiZ5gjed2uiLrqQia5DM7",
+                "content": "1\thello",
+                "role": "tool",
+                "tool_call_id": "call_read_file_4",
+                "function": "read_file"
+              }
+            },
+            {
+              "op": "add",
+              "path": "/messages/8",
+              "value": {
+                "id": "MsQgJL9f8Lh7eoZWAszk46",
+                "content": "tool call for tool bash",
+                "source": "generate",
+                "role": "assistant",
+                "tool_calls": [
+                  {
+                    "id": "call_bash_5",
+                    "function": "bash",
+                    "arguments": {
+                      "command": "attachment://23db436580c4e2f87bceaf196a7a5406"
+                    },
+                    "view": {
+                      "title": "bash",
+                      "format": "markdown",
+                      "content": "attachment://1bb5dec8abb162ed815c2577501ab10d"
+                    },
+                    "type": "function"
+                  }
+                ],
+                "model": "mockllm/model"
+              }
+            },
+            {
+              "op": "add",
+              "path": "/messages/9",
+              "value": {
+                "id": "bcPmqX5uC6iydjZCwkERwG",
+                "content": "     151 out/long.txt\n",
+                "role": "tool",
+                "tool_call_id": "call_bash_5",
+                "function": "bash"
+              }
+            },
+            {
+              "op": "add",
+              "path": "/messages/10",
+              "value": {
+                "id": "YUC36WF5aGburXMLXRTbGR",
+                "content": "tool call for tool python",
+                "source": "generate",
+                "role": "assistant",
+                "tool_calls": [
+                  {
+                    "id": "call_python_6",
+                    "function": "python",
+                    "arguments": {
+                      "code": "open('out/py.txt', 'w').write('from python')"
+                    },
+                    "view": {
+                      "title": "python",
+                      "format": "markdown",
+                      "content": "```python\nopen('out/py.txt', 'w').write('from python')\n```\n"
+                    },
+                    "type": "function"
+                  }
+                ],
+                "model": "mockllm/model"
+              }
+            },
+            {
+              "op": "add",
+              "path": "/messages/11",
+              "value": {
+                "id": "V7M7oqv77EHrWyaRpn57jV",
+                "content": "",
+                "role": "tool",
+                "tool_call_id": "call_python_6",
+                "function": "python"
+              }
+            },
+            {
+              "op": "add",
+              "path": "/messages/12",
+              "value": {
+                "id": "NPpZb9xHRDmgsPSv4h8wf4",
+                "content": "done",
+                "source": "generate",
+                "role": "assistant",
+                "model": "mockllm/model"
+              }
+            },
+            {
+              "op": "add",
+              "path": "/output/usage",
+              "value": {
+                "input_tokens": 646,
+                "output_tokens": 4,
+                "total_tokens": 650
+              }
+            },
+            {
+              "op": "add",
+              "path": "/output/input_context_tokens",
+              "value": 646
+            },
+            {
+              "op": "add",
+              "path": "/output/time",
+              "value": 0.00033108401112258434
+            },
+            {
+              "op": "add",
+              "path": "/output/choices/0",
+              "value": {
+                "message": {
+                  "id": "NPpZb9xHRDmgsPSv4h8wf4",
+                  "content": "done",
+                  "source": "generate",
+                  "role": "assistant",
+                  "model": "mockllm/model"
+                },
+                "stop_reason": "stop"
+              }
+            },
+            {
+              "op": "replace",
+              "path": "/output/completion",
+              "value": "done",
+              "replaced": ""
+            }
+          ]
+        },
+        {
+          "uuid": "UTiLcG75sFHEPffhBHnDb6",
+          "span_id": "fVy6ZcFrFnZiYXQRHEn9Ef",
+          "timestamp": "2026-11-28T16:50:30.993305+00:00",
+          "working_start": 0.1138857890618965,
+          "event": "span_end",
+          "id": "fVy6ZcFrFnZiYXQRHEn9Ef"
+        },
+        {
+          "uuid": "KVHvTXatSTnYZBVLT7qKtD",
+          "span_id": "BhN4yBGWq6x7U9e48DAyfv",
+          "timestamp": "2026-11-28T16:50:30.993413+00:00",
+          "working_start": 0.11399412213359028,
+          "event": "span_end",
+          "id": "BhN4yBGWq6x7U9e48DAyfv"
+        },
+        {
+          "uuid": "4VMigBzDE8cxsWD8iUHMvh",
+          "span_id": "KAK92D5sznfQy6MAFFmPD4",
+          "timestamp": "2026-11-28T16:50:30.993698+00:00",
+          "working_start": 0.11427853908389807,
+          "event": "span_begin",
+          "id": "KAK92D5sznfQy6MAFFmPD4",
+          "type": "scorers",
+          "name": "scorers"
+        },
+        {
+          "uuid": "DGP757coHpAUkfjRHJx58G",
+          "span_id": "F5zGFW4zBMc8DLeeW2Ueqa",
+          "timestamp": "2026-11-28T16:50:30.993780+00:00",
+          "working_start": 0.11436099710408598,
+          "event": "span_begin",
+          "id": "F5zGFW4zBMc8DLeeW2Ueqa",
+          "parent_id": "KAK92D5sznfQy6MAFFmPD4",
+          "type": "scorer",
+          "name": "file_check"
+        },
+        {
+          "uuid": "dzZPyhfcwBLrkoCCBpk3aR",
+          "span_id": "F5zGFW4zBMc8DLeeW2Ueqa",
+          "timestamp": "2026-11-28T16:50:30.993865+00:00",
+          "working_start": 0.12251945619937032,
+          "event": "sandbox",
+          "action": "exec",
+          "cmd": "cat out/a.txt",
+          "options": {},
+          "result": 0,
+          "output": "hello\n",
+          "completed": "2026-11-28T16:50:31.001964+00:00"
+        },
+        {
+          "uuid": "G4v4aJDjTahJgwmEQXsYNk",
+          "span_id": "F5zGFW4zBMc8DLeeW2Ueqa",
+          "timestamp": "2026-11-28T16:50:31.002059+00:00",
+          "working_start": 0.12261187215335667,
+          "event": "score",
+          "score": {
+            "value": 1,
+            "answer": "hello\n",
+            "history": []
+          },
+          "target": "hello",
+          "intermediate": false,
+          "scorer": "file_check",
+          "scorer_args": {},
+          "model_usage": {
+            "mockllm/model": {
+              "input_tokens": 3307,
+              "output_tokens": 126,
+              "total_tokens": 3433
+            }
+          }
+        },
+        {
+          "uuid": "nGkH6TNvnZLnFPo7uLoqMT",
+          "span_id": "F5zGFW4zBMc8DLeeW2Ueqa",
+          "timestamp": "2026-11-28T16:50:31.002135+00:00",
+          "working_start": 0.12268787214998156,
+          "event": "span_end",
+          "id": "F5zGFW4zBMc8DLeeW2Ueqa"
+        },
+        {
+          "uuid": "jgZjAwb9na7KJ9ubTHmnLq",
+          "span_id": "KAK92D5sznfQy6MAFFmPD4",
+          "timestamp": "2026-11-28T16:50:31.002206+00:00",
+          "working_start": 0.1227590391645208,
+          "event": "span_end",
+          "id": "KAK92D5sznfQy6MAFFmPD4"
+        }
+      ],
+      "model_usage": {
+        "mockllm/model": {
+          "input_tokens": 3307,
+          "output_tokens": 126,
+          "total_tokens": 3433
+        }
+      },
+      "role_usage": {},
+      "started_at": "2026-11-28T16:50:30.877596+00:00",
+      "completed_at": "2026-11-28T16:50:31.002772+00:00",
+      "total_time": 0.125,
+      "working_time": 0.123,
+      "uuid": "5DhRiMF9rxb4zwZG9ScM8z",
+      "error_retries": [],
+      "attachments": {
+        "23db436580c4e2f87bceaf196a7a5406": "echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx > out/long.txt && wc -c out/long.txt",
+        "1bb5dec8abb162ed815c2577501ab10d": "```bash\necho xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx > out/long.txt && wc -c out/long.txt\n```\n",
+        "ddc588d90e1c276163c3a0eec966c6af": "Use the python function to execute Python code.\n\nThe Python tool executes single-run Python scripts. Important notes:\n1. Each execution is independent - no state is preserved between runs\n2. You must explicitly use print() statements to see any output\n3. Simply writing expressions (like in notebooks) will not display results\n4. The script cannot accept interactive input during execution\n5. Return statements alone won't produce visible output\n6. All variables and imports are cleared between executions\n7. Standard output (via print()) is the only way to see results",
+        "a82bad1ab2959505152d73c280b4db21": "Read the contents of a file.\n\nReturns the file contents with line numbers prepended. Use\noffset and limit for pagination of large files."
+      },
+      "events_data": {
+        "messages": [
+          {
+            "id": "L33C7Tnr5WooA8dtMsD4Ax",
+            "content": "write some files",
+            "source": "input",
+            "role": "user"
+          },
+          {
+            "id": "aqQSbCk44q5K7cES5dap3x",
+            "content": "tool call for tool bash",
+            "source": "generate",
+            "role": "assistant",
+            "tool_calls": [
+              {
+                "id": "call_bash_1",
+                "function": "bash",
+                "arguments": {
+                  "command": "mkdir -p out && echo hello > out/a.txt"
+                },
+                "view": {
+                  "title": "bash",
+                  "format": "markdown",
+                  "content": "```bash\nmkdir -p out && echo hello > out/a.txt\n```\n"
+                },
+                "type": "function"
+              }
+            ],
+            "model": "mockllm/model"
+          },
+          {
+            "id": "fkr8vJ3AnACSpML7DmUTMj",
+            "content": "",
+            "role": "tool",
+            "tool_call_id": "call_bash_1",
+            "function": "bash"
+          },
+          {
+            "id": "YveNn7QeVxa8zDQjCfe2jd",
+            "content": "tool call for tool bash",
+            "source": "generate",
+            "role": "assistant",
+            "tool_calls": [
+              {
+                "id": "call_bash_2",
+                "function": "bash",
+                "arguments": {
+                  "command": "cat out/a.txt"
+                },
+                "view": {
+                  "title": "bash",
+                  "format": "markdown",
+                  "content": "```bash\ncat out/a.txt\n```\n"
+                },
+                "type": "function"
+              },
+              {
+                "id": "call_bash_3",
+                "function": "bash",
+                "arguments": {
+                  "command": "ls out"
+                },
+                "view": {
+                  "title": "bash",
+                  "format": "markdown",
+                  "content": "```bash\nls out\n```\n"
+                },
+                "type": "function"
+              }
+            ],
+            "model": "mockllm/model"
+          },
+          {
+            "id": "KpW2GTGrnWLvMyAfNZJcmr",
+            "content": "hello\n",
+            "role": "tool",
+            "tool_call_id": "call_bash_2",
+            "function": "bash"
+          },
+          {
+            "id": "JbT4qGRkDdpUazCubZAX8L",
+            "content": "a.txt\n",
+            "role": "tool",
+            "tool_call_id": "call_bash_3",
+            "function": "bash"
+          },
+          {
+            "id": "M2Jx3JPY2mvFiVpXm8TSgw",
+            "content": "tool call for tool read_file",
+            "source": "generate",
+            "role": "assistant",
+            "tool_calls": [
+              {
+                "id": "call_read_file_4",
+                "function": "read_file",
+                "arguments": {
+                  "file_path": "out/a.txt"
+                },
+                "type": "function"
+              }
+            ],
+            "model": "mockllm/model"
+          },
+          {
+            "id": "WCiZ5gjed2uiLrqQia5DM7",
+            "content": "1\thello",
+            "role": "tool",
+            "tool_call_id": "call_read_file_4",
+            "function": "read_file"
+          },
+          {
+            "id": "MsQgJL9f8Lh7eoZWAszk46",
+            "content": "tool call for tool bash",
+            "source": "generate",
+            "role": "assistant",
+            "tool_calls": [
+              {
+                "id": "call_bash_5",
+                "function": "bash",
+                "arguments": {
+                  "command": "echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx > out/long.txt && wc -c out/long.txt"
+                },
+                "view": {
+                  "title": "bash",
+                  "format": "markdown",
+                  "content": "```bash\necho xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx > out/long.txt && wc -c out/long.txt\n```\n"
+                },
+                "type": "function"
+              }
+            ],
+            "model": "mockllm/model"
+          },
+          {
+            "id": "bcPmqX5uC6iydjZCwkERwG",
+            "content": "     151 out/long.txt\n",
+            "role": "tool",
+            "tool_call_id": "call_bash_5",
+            "function": "bash"
+          },
+          {
+            "id": "YUC36WF5aGburXMLXRTbGR",
+            "content": "tool call for tool python",
+            "source": "generate",
+            "role": "assistant",
+            "tool_calls": [
+              {
+                "id": "call_python_6",
+                "function": "python",
+                "arguments": {
+                  "code": "open('out/py.txt', 'w').write('from python')"
+                },
+                "view": {
+                  "title": "python",
+                  "format": "markdown",
+                  "content": "```python\nopen('out/py.txt', 'w').write('from python')\n```\n"
+                },
+                "type": "function"
+              }
+            ],
+            "model": "mockllm/model"
+          },
+          {
+            "id": "V7M7oqv77EHrWyaRpn57jV",
+            "content": "",
+            "role": "tool",
+            "tool_call_id": "call_python_6",
+            "function": "python"
+          }
+        ],
+        "calls": [
+          {
+            "id": "L33C7Tnr5WooA8dtMsD4Ax",
+            "content": "write some files",
+            "source": "input",
+            "metadata": null,
+            "role": "user",
+            "tool_call_id": null
+          },
+          {
+            "id": "aqQSbCk44q5K7cES5dap3x",
+            "content": "tool call for tool bash",
+            "source": "generate",
+            "metadata": null,
+            "role": "assistant",
+            "tool_calls": [
+              {
+                "id": "call_bash_1",
+                "function": "bash",
+                "arguments": {
+                  "command": "mkdir -p out && echo hello > out/a.txt"
+                },
+                "parse_error": null,
+                "view": {
+                  "title": "bash",
+                  "format": "markdown",
+                  "content": "```bash\nmkdir -p out && echo hello > out/a.txt\n```\n"
+                },
+                "type": "function"
+              }
+            ],
+            "model": "mockllm/model"
+          },
+          {
+            "id": "fkr8vJ3AnACSpML7DmUTMj",
+            "content": "",
+            "source": null,
+            "metadata": null,
+            "role": "tool",
+            "tool_call_id": "call_bash_1",
+            "function": "bash",
+            "error": null
+          },
+          {
+            "id": "YveNn7QeVxa8zDQjCfe2jd",
+            "content": "tool call for tool bash",
+            "source": "generate",
+            "metadata": null,
+            "role": "assistant",
+            "tool_calls": [
+              {
+                "id": "call_bash_2",
+                "function": "bash",
+                "arguments": {
+                  "command": "cat out/a.txt"
+                },
+                "parse_error": null,
+                "view": {
+                  "title": "bash",
+                  "format": "markdown",
+                  "content": "```bash\ncat out/a.txt\n```\n"
+                },
+                "type": "function"
+              },
+              {
+                "id": "call_bash_3",
+                "function": "bash",
+                "arguments": {
+                  "command": "ls out"
+                },
+                "parse_error": null,
+                "view": {
+                  "title": "bash",
+                  "format": "markdown",
+                  "content": "```bash\nls out\n```\n"
+                },
+                "type": "function"
+              }
+            ],
+            "model": "mockllm/model"
+          },
+          {
+            "id": "KpW2GTGrnWLvMyAfNZJcmr",
+            "content": "hello\n",
+            "source": null,
+            "metadata": null,
+            "role": "tool",
+            "tool_call_id": "call_bash_2",
+            "function": "bash",
+            "error": null
+          },
+          {
+            "id": "JbT4qGRkDdpUazCubZAX8L",
+            "content": "a.txt\n",
+            "source": null,
+            "metadata": null,
+            "role": "tool",
+            "tool_call_id": "call_bash_3",
+            "function": "bash",
+            "error": null
+          },
+          {
+            "id": "M2Jx3JPY2mvFiVpXm8TSgw",
+            "content": "tool call for tool read_file",
+            "source": "generate",
+            "metadata": null,
+            "role": "assistant",
+            "tool_calls": [
+              {
+                "id": "call_read_file_4",
+                "function": "read_file",
+                "arguments": {
+                  "file_path": "out/a.txt"
+                },
+                "parse_error": null,
+                "view": null,
+                "type": "function"
+              }
+            ],
+            "model": "mockllm/model"
+          },
+          {
+            "id": "WCiZ5gjed2uiLrqQia5DM7",
+            "content": "1\thello",
+            "source": null,
+            "metadata": null,
+            "role": "tool",
+            "tool_call_id": "call_read_file_4",
+            "function": "read_file",
+            "error": null
+          },
+          {
+            "id": "MsQgJL9f8Lh7eoZWAszk46",
+            "content": "tool call for tool bash",
+            "source": "generate",
+            "metadata": null,
+            "role": "assistant",
+            "tool_calls": [
+              {
+                "id": "call_bash_5",
+                "function": "bash",
+                "arguments": {
+                  "command": "attachment://23db436580c4e2f87bceaf196a7a5406"
+                },
+                "parse_error": null,
+                "view": {
+                  "title": "bash",
+                  "format": "markdown",
+                  "content": "attachment://1bb5dec8abb162ed815c2577501ab10d"
+                },
+                "type": "function"
+              }
+            ],
+            "model": "mockllm/model"
+          },
+          {
+            "id": "bcPmqX5uC6iydjZCwkERwG",
+            "content": "     151 out/long.txt\n",
+            "source": null,
+            "metadata": null,
+            "role": "tool",
+            "tool_call_id": "call_bash_5",
+            "function": "bash",
+            "error": null
+          }
+        ]
+      },
+      "turn_count": 6
+    },
+    {
+      "id": "clean/1",
+      "epoch": 2,
+      "input": "write some files",
+      "target": "hello",
+      "messages": [
+        {
+          "id": "VFf5T5FCPhxbkoXZPp5AKj",
+          "content": "write some files",
+          "source": "input",
+          "role": "user"
+        },
+        {
+          "id": "8A4tyD2gPxFVjqPHju2Unx",
+          "content": "tool call for tool bash",
+          "source": "generate",
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_bash_1",
+              "function": "bash",
+              "arguments": {
+                "command": "mkdir -p out && echo hello > out/a.txt"
+              },
+              "view": {
+                "title": "bash",
+                "format": "markdown",
+                "content": "```bash\nmkdir -p out && echo hello > out/a.txt\n```\n"
+              },
+              "type": "function"
+            }
+          ],
+          "model": "mockllm/model"
+        },
+        {
+          "id": "9JYsXC36Y95ajtQfTUodxA",
+          "content": "",
+          "role": "tool",
+          "tool_call_id": "call_bash_1",
+          "function": "bash"
+        },
+        {
+          "id": "fbDCUQxipdqJPuniuxk7Cy",
+          "content": "tool call for tool bash",
+          "source": "generate",
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_bash_2",
+              "function": "bash",
+              "arguments": {
+                "command": "cat out/a.txt"
+              },
+              "view": {
+                "title": "bash",
+                "format": "markdown",
+                "content": "```bash\ncat out/a.txt\n```\n"
+              },
+              "type": "function"
+            },
+            {
+              "id": "call_bash_3",
+              "function": "bash",
+              "arguments": {
+                "command": "ls out"
+              },
+              "view": {
+                "title": "bash",
+                "format": "markdown",
+                "content": "```bash\nls out\n```\n"
+              },
+              "type": "function"
+            }
+          ],
+          "model": "mockllm/model"
+        },
+        {
+          "id": "2yicxDK9yruJhCJ8qV9aDM",
+          "content": "hello\n",
+          "role": "tool",
+          "tool_call_id": "call_bash_2",
+          "function": "bash"
+        },
+        {
+          "id": "DoyxS6fCXi9zpx4mbyT5gv",
+          "content": "a.txt\n",
+          "role": "tool",
+          "tool_call_id": "call_bash_3",
+          "function": "bash"
+        },
+        {
+          "id": "4CDwn3PJEwGPwpQ2gqDbSK",
+          "content": "tool call for tool read_file",
+          "source": "generate",
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_read_file_4",
+              "function": "read_file",
+              "arguments": {
+                "file_path": "out/a.txt"
+              },
+              "type": "function"
+            }
+          ],
+          "model": "mockllm/model"
+        },
+        {
+          "id": "meURvrdTZf2t4ncbhwNKcZ",
+          "content": "1\thello",
+          "role": "tool",
+          "tool_call_id": "call_read_file_4",
+          "function": "read_file"
+        },
+        {
+          "id": "JjueRmZSXSSg2mqWwWamFa",
+          "content": "tool call for tool bash",
+          "source": "generate",
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_bash_5",
+              "function": "bash",
+              "arguments": {
+                "command": "echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx > out/long.txt && wc -c out/long.txt"
+              },
+              "view": {
+                "title": "bash",
+                "format": "markdown",
+                "content": "```bash\necho xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx > out/long.txt && wc -c out/long.txt\n```\n"
+              },
+              "type": "function"
+            }
+          ],
+          "model": "mockllm/model"
+        },
+        {
+          "id": "UWY8JDt58AddBVxuyBCS3e",
+          "content": "     151 out/long.txt\n",
+          "role": "tool",
+          "tool_call_id": "call_bash_5",
+          "function": "bash"
+        },
+        {
+          "id": "VQrvMUd22dpNjhFHqtRvfm",
+          "content": "tool call for tool python",
+          "source": "generate",
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_python_6",
+              "function": "python",
+              "arguments": {
+                "code": "open('out/py.txt', 'w').write('from python')"
+              },
+              "view": {
+                "title": "python",
+                "format": "markdown",
+                "content": "```python\nopen('out/py.txt', 'w').write('from python')\n```\n"
+              },
+              "type": "function"
+            }
+          ],
+          "model": "mockllm/model"
+        },
+        {
+          "id": "9wfYzbvwP4xWdcTqDCqnYG",
+          "content": "",
+          "role": "tool",
+          "tool_call_id": "call_python_6",
+          "function": "python"
+        },
+        {
+          "id": "H5qUiWuVXserBdBQoFPFsN",
+          "content": "done",
+          "source": "generate",
+          "role": "assistant",
+          "model": "mockllm/model"
+        }
+      ],
+      "output": {
+        "model": "mockllm/model",
+        "choices": [
+          {
+            "message": {
+              "id": "H5qUiWuVXserBdBQoFPFsN",
+              "content": "done",
+              "source": "generate",
+              "role": "assistant",
+              "model": "mockllm/model"
+            },
+            "stop_reason": "stop"
+          }
+        ],
+        "completion": "done",
+        "usage": {
+          "input_tokens": 646,
+          "output_tokens": 4,
+          "total_tokens": 650
+        },
+        "input_context_tokens": 646,
+        "time": 0.0002775000175461173
+      },
+      "scores": {
+        "file_check": {
+          "value": 1,
+          "answer": "hello\n",
+          "history": []
+        }
+      },
+      "metadata": {},
+      "store": {},
+      "events": [
+        {
+          "uuid": "GRrFFWLAXke8Dcr4LN6aV9",
+          "span_id": "kC4btZmYPMsuLoVogivouN",
+          "timestamp": "2026-11-28T16:50:30.877937+00:00",
+          "working_start": 977337.624678833,
+          "event": "span_begin",
+          "id": "kC4btZmYPMsuLoVogivouN",
+          "type": "init",
+          "name": "init"
+        },
+        {
+          "uuid": "CH2iKd9MPEtXRL5Sc7KU2S",
+          "span_id": "kC4btZmYPMsuLoVogivouN",
+          "timestamp": "2026-11-28T16:50:30.878106+00:00",
+          "working_start": 977337.624847,
+          "event": "sample_init",
+          "sample": {
+            "input": "write some files",
+            "target": "hello",
+            "id": "clean/1"
+          },
+          "state": {
+            "messages": [
+              {
+                "id": "VFf5T5FCPhxbkoXZPp5AKj",
+                "content": "write some files",
+                "source": "input",
+                "role": "user"
+              }
+            ],
+            "tools": [],
+            "tool_choice": null,
+            "store": {},
+            "output": {
+              "model": "mockllm/model",
+              "choices": [],
+              "completion": ""
+            },
+            "completed": false,
+            "metadata": {}
+          }
+        },
+        {
+          "uuid": "XiWcA2Cvnb6ksPv7LXfesu",
+          "span_id": "kC4btZmYPMsuLoVogivouN",
+          "timestamp": "2026-11-28T16:50:30.878402+00:00",
+          "working_start": 977337.625143375,
+          "event": "span_end",
+          "id": "kC4btZmYPMsuLoVogivouN"
+        },
+        {
+          "uuid": "2RJkwwTE8EaXRQUH5sw2vw",
+          "span_id": "ToFJwhDNEbq9mQqdrswXRm",
+          "timestamp": "2026-11-28T16:50:30.880196+00:00",
+          "working_start": 0.001723333029076457,
+          "event": "span_begin",
+          "id": "ToFJwhDNEbq9mQqdrswXRm",
+          "type": "solvers",
+          "name": "solvers"
+        },
+        {
+          "uuid": "7WP5KLmeF96WmZPU3e9dNe",
+          "span_id": "c5n5vYDwAG9pKdYmk9zSJ2",
+          "timestamp": "2026-11-28T16:50:30.880291+00:00",
+          "working_start": 0.0018181659979745746,
+          "event": "span_begin",
+          "id": "c5n5vYDwAG9pKdYmk9zSJ2",
+          "parent_id": "ToFJwhDNEbq9mQqdrswXRm",
+          "type": "solver",
+          "name": "use_tools"
+        },
+        {
+          "uuid": "NnGwf6acg4zqN6zAqiAj5r",
+          "span_id": "c5n5vYDwAG9pKdYmk9zSJ2",
+          "timestamp": "2026-11-28T16:50:30.880464+00:00",
+          "working_start": 0.001991707948036492,
+          "event": "state",
+          "changes": [
+            {
+              "op": "add",
+              "path": "/tools/0",
+              "value": {
+                "name": "bash",
+                "description": "Use this function to execute bash commands.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "command": {
+                      "type": "string",
+                      "description": "The bash command to execute."
+                    }
+                  },
+                  "required": [
+                    "command"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            {
+              "op": "add",
+              "path": "/tools/1",
+              "value": {
+                "name": "python",
+                "description": "attachment://ddc588d90e1c276163c3a0eec966c6af",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "string",
+                      "description": "The python code to execute."
+                    }
+                  },
+                  "required": [
+                    "code"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            {
+              "op": "add",
+              "path": "/tools/2",
+              "value": {
+                "name": "read_file",
+                "description": "attachment://a82bad1ab2959505152d73c280b4db21",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "file_path": {
+                      "type": "string",
+                      "description": "Path to the file to read."
+                    },
+                    "offset": {
+                      "type": "integer",
+                      "description": "Line number to start reading from (0-indexed).",
+                      "default": 0
+                    },
+                    "limit": {
+                      "description": "Maximum number of lines to read. Reads to end\nof file if not specified.",
+                      "anyOf": [
+                        {
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "file_path"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            {
+              "op": "replace",
+              "path": "/tool_choice",
+              "value": "auto"
+            }
+          ]
+        },
+        {
+          "uuid": "J67uFgZRnNDwFynpueB3Uo",
+          "span_id": "c5n5vYDwAG9pKdYmk9zSJ2",
+          "timestamp": "2026-11-28T16:50:30.880596+00:00",
+          "working_start": 0.002123291022144258,
+          "event": "span_end",
+          "id": "c5n5vYDwAG9pKdYmk9zSJ2"
+        },
+        {
+          "uuid": "hwmDuCNkNwX6cc8cufEUHU",
+          "span_id": "3xsnk56oUcBgfxNHLbiJuo",
+          "timestamp": "2026-11-28T16:50:30.880669+00:00",
+          "working_start": 0.0021963330218568444,
+          "event": "span_begin",
+          "id": "3xsnk56oUcBgfxNHLbiJuo",
+          "parent_id": "ToFJwhDNEbq9mQqdrswXRm",
+          "type": "solver",
+          "name": "generate"
+        },
+        {
+          "uuid": "ifNNJjftUfUTQWsabTAKYV",
+          "span_id": "3xsnk56oUcBgfxNHLbiJuo",
+          "timestamp": "2026-11-28T16:50:30.880871+00:00",
+          "working_start": 0.002398250042460859,
+          "event": "model",
+          "model": "mockllm/model",
+          "origin": "agent",
+          "input": [],
+          "input_refs": [
+            [
+              0,
+              1
+            ]
+          ],
+          "tools": [
+            {
+              "name": "bash",
+              "description": "Use this function to execute bash commands.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "command": {
+                    "type": "string",
+                    "description": "The bash command to execute."
+                  }
+                },
+                "required": [
+                  "command"
+                ],
+                "additionalProperties": false
+              }
+            },
+            {
+              "name": "python",
+              "description": "attachment://ddc588d90e1c276163c3a0eec966c6af",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "description": "The python code to execute."
+                  }
+                },
+                "required": [
+                  "code"
+                ],
+                "additionalProperties": false
+              }
+            },
+            {
+              "name": "read_file",
+              "description": "attachment://a82bad1ab2959505152d73c280b4db21",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "file_path": {
+                    "type": "string",
+                    "description": "Path to the file to read."
+                  },
+                  "offset": {
+                    "type": "integer",
+                    "description": "Line number to start reading from (0-indexed).",
+                    "default": 0
+                  },
+                  "limit": {
+                    "description": "Maximum number of lines to read. Reads to end\nof file if not specified.",
+                    "anyOf": [
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "file_path"
+                ],
+                "additionalProperties": false
+              }
+            }
+          ],
+          "tool_choice": "auto",
+          "config": {},
+          "output": {
+            "model": "mockllm/model",
+            "choices": [
+              {
+                "message": {
+                  "id": "8A4tyD2gPxFVjqPHju2Unx",
+                  "content": "tool call for tool bash",
+                  "source": "generate",
+                  "role": "assistant",
+                  "tool_calls": [
+                    {
+                      "id": "call_bash_1",
+                      "function": "bash",
+                      "arguments": {
+                        "command": "mkdir -p out && echo hello > out/a.txt"
+                      },
+                      "view": {
+                        "title": "bash",
+                        "format": "markdown",
+                        "content": "```bash\nmkdir -p out && echo hello > out/a.txt\n```\n"
+                      },
+                      "type": "function"
+                    }
+                  ],
+                  "model": "mockllm/model"
+                },
+                "stop_reason": "tool_calls"
+              }
+            ],
+            "completion": "tool call for tool bash",
+            "usage": {
+              "input_tokens": 468,
+              "output_tokens": 23,
+              "total_tokens": 491
+            },
+            "input_context_tokens": 468,
+            "time": 0.00015741598326712847
+          },
+          "call": {
+            "request": {
+              "model": "model"
+            },
+            "response": {
+              "content": "tool call for tool bash"
+            },
+            "call_refs": [
+              [
+                0,
+                1
+              ]
+            ],
+            "call_key": "messages"
+          },
+          "completed": "2026-11-28T16:50:30.883723+00:00",
+          "working_time": 0.00015741598326712847
+        },
+        {
+          "uuid": "Y22kTv5zUKTDVeanYVZjZo",
+          "span_id": "gTLzAnkyrL778o68DgDPQs",
+          "timestamp": "2026-11-28T16:50:30.885031+00:00",
+          "working_start": 0.004639125079847872,
+          "event": "span_begin",
+          "id": "gTLzAnkyrL778o68DgDPQs",
+          "parent_id": "3xsnk56oUcBgfxNHLbiJuo",
+          "type": "tool",
+          "name": "bash"
+        },
+        {
+          "uuid": "E8mywLtxfwvsWBehTrLsr4",
+          "span_id": "3xsnk56oUcBgfxNHLbiJuo",
+          "timestamp": "2026-11-28T16:50:30.883954+00:00",
+          "working_start": 0.0035622500581666827,
+          "event": "tool",
+          "type": "function",
+          "id": "call_bash_1",
+          "execution_id": "jXe5ixiUZgicjmDBz9PwKr",
+          "function": "bash",
+          "arguments": {
+            "command": "mkdir -p out && echo hello > out/a.txt"
+          },
+          "view": {
+            "title": "bash",
+            "format": "markdown",
+            "content": "```bash\nmkdir -p out && echo hello > out/a.txt\n```\n"
+          },
+          "result": "",
+          "events": [],
+          "completed": "2026-11-28T16:50:30.913681+00:00",
+          "working_time": 0.029554001055657864,
+          "message_id": "9JYsXC36Y95ajtQfTUodxA",
+          "call_message_id": "8A4tyD2gPxFVjqPHju2Unx"
+        },
+        {
+          "uuid": "6nsHmZm5GQ6Hk798mCJWk6",
+          "span_id": "gTLzAnkyrL778o68DgDPQs",
+          "timestamp": "2026-11-28T16:50:30.885221+00:00",
+          "working_start": 0.03190675110090524,
+          "event": "sandbox",
+          "action": "exec",
+          "cmd": "bash --login -c 'mkdir -p out && echo hello > out/a.txt'",
+          "options": {},
+          "result": 0,
+          "output": "",
+          "completed": "2026-11-28T16:50:30.912418+00:00"
+        },
+        {
+          "uuid": "3THm2SSKreEwfdNpewEq4p",
+          "span_id": "gTLzAnkyrL778o68DgDPQs",
+          "timestamp": "2026-11-28T16:50:30.912975+00:00",
+          "working_start": 0.032410334097221494,
+          "event": "span_end",
+          "id": "gTLzAnkyrL778o68DgDPQs"
+        },
+        {
+          "uuid": "ZryawwjTfpATzEkL6wzDx3",
+          "span_id": "3xsnk56oUcBgfxNHLbiJuo",
+          "timestamp": "2026-11-28T16:50:30.914410+00:00",
+          "working_start": 0.03384575108066201,
+          "event": "model",
+          "model": "mockllm/model",
+          "origin": "agent",
+          "input": [],
+          "input_refs": [
+            [
+              0,
+              3
+            ]
+          ],
+          "tools": [
+            {
+              "name": "bash",
+              "description": "Use this function to execute bash commands.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "command": {
+                    "type": "string",
+                    "description": "The bash command to execute."
+                  }
+                },
+                "required": [
+                  "command"
+                ],
+                "additionalProperties": false
+              }
+            },
+            {
+              "name": "python",
+              "description": "attachment://ddc588d90e1c276163c3a0eec966c6af",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "description": "The python code to execute."
+                  }
+                },
+                "required": [
+                  "code"
+                ],
+                "additionalProperties": false
+              }
+            },
+            {
+              "name": "read_file",
+              "description": "attachment://a82bad1ab2959505152d73c280b4db21",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "file_path": {
+                    "type": "string",
+                    "description": "Path to the file to read."
+                  },
+                  "offset": {
+                    "type": "integer",
+                    "description": "Line number to start reading from (0-indexed).",
+                    "default": 0
+                  },
+                  "limit": {
+                    "description": "Maximum number of lines to read. Reads to end\nof file if not specified.",
+                    "anyOf": [
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "file_path"
+                ],
+                "additionalProperties": false
+              }
+            }
+          ],
+          "tool_choice": "auto",
+          "config": {},
+          "output": {
+            "model": "mockllm/model",
+            "choices": [
+              {
+                "message": {
+                  "id": "fbDCUQxipdqJPuniuxk7Cy",
+                  "content": "tool call for tool bash",
+                  "source": "generate",
+                  "role": "assistant",
+                  "tool_calls": [
+                    {
+                      "id": "call_bash_2",
+                      "function": "bash",
+                      "arguments": {
+                        "command": "cat out/a.txt"
+                      },
+                      "view": {
+                        "title": "bash",
+                        "format": "markdown",
+                        "content": "```bash\ncat out/a.txt\n```\n"
+                      },
+                      "type": "function"
+                    },
+                    {
+                      "id": "call_bash_3",
+                      "function": "bash",
+                      "arguments": {
+                        "command": "ls out"
+                      },
+                      "view": {
+                        "title": "bash",
+                        "format": "markdown",
+                        "content": "```bash\nls out\n```\n"
+                      },
+                      "type": "function"
+                    }
+                  ],
+                  "model": "mockllm/model"
+                },
+                "stop_reason": "tool_calls"
+              }
+            ],
+            "completion": "tool call for tool bash",
+            "usage": {
+              "input_tokens": 495,
+              "output_tokens": 23,
+              "total_tokens": 518
+            },
+            "input_context_tokens": 495,
+            "time": 0.00040016602724790573
+          },
+          "call": {
+            "request": {
+              "model": "model"
+            },
+            "response": {
+              "content": "tool call for tool bash"
+            },
+            "call_refs": [
+              [
+                0,
+                3
+              ]
+            ],
+            "call_key": "messages"
+          },
+          "completed": "2026-11-28T16:50:30.916818+00:00",
+          "working_time": 0.00040016602724790573
+        },
+        {
+          "uuid": "PYBff8q24ByZYuiRwGWSoT",
+          "span_id": "EAf33G3SfQKiC7KoHEeykB",
+          "timestamp": "2026-11-28T16:50:30.917631+00:00",
+          "working_start": 0.0368724170839414,
+          "event": "span_begin",
+          "id": "EAf33G3SfQKiC7KoHEeykB",
+          "parent_id": "3xsnk56oUcBgfxNHLbiJuo",
+          "type": "tool",
+          "name": "bash"
+        },
+        {
+          "uuid": "o3UdZYteVi5GRNbjcjZLwM",
+          "span_id": "3xsnk56oUcBgfxNHLbiJuo",
+          "timestamp": "2026-11-28T16:50:30.917131+00:00",
+          "working_start": 0.03637270908802748,
+          "event": "tool",
+          "type": "function",
+          "id": "call_bash_2",
+          "execution_id": "WniDDPRFvEbG3dh6hqPH4c",
+          "function": "bash",
+          "arguments": {
+            "command": "cat out/a.txt"
+          },
+          "view": {
+            "title": "bash",
+            "format": "markdown",
+            "content": "```bash\ncat out/a.txt\n```\n"
+          },
+          "result": "hello\n",
+          "events": [],
+          "completed": "2026-11-28T16:50:30.936417+00:00",
+          "working_time": 0.019209416932426393,
+          "message_id": "2yicxDK9yruJhCJ8qV9aDM",
+          "call_message_id": "fbDCUQxipdqJPuniuxk7Cy"
+        },
+        {
+          "uuid": "B3zRzkKk2vgEqDx36gkRJx",
+          "span_id": "CVye9eBpCDRHLNSvsCXadZ",
+          "timestamp": "2026-11-28T16:50:30.918193+00:00",
+          "working_start": 0.0374040009919554,
+          "event": "span_begin",
+          "id": "CVye9eBpCDRHLNSvsCXadZ",
+          "parent_id": "3xsnk56oUcBgfxNHLbiJuo",
+          "type": "tool",
+          "name": "bash"
+        },
+        {
+          "uuid": "ib8LhDcodxKvpjiyB6zYdV",
+          "span_id": "3xsnk56oUcBgfxNHLbiJuo",
+          "timestamp": "2026-11-28T16:50:30.917155+00:00",
+          "working_start": 0.036396876093931496,
+          "event": "tool",
+          "type": "function",
+          "id": "call_bash_3",
+          "execution_id": "iNqtUKhxRT7mQEP7xjc3QJ",
+          "function": "bash",
+          "arguments": {
+            "command": "ls out"
+          },
+          "view": {
+            "title": "bash",
+            "format": "markdown",
+            "content": "```bash\nls out\n```\n"
+          },
+          "result": "a.txt\n",
+          "events": [],
+          "completed": "2026-11-28T16:50:30.937105+00:00",
+          "working_time": 0.01987283385824412,
+          "message_id": "DoyxS6fCXi9zpx4mbyT5gv",
+          "call_message_id": "fbDCUQxipdqJPuniuxk7Cy"
+        },
+        {
+          "uuid": "Z8iie9U5RnJerndbXUSj7N",
+          "span_id": "EAf33G3SfQKiC7KoHEeykB",
+          "timestamp": "2026-11-28T16:50:30.917873+00:00",
+          "working_start": 0.054698335006833076,
+          "event": "sandbox",
+          "action": "exec",
+          "cmd": "bash --login -c 'cat out/a.txt'",
+          "options": {},
+          "result": 0,
+          "output": "hello\n",
+          "completed": "2026-11-28T16:50:30.935506+00:00"
+        },
+        {
+          "uuid": "93zmkbTPfDKhS6784AmFbT",
+          "span_id": "EAf33G3SfQKiC7KoHEeykB",
+          "timestamp": "2026-11-28T16:50:30.935923+00:00",
+          "working_start": 0.05508612596895546,
+          "event": "span_end",
+          "id": "EAf33G3SfQKiC7KoHEeykB"
+        },
+        {
+          "uuid": "Mweb37yCfdqniqWKBWCtQt",
+          "span_id": "CVye9eBpCDRHLNSvsCXadZ",
+          "timestamp": "2026-11-28T16:50:30.918352+00:00",
+          "working_start": 0.05598408496007323,
+          "event": "sandbox",
+          "action": "exec",
+          "cmd": "bash --login -c 'ls out'",
+          "options": {},
+          "result": 0,
+          "output": "a.txt\n",
+          "completed": "2026-11-28T16:50:30.936819+00:00"
+        },
+        {
+          "uuid": "LLBuhaoRunWFDH5uj4mxvn",
+          "span_id": "CVye9eBpCDRHLNSvsCXadZ",
+          "timestamp": "2026-11-28T16:50:30.936908+00:00",
+          "working_start": 0.05607054301071912,
+          "event": "span_end",
+          "id": "CVye9eBpCDRHLNSvsCXadZ"
+        },
+        {
+          "uuid": "HRiDDzgN2hg4nBCUupmnCe",
+          "span_id": "3xsnk56oUcBgfxNHLbiJuo",
+          "timestamp": "2026-11-28T16:50:30.937542+00:00",
+          "working_start": 0.05670508497860283,
+          "event": "model",
+          "model": "mockllm/model",
+          "origin": "agent",
+          "input": [],
+          "input_refs": [
+            [
+              0,
+              6
+            ]
+          ],
+          "tools": [
+            {
+              "name": "bash",
+              "description": "Use this function to execute bash commands.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "command": {
+                    "type": "string",
+                    "description": "The bash command to execute."
+                  }
+                },
+                "required": [
+                  "command"
+                ],
+                "additionalProperties": false
+              }
+            },
+            {
+              "name": "python",
+              "description": "attachment://ddc588d90e1c276163c3a0eec966c6af",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "description": "The python code to execute."
+                  }
+                },
+                "required": [
+                  "code"
+                ],
+                "additionalProperties": false
+              }
+            },
+            {
+              "name": "read_file",
+              "description": "attachment://a82bad1ab2959505152d73c280b4db21",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "file_path": {
+                    "type": "string",
+                    "description": "Path to the file to read."
+                  },
+                  "offset": {
+                    "type": "integer",
+                    "description": "Line number to start reading from (0-indexed).",
+                    "default": 0
+                  },
+                  "limit": {
+                    "description": "Maximum number of lines to read. Reads to end\nof file if not specified.",
+                    "anyOf": [
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "file_path"
+                ],
+                "additionalProperties": false
+              }
+            }
+          ],
+          "tool_choice": "auto",
+          "config": {},
+          "output": {
+            "model": "mockllm/model",
+            "choices": [
+              {
+                "message": {
+                  "id": "4CDwn3PJEwGPwpQ2gqDbSK",
+                  "content": "tool call for tool read_file",
+                  "source": "generate",
+                  "role": "assistant",
+                  "tool_calls": [
+                    {
+                      "id": "call_read_file_4",
+                      "function": "read_file",
+                      "arguments": {
+                        "file_path": "out/a.txt"
+                      },
+                      "type": "function"
+                    }
+                  ],
+                  "model": "mockllm/model"
+                },
+                "stop_reason": "tool_calls"
+              }
+            ],
+            "completion": "tool call for tool read_file",
+            "usage": {
+              "input_tokens": 529,
+              "output_tokens": 28,
+              "total_tokens": 557
+            },
+            "input_context_tokens": 529,
+            "time": 0.0002618340076878667
+          },
+          "call": {
+            "request": {
+              "model": "model"
+            },
+            "response": {
+              "content": "tool call for tool read_file"
+            },
+            "call_refs": [
+              [
+                0,
+                6
+              ]
+            ],
+            "call_key": "messages"
+          },
+          "completed": "2026-11-28T16:50:30.939332+00:00",
+          "working_time": 0.0002618340076878667
+        },
+        {
+          "uuid": "4xgtCJShXWPM8PSutq6P73",
+          "span_id": "AHr5QbBAmC3U9dUihmsK4r",
+          "timestamp": "2026-11-28T16:50:30.939982+00:00",
+          "working_start": 0.05876008397899568,
+          "event": "span_begin",
+          "id": "AHr5QbBAmC3U9dUihmsK4r",
+          "parent_id": "3xsnk56oUcBgfxNHLbiJuo",
+          "type": "tool",
+          "name": "read_file"
+        },
+        {
+          "uuid": "aeffwfzpii9M44RuziHFkA",
+          "span_id": "3xsnk56oUcBgfxNHLbiJuo",
+          "timestamp": "2026-11-28T16:50:30.939549+00:00",
+          "working_start": 0.05832762597128749,
+          "event": "tool",
+          "type": "function",
+          "id": "call_read_file_4",
+          "execution_id": "DzYzQi3Zmzw2Dqa7Zvavua",
+          "function": "read_file",
+          "arguments": {
+            "file_path": "out/a.txt"
+          },
+          "result": "1\thello",
+          "events": [],
+          "completed": "2026-11-28T16:50:30.951466+00:00",
+          "working_time": 0.011869959067553282,
+          "message_id": "meURvrdTZf2t4ncbhwNKcZ",
+          "call_message_id": "4CDwn3PJEwGPwpQ2gqDbSK"
+        },
+        {
+          "uuid": "7f7YhRwCFLb49Km7tc4Hd5",
+          "span_id": "AHr5QbBAmC3U9dUihmsK4r",
+          "timestamp": "2026-11-28T16:50:30.940164+00:00",
+          "working_start": 0.06951329298317432,
+          "event": "sandbox",
+          "action": "exec",
+          "cmd": "awk 'NR >= 1 { printf \"%d\\t%s\\n\", NR, $0 }' out/a.txt",
+          "options": {},
+          "result": 0,
+          "output": "1\thello\n",
+          "completed": "2026-11-28T16:50:30.950749+00:00"
+        },
+        {
+          "uuid": "BBTfaqXUC73ga4Am3ommVy",
+          "span_id": "AHr5QbBAmC3U9dUihmsK4r",
+          "timestamp": "2026-11-28T16:50:30.951110+00:00",
+          "working_start": 0.0698390849865973,
+          "event": "span_end",
+          "id": "AHr5QbBAmC3U9dUihmsK4r"
+        },
+        {
+          "uuid": "R3mB7URsLPhLDHkqWwFzmB",
+          "span_id": "3xsnk56oUcBgfxNHLbiJuo",
+          "timestamp": "2026-11-28T16:50:30.951993+00:00",
+          "working_start": 0.07072279299609363,
+          "event": "model",
+          "model": "mockllm/model",
+          "origin": "agent",
+          "input": [],
+          "input_refs": [
+            [
+              0,
+              8
+            ]
+          ],
+          "tools": [
+            {
+              "name": "bash",
+              "description": "Use this function to execute bash commands.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "command": {
+                    "type": "string",
+                    "description": "The bash command to execute."
+                  }
+                },
+                "required": [
+                  "command"
+                ],
+                "additionalProperties": false
+              }
+            },
+            {
+              "name": "python",
+              "description": "attachment://ddc588d90e1c276163c3a0eec966c6af",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "description": "The python code to execute."
+                  }
+                },
+                "required": [
+                  "code"
+                ],
+                "additionalProperties": false
+              }
+            },
+            {
+              "name": "read_file",
+              "description": "attachment://a82bad1ab2959505152d73c280b4db21",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "file_path": {
+                    "type": "string",
+                    "description": "Path to the file to read."
+                  },
+                  "offset": {
+                    "type": "integer",
+                    "description": "Line number to start reading from (0-indexed).",
+                    "default": 0
+                  },
+                  "limit": {
+                    "description": "Maximum number of lines to read. Reads to end\nof file if not specified.",
+                    "anyOf": [
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "file_path"
+                ],
+                "additionalProperties": false
+              }
+            }
+          ],
+          "tool_choice": "auto",
+          "config": {},
+          "output": {
+            "model": "mockllm/model",
+            "choices": [
+              {
+                "message": {
+                  "id": "JjueRmZSXSSg2mqWwWamFa",
+                  "content": "tool call for tool bash",
+                  "source": "generate",
+                  "role": "assistant",
+                  "tool_calls": [
+                    {
+                      "id": "call_bash_5",
+                      "function": "bash",
+                      "arguments": {
+                        "command": "echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx > out/long.txt && wc -c out/long.txt"
+                      },
+                      "view": {
+                        "title": "bash",
+                        "format": "markdown",
+                        "content": "```bash\necho xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx > out/long.txt && wc -c out/long.txt\n```\n"
+                      },
+                      "type": "function"
+                    }
+                  ],
+                  "model": "mockllm/model"
+                },
+                "stop_reason": "tool_calls"
+              }
+            ],
+            "completion": "tool call for tool bash",
+            "usage": {
+              "input_tokens": 554,
+              "output_tokens": 23,
+              "total_tokens": 577
+            },
+            "input_context_tokens": 554,
+            "time": 0.0003084170166403055
+          },
+          "call": {
+            "request": {
+              "model": "model"
+            },
+            "response": {
+              "content": "tool call for tool bash"
+            },
+            "call_refs": [
+              [
+                0,
+                8
+              ]
+            ],
+            "call_key": "messages"
+          },
+          "completed": "2026-11-28T16:50:30.953599+00:00",
+          "working_time": 0.0003084170166403055
+        },
+        {
+          "uuid": "Q5hbUhtVwhkUpaEmSd4fBS",
+          "span_id": "V6BRAihzbeEe76M6JbgBU8",
+          "timestamp": "2026-11-28T16:50:30.954205+00:00",
+          "working_start": 0.07289558497723192,
+          "event": "span_begin",
+          "id": "V6BRAihzbeEe76M6JbgBU8",
+          "parent_id": "3xsnk56oUcBgfxNHLbiJuo",
+          "type": "tool",
+          "name": "bash"
+        },
+        {
+          "uuid": "93zFVCwyBXC8DaRrEj45PT",
+          "span_id": "3xsnk56oUcBgfxNHLbiJuo",
+          "timestamp": "2026-11-28T16:50:30.953855+00:00",
+          "working_start": 0.07254558498971164,
+          "event": "tool",
+          "type": "function",
+          "id": "call_bash_5",
+          "execution_id": "dQXvxspYuRkwAmdfpXieN9",
+          "function": "bash",
+          "arguments": {
+            "command": "attachment://23db436580c4e2f87bceaf196a7a5406"
+          },
+          "view": {
+            "title": "bash",
+            "format": "markdown",
+            "content": "```bash\necho xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx > out/long.txt && wc -c out/long.txt\n```\n"
+          },
+          "result": "     151 out/long.txt\n",
+          "events": [],
+          "completed": "2026-11-28T16:50:30.967380+00:00",
+          "working_time": 0.013482957030646503,
+          "message_id": "UWY8JDt58AddBVxuyBCS3e",
+          "call_message_id": "JjueRmZSXSSg2mqWwWamFa"
+        },
+        {
+          "uuid": "8xdnQsEWiFdJHSqBGA3DyF",
+          "span_id": "V6BRAihzbeEe76M6JbgBU8",
+          "timestamp": "2026-11-28T16:50:30.954569+00:00",
+          "working_start": 0.08530170901212841,
+          "event": "sandbox",
+          "action": "exec",
+          "cmd": "bash --login -c 'echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx > out/long.txt && wc -c out/long.txt'",
+          "options": {},
+          "result": 0,
+          "output": "     151 out/long.txt\n",
+          "completed": "2026-11-28T16:50:30.966623+00:00"
+        },
+        {
+          "uuid": "jiUTqiPKqavcmsYZyCPx4Q",
+          "span_id": "V6BRAihzbeEe76M6JbgBU8",
+          "timestamp": "2026-11-28T16:50:30.966988+00:00",
+          "working_start": 0.0856331669492647,
+          "event": "span_end",
+          "id": "V6BRAihzbeEe76M6JbgBU8"
+        },
+        {
+          "uuid": "RKmk7C9FmHDbXZEhSpdH5n",
+          "span_id": "3xsnk56oUcBgfxNHLbiJuo",
+          "timestamp": "2026-11-28T16:50:30.967941+00:00",
+          "working_start": 0.08658600097987801,
+          "event": "model",
+          "model": "mockllm/model",
+          "origin": "agent",
+          "input": [],
+          "input_refs": [
+            [
+              0,
+              10
+            ]
+          ],
+          "tools": [
+            {
+              "name": "bash",
+              "description": "Use this function to execute bash commands.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "command": {
+                    "type": "string",
+                    "description": "The bash command to execute."
+                  }
+                },
+                "required": [
+                  "command"
+                ],
+                "additionalProperties": false
+              }
+            },
+            {
+              "name": "python",
+              "description": "attachment://ddc588d90e1c276163c3a0eec966c6af",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "description": "The python code to execute."
+                  }
+                },
+                "required": [
+                  "code"
+                ],
+                "additionalProperties": false
+              }
+            },
+            {
+              "name": "read_file",
+              "description": "attachment://a82bad1ab2959505152d73c280b4db21",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "file_path": {
+                    "type": "string",
+                    "description": "Path to the file to read."
+                  },
+                  "offset": {
+                    "type": "integer",
+                    "description": "Line number to start reading from (0-indexed).",
+                    "default": 0
+                  },
+                  "limit": {
+                    "description": "Maximum number of lines to read. Reads to end\nof file if not specified.",
+                    "anyOf": [
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "file_path"
+                ],
+                "additionalProperties": false
+              }
+            }
+          ],
+          "tool_choice": "auto",
+          "config": {},
+          "output": {
+            "model": "mockllm/model",
+            "choices": [
+              {
+                "message": {
+                  "id": "VQrvMUd22dpNjhFHqtRvfm",
+                  "content": "tool call for tool python",
+                  "source": "generate",
+                  "role": "assistant",
+                  "tool_calls": [
+                    {
+                      "id": "call_python_6",
+                      "function": "python",
+                      "arguments": {
+                        "code": "open('out/py.txt', 'w').write('from python')"
+                      },
+                      "view": {
+                        "title": "python",
+                        "format": "markdown",
+                        "content": "```python\nopen('out/py.txt', 'w').write('from python')\n```\n"
+                      },
+                      "type": "function"
+                    }
+                  ],
+                  "model": "mockllm/model"
+                },
+                "stop_reason": "tool_calls"
+              }
+            ],
+            "completion": "tool call for tool python",
+            "usage": {
+              "input_tokens": 615,
+              "output_tokens": 25,
+              "total_tokens": 640
+            },
+            "input_context_tokens": 615,
+            "time": 0.00029675010591745377
+          },
+          "call": {
+            "request": {
+              "model": "model"
+            },
+            "response": {
+              "content": "tool call for tool python"
+            },
+            "call_refs": [
+              [
+                0,
+                10
+              ]
+            ],
+            "call_key": "messages"
+          },
+          "completed": "2026-11-28T16:50:30.969555+00:00",
+          "working_time": 0.00029675010591745377
+        },
+        {
+          "uuid": "n2iMdmjUXMRtSbw23Uf2aa",
+          "span_id": "4c3z5HnmtvdmuebquUtQfU",
+          "timestamp": "2026-11-28T16:50:30.970136+00:00",
+          "working_start": 0.08874124998692423,
+          "event": "span_begin",
+          "id": "4c3z5HnmtvdmuebquUtQfU",
+          "parent_id": "3xsnk56oUcBgfxNHLbiJuo",
+          "type": "tool",
+          "name": "python"
+        },
+        {
+          "uuid": "H84u4fmxSyenx2XgcASaaT",
+          "span_id": "3xsnk56oUcBgfxNHLbiJuo",
+          "timestamp": "2026-11-28T16:50:30.969801+00:00",
+          "working_start": 0.0884063330013305,
+          "event": "tool",
+          "type": "function",
+          "id": "call_python_6",
+          "execution_id": "RCceX37f9bosAj5AMZqB6r",
+          "function": "python",
+          "arguments": {
+            "code": "open('out/py.txt', 'w').write('from python')"
+          },
+          "view": {
+            "title": "python",
+            "format": "markdown",
+            "content": "```python\nopen('out/py.txt', 'w').write('from python')\n```\n"
+          },
+          "result": "",
+          "events": [],
+          "completed": "2026-11-28T16:50:30.999242+00:00",
+          "working_time": 0.029401833075098693,
+          "message_id": "9wfYzbvwP4xWdcTqDCqnYG",
+          "call_message_id": "VQrvMUd22dpNjhFHqtRvfm"
+        },
+        {
+          "uuid": "V72kHT3G98BDmkC65nYVP2",
+          "span_id": "4c3z5HnmtvdmuebquUtQfU",
+          "timestamp": "2026-11-28T16:50:30.970336+00:00",
+          "working_start": 0.11702820903155953,
+          "event": "sandbox",
+          "action": "exec",
+          "cmd": "bash --login -c 'python3 -'",
+          "options": {},
+          "input": "open('out/py.txt', 'w').write('from python')",
+          "result": 0,
+          "output": "",
+          "completed": "2026-11-28T16:50:30.998434+00:00"
+        },
+        {
+          "uuid": "UhSxWwKg4TjaTNzQsEYmvY",
+          "span_id": "4c3z5HnmtvdmuebquUtQfU",
+          "timestamp": "2026-11-28T16:50:30.998820+00:00",
+          "working_start": 0.11738262511789799,
+          "event": "span_end",
+          "id": "4c3z5HnmtvdmuebquUtQfU"
+        },
+        {
+          "uuid": "DcbF46UfXVRCjeTxRkZmzY",
+          "span_id": "3xsnk56oUcBgfxNHLbiJuo",
+          "timestamp": "2026-11-28T16:50:30.999827+00:00",
+          "working_start": 0.11839062510989606,
+          "event": "model",
+          "model": "mockllm/model",
+          "origin": "agent",
+          "input": [],
+          "input_refs": [
+            [
+              0,
+              12
+            ]
+          ],
+          "tools": [
+            {
+              "name": "bash",
+              "description": "Use this function to execute bash commands.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "command": {
+                    "type": "string",
+                    "description": "The bash command to execute."
+                  }
+                },
+                "required": [
+                  "command"
+                ],
+                "additionalProperties": false
+              }
+            },
+            {
+              "name": "python",
+              "description": "attachment://ddc588d90e1c276163c3a0eec966c6af",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "description": "The python code to execute."
+                  }
+                },
+                "required": [
+                  "code"
+                ],
+                "additionalProperties": false
+              }
+            },
+            {
+              "name": "read_file",
+              "description": "attachment://a82bad1ab2959505152d73c280b4db21",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "file_path": {
+                    "type": "string",
+                    "description": "Path to the file to read."
+                  },
+                  "offset": {
+                    "type": "integer",
+                    "description": "Line number to start reading from (0-indexed).",
+                    "default": 0
+                  },
+                  "limit": {
+                    "description": "Maximum number of lines to read. Reads to end\nof file if not specified.",
+                    "anyOf": [
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "file_path"
+                ],
+                "additionalProperties": false
+              }
+            }
+          ],
+          "tool_choice": "auto",
+          "config": {},
+          "output": {
+            "model": "mockllm/model",
+            "choices": [
+              {
+                "message": {
+                  "id": "H5qUiWuVXserBdBQoFPFsN",
+                  "content": "done",
+                  "source": "generate",
+                  "role": "assistant",
+                  "model": "mockllm/model"
+                },
+                "stop_reason": "stop"
+              }
+            ],
+            "completion": "done",
+            "usage": {
+              "input_tokens": 646,
+              "output_tokens": 4,
+              "total_tokens": 650
+            },
+            "input_context_tokens": 646,
+            "time": 0.0002775000175461173
+          },
+          "completed": "2026-11-28T16:50:31.001196+00:00",
+          "working_time": 0.0002775000175461173
+        },
+        {
+          "uuid": "EB4sixnVXTsmH7x9KcrSos",
+          "span_id": "3xsnk56oUcBgfxNHLbiJuo",
+          "timestamp": "2026-11-28T16:50:31.001449+00:00",
+          "working_start": 0.11996766703668982,
+          "event": "state",
+          "changes": [
+            {
+              "op": "add",
+              "path": "/messages/1",
+              "value": {
+                "id": "8A4tyD2gPxFVjqPHju2Unx",
+                "content": "tool call for tool bash",
+                "source": "generate",
+                "role": "assistant",
+                "tool_calls": [
+                  {
+                    "id": "call_bash_1",
+                    "function": "bash",
+                    "arguments": {
+                      "command": "mkdir -p out && echo hello > out/a.txt"
+                    },
+                    "view": {
+                      "title": "bash",
+                      "format": "markdown",
+                      "content": "```bash\nmkdir -p out && echo hello > out/a.txt\n```\n"
+                    },
+                    "type": "function"
+                  }
+                ],
+                "model": "mockllm/model"
+              }
+            },
+            {
+              "op": "add",
+              "path": "/messages/2",
+              "value": {
+                "id": "9JYsXC36Y95ajtQfTUodxA",
+                "content": "",
+                "role": "tool",
+                "tool_call_id": "call_bash_1",
+                "function": "bash"
+              }
+            },
+            {
+              "op": "add",
+              "path": "/messages/3",
+              "value": {
+                "id": "fbDCUQxipdqJPuniuxk7Cy",
+                "content": "tool call for tool bash",
+                "source": "generate",
+                "role": "assistant",
+                "tool_calls": [
+                  {
+                    "id": "call_bash_2",
+                    "function": "bash",
+                    "arguments": {
+                      "command": "cat out/a.txt"
+                    },
+                    "view": {
+                      "title": "bash",
+                      "format": "markdown",
+                      "content": "```bash\ncat out/a.txt\n```\n"
+                    },
+                    "type": "function"
+                  },
+                  {
+                    "id": "call_bash_3",
+                    "function": "bash",
+                    "arguments": {
+                      "command": "ls out"
+                    },
+                    "view": {
+                      "title": "bash",
+                      "format": "markdown",
+                      "content": "```bash\nls out\n```\n"
+                    },
+                    "type": "function"
+                  }
+                ],
+                "model": "mockllm/model"
+              }
+            },
+            {
+              "op": "add",
+              "path": "/messages/4",
+              "value": {
+                "id": "2yicxDK9yruJhCJ8qV9aDM",
+                "content": "hello\n",
+                "role": "tool",
+                "tool_call_id": "call_bash_2",
+                "function": "bash"
+              }
+            },
+            {
+              "op": "add",
+              "path": "/messages/5",
+              "value": {
+                "id": "DoyxS6fCXi9zpx4mbyT5gv",
+                "content": "a.txt\n",
+                "role": "tool",
+                "tool_call_id": "call_bash_3",
+                "function": "bash"
+              }
+            },
+            {
+              "op": "add",
+              "path": "/messages/6",
+              "value": {
+                "id": "4CDwn3PJEwGPwpQ2gqDbSK",
+                "content": "tool call for tool read_file",
+                "source": "generate",
+                "role": "assistant",
+                "tool_calls": [
+                  {
+                    "id": "call_read_file_4",
+                    "function": "read_file",
+                    "arguments": {
+                      "file_path": "out/a.txt"
+                    },
+                    "type": "function"
+                  }
+                ],
+                "model": "mockllm/model"
+              }
+            },
+            {
+              "op": "add",
+              "path": "/messages/7",
+              "value": {
+                "id": "meURvrdTZf2t4ncbhwNKcZ",
+                "content": "1\thello",
+                "role": "tool",
+                "tool_call_id": "call_read_file_4",
+                "function": "read_file"
+              }
+            },
+            {
+              "op": "add",
+              "path": "/messages/8",
+              "value": {
+                "id": "JjueRmZSXSSg2mqWwWamFa",
+                "content": "tool call for tool bash",
+                "source": "generate",
+                "role": "assistant",
+                "tool_calls": [
+                  {
+                    "id": "call_bash_5",
+                    "function": "bash",
+                    "arguments": {
+                      "command": "attachment://23db436580c4e2f87bceaf196a7a5406"
+                    },
+                    "view": {
+                      "title": "bash",
+                      "format": "markdown",
+                      "content": "attachment://1bb5dec8abb162ed815c2577501ab10d"
+                    },
+                    "type": "function"
+                  }
+                ],
+                "model": "mockllm/model"
+              }
+            },
+            {
+              "op": "add",
+              "path": "/messages/9",
+              "value": {
+                "id": "UWY8JDt58AddBVxuyBCS3e",
+                "content": "     151 out/long.txt\n",
+                "role": "tool",
+                "tool_call_id": "call_bash_5",
+                "function": "bash"
+              }
+            },
+            {
+              "op": "add",
+              "path": "/messages/10",
+              "value": {
+                "id": "VQrvMUd22dpNjhFHqtRvfm",
+                "content": "tool call for tool python",
+                "source": "generate",
+                "role": "assistant",
+                "tool_calls": [
+                  {
+                    "id": "call_python_6",
+                    "function": "python",
+                    "arguments": {
+                      "code": "open('out/py.txt', 'w').write('from python')"
+                    },
+                    "view": {
+                      "title": "python",
+                      "format": "markdown",
+                      "content": "```python\nopen('out/py.txt', 'w').write('from python')\n```\n"
+                    },
+                    "type": "function"
+                  }
+                ],
+                "model": "mockllm/model"
+              }
+            },
+            {
+              "op": "add",
+              "path": "/messages/11",
+              "value": {
+                "id": "9wfYzbvwP4xWdcTqDCqnYG",
+                "content": "",
+                "role": "tool",
+                "tool_call_id": "call_python_6",
+                "function": "python"
+              }
+            },
+            {
+              "op": "add",
+              "path": "/messages/12",
+              "value": {
+                "id": "H5qUiWuVXserBdBQoFPFsN",
+                "content": "done",
+                "source": "generate",
+                "role": "assistant",
+                "model": "mockllm/model"
+              }
+            },
+            {
+              "op": "add",
+              "path": "/output/usage",
+              "value": {
+                "input_tokens": 646,
+                "output_tokens": 4,
+                "total_tokens": 650
+              }
+            },
+            {
+              "op": "add",
+              "path": "/output/input_context_tokens",
+              "value": 646
+            },
+            {
+              "op": "add",
+              "path": "/output/time",
+              "value": 0.0002775000175461173
+            },
+            {
+              "op": "add",
+              "path": "/output/choices/0",
+              "value": {
+                "message": {
+                  "id": "H5qUiWuVXserBdBQoFPFsN",
+                  "content": "done",
+                  "source": "generate",
+                  "role": "assistant",
+                  "model": "mockllm/model"
+                },
+                "stop_reason": "stop"
+              }
+            },
+            {
+              "op": "replace",
+              "path": "/output/completion",
+              "value": "done",
+              "replaced": ""
+            }
+          ]
+        },
+        {
+          "uuid": "8ZktsCr7Akwu5uDYQXxYAj",
+          "span_id": "3xsnk56oUcBgfxNHLbiJuo",
+          "timestamp": "2026-11-28T16:50:31.001625+00:00",
+          "working_start": 0.12014370912220329,
+          "event": "span_end",
+          "id": "3xsnk56oUcBgfxNHLbiJuo"
+        },
+        {
+          "uuid": "TrUNkw7AWy8hjm9Y5YKSfh",
+          "span_id": "ToFJwhDNEbq9mQqdrswXRm",
+          "timestamp": "2026-11-28T16:50:31.001709+00:00",
+          "working_start": 0.1202273340895772,
+          "event": "span_end",
+          "id": "ToFJwhDNEbq9mQqdrswXRm"
+        },
+        {
+          "uuid": "Adc7jhEQEp99YuoURCb7pv",
+          "span_id": "GGLEwYMUTWyspDZEhQykwF",
+          "timestamp": "2026-11-28T16:50:31.004781+00:00",
+          "working_start": 0.12329975108150393,
+          "event": "span_begin",
+          "id": "GGLEwYMUTWyspDZEhQykwF",
+          "type": "scorers",
+          "name": "scorers"
+        },
+        {
+          "uuid": "o5QviWEdhhNZse22AYpH5t",
+          "span_id": "erfCxwQeawyFD8Dj66vaoj",
+          "timestamp": "2026-11-28T16:50:31.004877+00:00",
+          "working_start": 0.12339579209219664,
+          "event": "span_begin",
+          "id": "erfCxwQeawyFD8Dj66vaoj",
+          "parent_id": "GGLEwYMUTWyspDZEhQykwF",
+          "type": "scorer",
+          "name": "file_check"
+        },
+        {
+          "uuid": "XQmvYpDp3KBEpT9vFuTC8x",
+          "span_id": "erfCxwQeawyFD8Dj66vaoj",
+          "timestamp": "2026-11-28T16:50:31.004958+00:00",
+          "working_start": 0.12813675112556666,
+          "event": "sandbox",
+          "action": "exec",
+          "cmd": "cat out/a.txt",
+          "options": {},
+          "result": 0,
+          "output": "hello\n",
+          "completed": "2026-11-28T16:50:31.009623+00:00"
+        },
+        {
+          "uuid": "S5KSoB354ZC53BjVsKd5DW",
+          "span_id": "erfCxwQeawyFD8Dj66vaoj",
+          "timestamp": "2026-11-28T16:50:31.009907+00:00",
+          "working_start": 0.12838937621563673,
+          "event": "score",
+          "score": {
+            "value": 1,
+            "answer": "hello\n",
+            "history": []
+          },
+          "target": "hello",
+          "intermediate": false,
+          "scorer": "file_check",
+          "scorer_args": {},
+          "model_usage": {
+            "mockllm/model": {
+              "input_tokens": 3307,
+              "output_tokens": 126,
+              "total_tokens": 3433
+            }
+          }
+        },
+        {
+          "uuid": "GwF29dBPPcG64cFpGYYbr3",
+          "span_id": "erfCxwQeawyFD8Dj66vaoj",
+          "timestamp": "2026-11-28T16:50:31.010026+00:00",
+          "working_start": 0.12850879319012165,
+          "event": "span_end",
+          "id": "erfCxwQeawyFD8Dj66vaoj"
+        },
+        {
+          "uuid": "FFGaPMGtFnfbawM3ZH3hje",
+          "span_id": "GGLEwYMUTWyspDZEhQykwF",
+          "timestamp": "2026-11-28T16:50:31.010100+00:00",
+          "working_start": 0.12858295917976648,
+          "event": "span_end",
+          "id": "GGLEwYMUTWyspDZEhQykwF"
+        }
+      ],
+      "model_usage": {
+        "mockllm/model": {
+          "input_tokens": 3307,
+          "output_tokens": 126,
+          "total_tokens": 3433
+        }
+      },
+      "role_usage": {},
+      "started_at": "2026-11-28T16:50:30.878473+00:00",
+      "completed_at": "2026-11-28T16:50:31.010658+00:00",
+      "total_time": 0.132,
+      "working_time": 0.129,
+      "uuid": "SQbWdKj9fkRyxoDir5sLUW",
+      "error_retries": [],
+      "attachments": {
+        "23db436580c4e2f87bceaf196a7a5406": "echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx > out/long.txt && wc -c out/long.txt",
+        "1bb5dec8abb162ed815c2577501ab10d": "```bash\necho xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx > out/long.txt && wc -c out/long.txt\n```\n",
+        "ddc588d90e1c276163c3a0eec966c6af": "Use the python function to execute Python code.\n\nThe Python tool executes single-run Python scripts. Important notes:\n1. Each execution is independent - no state is preserved between runs\n2. You must explicitly use print() statements to see any output\n3. Simply writing expressions (like in notebooks) will not display results\n4. The script cannot accept interactive input during execution\n5. Return statements alone won't produce visible output\n6. All variables and imports are cleared between executions\n7. Standard output (via print()) is the only way to see results",
+        "a82bad1ab2959505152d73c280b4db21": "Read the contents of a file.\n\nReturns the file contents with line numbers prepended. Use\noffset and limit for pagination of large files."
+      },
+      "events_data": {
+        "messages": [
+          {
+            "id": "VFf5T5FCPhxbkoXZPp5AKj",
+            "content": "write some files",
+            "source": "input",
+            "role": "user"
+          },
+          {
+            "id": "8A4tyD2gPxFVjqPHju2Unx",
+            "content": "tool call for tool bash",
+            "source": "generate",
+            "role": "assistant",
+            "tool_calls": [
+              {
+                "id": "call_bash_1",
+                "function": "bash",
+                "arguments": {
+                  "command": "mkdir -p out && echo hello > out/a.txt"
+                },
+                "view": {
+                  "title": "bash",
+                  "format": "markdown",
+                  "content": "```bash\nmkdir -p out && echo hello > out/a.txt\n```\n"
+                },
+                "type": "function"
+              }
+            ],
+            "model": "mockllm/model"
+          },
+          {
+            "id": "9JYsXC36Y95ajtQfTUodxA",
+            "content": "",
+            "role": "tool",
+            "tool_call_id": "call_bash_1",
+            "function": "bash"
+          },
+          {
+            "id": "fbDCUQxipdqJPuniuxk7Cy",
+            "content": "tool call for tool bash",
+            "source": "generate",
+            "role": "assistant",
+            "tool_calls": [
+              {
+                "id": "call_bash_2",
+                "function": "bash",
+                "arguments": {
+                  "command": "cat out/a.txt"
+                },
+                "view": {
+                  "title": "bash",
+                  "format": "markdown",
+                  "content": "```bash\ncat out/a.txt\n```\n"
+                },
+                "type": "function"
+              },
+              {
+                "id": "call_bash_3",
+                "function": "bash",
+                "arguments": {
+                  "command": "ls out"
+                },
+                "view": {
+                  "title": "bash",
+                  "format": "markdown",
+                  "content": "```bash\nls out\n```\n"
+                },
+                "type": "function"
+              }
+            ],
+            "model": "mockllm/model"
+          },
+          {
+            "id": "2yicxDK9yruJhCJ8qV9aDM",
+            "content": "hello\n",
+            "role": "tool",
+            "tool_call_id": "call_bash_2",
+            "function": "bash"
+          },
+          {
+            "id": "DoyxS6fCXi9zpx4mbyT5gv",
+            "content": "a.txt\n",
+            "role": "tool",
+            "tool_call_id": "call_bash_3",
+            "function": "bash"
+          },
+          {
+            "id": "4CDwn3PJEwGPwpQ2gqDbSK",
+            "content": "tool call for tool read_file",
+            "source": "generate",
+            "role": "assistant",
+            "tool_calls": [
+              {
+                "id": "call_read_file_4",
+                "function": "read_file",
+                "arguments": {
+                  "file_path": "out/a.txt"
+                },
+                "type": "function"
+              }
+            ],
+            "model": "mockllm/model"
+          },
+          {
+            "id": "meURvrdTZf2t4ncbhwNKcZ",
+            "content": "1\thello",
+            "role": "tool",
+            "tool_call_id": "call_read_file_4",
+            "function": "read_file"
+          },
+          {
+            "id": "JjueRmZSXSSg2mqWwWamFa",
+            "content": "tool call for tool bash",
+            "source": "generate",
+            "role": "assistant",
+            "tool_calls": [
+              {
+                "id": "call_bash_5",
+                "function": "bash",
+                "arguments": {
+                  "command": "echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx > out/long.txt && wc -c out/long.txt"
+                },
+                "view": {
+                  "title": "bash",
+                  "format": "markdown",
+                  "content": "```bash\necho xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx > out/long.txt && wc -c out/long.txt\n```\n"
+                },
+                "type": "function"
+              }
+            ],
+            "model": "mockllm/model"
+          },
+          {
+            "id": "UWY8JDt58AddBVxuyBCS3e",
+            "content": "     151 out/long.txt\n",
+            "role": "tool",
+            "tool_call_id": "call_bash_5",
+            "function": "bash"
+          },
+          {
+            "id": "VQrvMUd22dpNjhFHqtRvfm",
+            "content": "tool call for tool python",
+            "source": "generate",
+            "role": "assistant",
+            "tool_calls": [
+              {
+                "id": "call_python_6",
+                "function": "python",
+                "arguments": {
+                  "code": "open('out/py.txt', 'w').write('from python')"
+                },
+                "view": {
+                  "title": "python",
+                  "format": "markdown",
+                  "content": "```python\nopen('out/py.txt', 'w').write('from python')\n```\n"
+                },
+                "type": "function"
+              }
+            ],
+            "model": "mockllm/model"
+          },
+          {
+            "id": "9wfYzbvwP4xWdcTqDCqnYG",
+            "content": "",
+            "role": "tool",
+            "tool_call_id": "call_python_6",
+            "function": "python"
+          }
+        ],
+        "calls": [
+          {
+            "id": "VFf5T5FCPhxbkoXZPp5AKj",
+            "content": "write some files",
+            "source": "input",
+            "metadata": null,
+            "role": "user",
+            "tool_call_id": null
+          },
+          {
+            "id": "8A4tyD2gPxFVjqPHju2Unx",
+            "content": "tool call for tool bash",
+            "source": "generate",
+            "metadata": null,
+            "role": "assistant",
+            "tool_calls": [
+              {
+                "id": "call_bash_1",
+                "function": "bash",
+                "arguments": {
+                  "command": "mkdir -p out && echo hello > out/a.txt"
+                },
+                "parse_error": null,
+                "view": {
+                  "title": "bash",
+                  "format": "markdown",
+                  "content": "```bash\nmkdir -p out && echo hello > out/a.txt\n```\n"
+                },
+                "type": "function"
+              }
+            ],
+            "model": "mockllm/model"
+          },
+          {
+            "id": "9JYsXC36Y95ajtQfTUodxA",
+            "content": "",
+            "source": null,
+            "metadata": null,
+            "role": "tool",
+            "tool_call_id": "call_bash_1",
+            "function": "bash",
+            "error": null
+          },
+          {
+            "id": "fbDCUQxipdqJPuniuxk7Cy",
+            "content": "tool call for tool bash",
+            "source": "generate",
+            "metadata": null,
+            "role": "assistant",
+            "tool_calls": [
+              {
+                "id": "call_bash_2",
+                "function": "bash",
+                "arguments": {
+                  "command": "cat out/a.txt"
+                },
+                "parse_error": null,
+                "view": {
+                  "title": "bash",
+                  "format": "markdown",
+                  "content": "```bash\ncat out/a.txt\n```\n"
+                },
+                "type": "function"
+              },
+              {
+                "id": "call_bash_3",
+                "function": "bash",
+                "arguments": {
+                  "command": "ls out"
+                },
+                "parse_error": null,
+                "view": {
+                  "title": "bash",
+                  "format": "markdown",
+                  "content": "```bash\nls out\n```\n"
+                },
+                "type": "function"
+              }
+            ],
+            "model": "mockllm/model"
+          },
+          {
+            "id": "2yicxDK9yruJhCJ8qV9aDM",
+            "content": "hello\n",
+            "source": null,
+            "metadata": null,
+            "role": "tool",
+            "tool_call_id": "call_bash_2",
+            "function": "bash",
+            "error": null
+          },
+          {
+            "id": "DoyxS6fCXi9zpx4mbyT5gv",
+            "content": "a.txt\n",
+            "source": null,
+            "metadata": null,
+            "role": "tool",
+            "tool_call_id": "call_bash_3",
+            "function": "bash",
+            "error": null
+          },
+          {
+            "id": "4CDwn3PJEwGPwpQ2gqDbSK",
+            "content": "tool call for tool read_file",
+            "source": "generate",
+            "metadata": null,
+            "role": "assistant",
+            "tool_calls": [
+              {
+                "id": "call_read_file_4",
+                "function": "read_file",
+                "arguments": {
+                  "file_path": "out/a.txt"
+                },
+                "parse_error": null,
+                "view": null,
+                "type": "function"
+              }
+            ],
+            "model": "mockllm/model"
+          },
+          {
+            "id": "meURvrdTZf2t4ncbhwNKcZ",
+            "content": "1\thello",
+            "source": null,
+            "metadata": null,
+            "role": "tool",
+            "tool_call_id": "call_read_file_4",
+            "function": "read_file",
+            "error": null
+          },
+          {
+            "id": "JjueRmZSXSSg2mqWwWamFa",
+            "content": "tool call for tool bash",
+            "source": "generate",
+            "metadata": null,
+            "role": "assistant",
+            "tool_calls": [
+              {
+                "id": "call_bash_5",
+                "function": "bash",
+                "arguments": {
+                  "command": "attachment://23db436580c4e2f87bceaf196a7a5406"
+                },
+                "parse_error": null,
+                "view": {
+                  "title": "bash",
+                  "format": "markdown",
+                  "content": "attachment://1bb5dec8abb162ed815c2577501ab10d"
+                },
+                "type": "function"
+              }
+            ],
+            "model": "mockllm/model"
+          },
+          {
+            "id": "UWY8JDt58AddBVxuyBCS3e",
+            "content": "     151 out/long.txt\n",
+            "source": null,
+            "metadata": null,
+            "role": "tool",
+            "tool_call_id": "call_bash_5",
+            "function": "bash",
+            "error": null
+          }
+        ]
+      },
+      "turn_count": 6
+    }
+  ],
+  "reductions": [
+    {
+      "scorer": "file_check",
+      "samples": [
+        {
+          "value": 1.0,
+          "answer": "hello\n",
+          "history": [],
+          "sample_id": "clean/1"
+        }
+      ]
+    }
+  ]
+}

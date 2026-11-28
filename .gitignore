@@ -6,6 +6,8 @@ __pycache__/
 .ruff_cache/
 .hypothesis/
 data/
+# Test fixtures are small files that the tests read.
+!/tests/data/
 *.log
 .worktrees/
 target/
