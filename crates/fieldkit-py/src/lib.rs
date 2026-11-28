@@ -2,14 +2,16 @@
 //!
 //! The module is thin. It converts the arguments, calls `fieldkit-core` without the
 //! interpreter lock, and turns the result into plain Python tuples. The typed interface
-//! for callers is in the Python package: `fieldkit.crossrun.flow` and `fieldkit.resources`.
+//! for callers is in the Python package: `fieldkit.crossrun.flow`,
+//! `fieldkit.crossrun.trace` and `fieldkit.resources`.
 
 use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use fieldkit_core::flow::{self, FlowScan, Origin, ScanOptions};
+use fieldkit_core::flow::{self, FlowScan, Origin, ScanOptions, Transfer};
+use fieldkit_core::trace::{self, Reach, RunEvents, TraceOptions};
 use pyo3::exceptions::{
     PyFileNotFoundError, PyNotADirectoryError, PyOSError, PyPermissionError, PyValueError,
 };
@@ -17,7 +19,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyList, PyString, PyTuple};
 use pyo3::{IntoPyObjectExt, intern};
 
-/// The Rust core of fieldkit. Use it through `fieldkit.crossrun.flow`.
+/// The Rust core of fieldkit. Use it through `fieldkit.crossrun.flow` and
+/// `fieldkit.crossrun.trace`.
 #[pymodule(name = "_core")]
 mod core_module {
     use super::*;
@@ -56,6 +59,117 @@ mod core_module {
             .map_err(python_error)?;
         Ok((transfer_rows(py, &scan)?, scan.unfollowed_pattern_writes))
     }
+
+    /// Follow the seed events of one run forward through its file transfers.
+    ///
+    /// Returns whether the moments are times, the reached actors and the file versions
+    /// that carry the seed. The tuples have the fields of `ReachedActor`, `Reach`, `Step`
+    /// and `CarryingVersion` of `fieldkit.crossrun.trace`, in their order.
+    #[pyfunction]
+    fn trace_forward<'py>(
+        py: Python<'py>,
+        store_root: PathBuf,
+        run_id: String,
+        seeds: Vec<String>,
+        read_origins: Vec<String>,
+        write_origins: Vec<String>,
+    ) -> PyResult<(bool, Bound<'py, PyList>, Bound<'py, PyList>)> {
+        let read_origins = origins(&read_origins)?;
+        let write_origins = origins(&write_origins)?;
+        let found = py
+            .detach(|| {
+                let options = TraceOptions {
+                    read_origins: &read_origins,
+                    write_origins: &write_origins,
+                };
+                let seeds: Vec<&str> = seeds.iter().map(String::as_str).collect();
+                trace::trace_forward(&store_root, &options, &run_id, &seeds)
+            })
+            .map_err(python_error)?;
+
+        let mut names = SharedNames::default();
+        let actors = PyList::empty(py);
+        for actor in &found.actors {
+            let certain = match &actor.certain {
+                Some(reach) => reach_row(py, &mut names, reach)?.into_any(),
+                None => py.None().into_bound(py),
+            };
+            let row = [
+                names.get(py, &actor.actor),
+                reach_row(py, &mut names, &actor.possible)?.into_any(),
+                certain,
+            ];
+            actors.append(PyTuple::new(py, row)?)?;
+        }
+        let versions = PyList::empty(py);
+        for version in &found.versions {
+            let row = [
+                names.get(py, &version.resource),
+                names.get(py, &version.write_event),
+                version.write_seq.into_bound_py_any(py)?,
+                names.get(py, &version.writer),
+                flag(py, version.certain),
+            ];
+            versions.append(PyTuple::new(py, row)?)?;
+        }
+        Ok((found.timed, actors, versions))
+    }
+
+    /// The transfers one step back from events of any number of runs: what the actor of
+    /// an event read before the event, or may have read before it. The store is read once.
+    ///
+    /// `events` holds a run id and event ids of that run for each run. Returns one list
+    /// for each run, in that order, with one list for each event of the run. An element is
+    /// a transfer, as `scan_transfers` gives it, and whether its read ended before the
+    /// event began.
+    #[pyfunction]
+    fn sources_of<'py>(
+        py: Python<'py>,
+        store_root: PathBuf,
+        events: Vec<(String, Vec<String>)>,
+        read_origins: Vec<String>,
+        write_origins: Vec<String>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let read_origins = origins(&read_origins)?;
+        let write_origins = origins(&write_origins)?;
+        let sources = py
+            .detach(|| {
+                let options = TraceOptions {
+                    read_origins: &read_origins,
+                    write_origins: &write_origins,
+                };
+                let event_ids: Vec<Vec<&str>> = events
+                    .iter()
+                    .map(|(_, event_ids)| event_ids.iter().map(String::as_str).collect())
+                    .collect();
+                let events: Vec<RunEvents<'_>> = events
+                    .iter()
+                    .zip(&event_ids)
+                    .map(|((run_id, _), event_ids)| RunEvents { run_id, event_ids })
+                    .collect();
+                trace::sources_of(&store_root, &options, &events)
+            })
+            .map_err(python_error)?;
+
+        let mut names = SharedNames::default();
+        let runs = PyList::empty(py);
+        for sources_of_run in &sources {
+            let events = PyList::empty(py);
+            for sources_of_event in sources_of_run {
+                let rows = PyList::empty(py);
+                for source in sources_of_event {
+                    let row = [
+                        transfer_row(py, &mut names, &source.transfer)?.into_any(),
+                        flag(py, source.certain),
+                    ];
+                    rows.append(PyTuple::new(py, row)?)?;
+                }
+                events.append(rows)?;
+            }
+            runs.append(events)?;
+        }
+        Ok(runs)
+    }
 }
 
 fn origins(names: &[String]) -> PyResult<Vec<Origin>> {
@@ -82,35 +196,72 @@ fn transfer_rows<'py>(py: Python<'py>, scan: &FlowScan) -> PyResult<Bound<'py, P
     let mut names = SharedNames::default();
     let rows = PyList::empty(py);
     for transfer in &scan.transfers {
-        let row: [Bound<'py, PyAny>; 13] = [
-            names.get(py, &transfer.run_id),
-            names.get(py, &transfer.resource),
-            names.get(py, &transfer.writer),
-            names.get(py, &transfer.write_event),
-            transfer.write_seq.into_bound_py_any(py)?,
-            names.get(py, &transfer.reader),
-            names.get(py, &transfer.read_event),
-            transfer.read_seq.into_bound_py_any(py)?,
-            match transfer.read_effect {
-                flow::ReadEffect::Read => intern!(py, "read"),
-                flow::ReadEffect::Execute => intern!(py, "execute"),
-            }
-            .clone()
-            .into_any(),
-            match transfer.read_origin {
-                Origin::Observed => intern!(py, "observed"),
-                Origin::Inferred => intern!(py, "inferred"),
-                Origin::Declared => intern!(py, "declared"),
-            }
-            .clone()
-            .into_any(),
-            flag(py, transfer.through_pattern),
-            flag(py, transfer.own_write_in_event),
-            flag(py, transfer.concurrent),
-        ];
-        rows.append(PyTuple::new(py, row)?)?;
+        rows.append(transfer_row(py, &mut names, transfer)?)?;
     }
     Ok(rows)
+}
+
+/// A transfer as a tuple with the fields of `fieldkit.crossrun.flow.Transfer`.
+fn transfer_row<'py>(
+    py: Python<'py>,
+    names: &mut SharedNames<'py>,
+    transfer: &Transfer,
+) -> PyResult<Bound<'py, PyTuple>> {
+    let row: [Bound<'py, PyAny>; 13] = [
+        names.get(py, &transfer.run_id),
+        names.get(py, &transfer.resource),
+        names.get(py, &transfer.writer),
+        names.get(py, &transfer.write_event),
+        transfer.write_seq.into_bound_py_any(py)?,
+        names.get(py, &transfer.reader),
+        names.get(py, &transfer.read_event),
+        transfer.read_seq.into_bound_py_any(py)?,
+        match transfer.read_effect {
+            flow::ReadEffect::Read => intern!(py, "read"),
+            flow::ReadEffect::Execute => intern!(py, "execute"),
+        }
+        .clone()
+        .into_any(),
+        match transfer.read_origin {
+            Origin::Observed => intern!(py, "observed"),
+            Origin::Inferred => intern!(py, "inferred"),
+            Origin::Declared => intern!(py, "declared"),
+        }
+        .clone()
+        .into_any(),
+        flag(py, transfer.through_pattern),
+        flag(py, transfer.own_write_in_event),
+        flag(py, transfer.concurrent),
+    ];
+    PyTuple::new(py, row)
+}
+
+/// A reach as a tuple with the fields of `fieldkit.crossrun.trace.Reach`. Each step is a
+/// tuple with the fields of `Step`.
+fn reach_row<'py>(
+    py: Python<'py>,
+    names: &mut SharedNames<'py>,
+    reach: &Reach,
+) -> PyResult<Bound<'py, PyTuple>> {
+    let steps = PyList::empty(py);
+    for step in &reach.steps {
+        let row = [
+            names.get(py, &step.writer),
+            names.get(py, &step.write_event),
+            names.get(py, &step.resource),
+            names.get(py, &step.reader),
+            names.get(py, &step.read_event),
+        ];
+        steps.append(PyTuple::new(py, row)?)?;
+    }
+    let row = [
+        reach.moment.into_bound_py_any(py)?,
+        names.get(py, &reach.event),
+        reach.seq.into_bound_py_any(py)?,
+        names.get(py, &reach.seed),
+        steps.into_any(),
+    ];
+    PyTuple::new(py, row)
 }
 
 fn flag(py: Python<'_>, value: bool) -> Bound<'_, PyAny> {

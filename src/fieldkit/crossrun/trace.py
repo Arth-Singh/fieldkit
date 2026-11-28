@@ -1,0 +1,272 @@
+"""Traces: which actors and files may a seed event have reached?
+
+The flow scan gives single steps: a transfer says that a read event saw the version of a
+file that a write event of another actor made. A trace joins the steps of one run over
+time. An actor that read something may put it into everything it writes later, so the join
+goes through actors.
+
+The model:
+
+Each event has the span of the flow scan, on the clock of the run: the time, or the
+sequence number when an event that the scan uses has no time. A seed, and an event of
+`sources_of`, count as events the scan uses.
+
+The spans are closed, as in the scan. "X is before Y" means that X ended before Y began.
+Two events that overlap, or that meet at one instant, have no settled order. What is
+certain needs a settled order. What is possible needs only an order that the log does not
+rule out.
+
+An actor holds the seed from a moment on, at two levels:
+
+- `possible_from`: the earliest moment at which the actor may hold it;
+- `certain_from`: the earliest moment from which the order of the log settles that the
+  actor holds it.
+
+The rules:
+
+1. The actor of a seed event `s` may hold the seed from the start of `s` and certainly
+   holds it from the end of `s`. Every file that `s` writes carries the seed, at both
+   levels.
+2. A write event `w` carries the seed possibly unless it ended before its actor may hold
+   the seed: when `possible_from <= w.end`. It carries it from the moment
+   `max(w.start, possible_from)`. It carries the seed certainly when its actor certainly
+   holds the seed before `w` begins (`certain_from < w.start`).
+3. A transfer from `w` to a read event `r` of another actor is possible when `w` carries
+   possibly, from a moment that is not after `r` (`moment <= r.end`). The reader then may
+   hold the seed from `max(r.start, moment)`. The transfer is certain when `w` carries
+   certainly and `w` is the only version that `r` can have seen. The reader then certainly
+   holds the seed from the end of `r`.
+4. The result is the least solution of the rules. With several seeds it is the result for
+   the set of seeds.
+
+A write event is an event with a change that the scan follows: an applied write, of the
+chosen origins, to a path that is not a pattern.
+
+"The only version that `r` can have seen" asks more than a transfer that is not
+`concurrent`. That flag marks the settled source, the last change that ended before the
+read began. The read can still have seen another version: a write of another actor or of
+the reader that overlaps the read or the settled source, or no version after a delete that
+does. A change that begins at the instant the read ends is in reach of the read. And an
+event that reads a file and changes it may have read its own version. In each of these
+cases the transfer is possible and not certain.
+
+Limits of the model:
+
+- The order inside one event is not recorded. An event that reads a file and writes
+  another (`cp tainted out`) carries the seed possibly and never certainly: its read did
+  not end before its write began. `mv tainted out` reads and deletes `tainted` in one
+  event. The transfer into that event is not certain either, because the event changes the
+  file it reads.
+- A trace follows the file transfers of the scan and nothing else. It does not cover
+  channels that keep every message, the network, or writes to a pattern.
+- A trace does not say that the content was used. It is an upper bound on what the seed
+  reached through files, not a finding of influence. `certain` is about the order of the
+  events, under the assumption that an actor puts what it holds into all it writes.
+
+Witnesses: for each actor the trace names the first event at which the actor may hold the
+seed, and the first event from which it certainly does. Each comes with a seed and the
+chain of transfers from the seed to that event, which an assessor can check step by step
+against the rules. When several chains give the same moment, the choice is a rule on the
+data: the fewest steps at that moment, then the transfer that comes first in the scan
+result. `crates/fieldkit-core/src/trace.rs` states the rule in full.
+
+The trace runs in the Rust core (`fieldkit._core`, source in `crates/fieldkit-core`). Each
+call reads the store once. `tests/reference_trace.py` computes the same in Python by
+repeating the rules until nothing changes; the tests compare the two.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from itertools import starmap
+
+from fieldkit import _core
+from fieldkit.crossrun.flow import Transfer
+from fieldkit.model import Origin
+from fieldkit.store import Store
+
+
+@dataclass(frozen=True)
+class Step:
+    """One transfer of a witness chain."""
+
+    writer: str
+    write_event: str
+    resource: str
+    reader: str
+    read_event: str
+
+
+@dataclass(frozen=True)
+class Reach:
+    """The first event at which an actor holds the seed at one level, and the witness.
+
+    `moment` is `possible_from` or `certain_from` of the actor, on the clock of the run.
+    `steps` are the transfers from the event `seed` to `event`; a seed event has none.
+    """
+
+    moment: float
+    event: str
+    seq: int
+    seed: str
+    steps: tuple[Step, ...]
+
+
+@dataclass(frozen=True)
+class ReachedActor:
+    """An actor that may hold the seed. `certain` is None when the log does not settle it."""
+
+    actor: str
+    possible: Reach
+    certain: Reach | None
+
+
+@dataclass(frozen=True)
+class CarryingVersion:
+    """A version of a file that carries the seed.
+
+    `certain` says whether the order of the log settles that the writer held the seed.
+    """
+
+    resource: str
+    write_event: str
+    write_seq: int
+    writer: str
+    certain: bool
+
+
+@dataclass(frozen=True)
+class Trace:
+    """What a set of seed events may have reached in one run.
+
+    `timed` says whether the moments are seconds since the epoch; if not, they are sequence
+    numbers. The actors are ordered by the moment from which they may hold the seed, then
+    by name; the actors of the seeds are among them. The versions are ordered by the
+    sequence number of the write, then by file.
+    """
+
+    run_id: str
+    seeds: tuple[str, ...]
+    timed: bool
+    actors: tuple[ReachedActor, ...]
+    versions: tuple[CarryingVersion, ...]
+
+
+@dataclass(frozen=True)
+class Source:
+    """A transfer into the actor of an event, read before the event or possibly before it.
+
+    `certain` says whether the read ended before the event began. If not, the order of the
+    read and the event is not settled; a read of the event itself is of this kind.
+    """
+
+    transfer: Transfer
+    certain: bool
+
+
+def trace_forward(
+    store: Store,
+    *,
+    run_id: str,
+    seeds: Sequence[str],
+    read_origins: tuple[Origin, ...] = (Origin.OBSERVED, Origin.INFERRED, Origin.DECLARED),
+    write_origins: tuple[Origin, ...] = (Origin.OBSERVED, Origin.INFERRED, Origin.DECLARED),
+) -> Trace:
+    """Follow the seed events of one run forward through the file transfers of the run.
+
+    `seeds` are event ids of the run. `read_origins` and `write_origins` choose which
+    footprints count as reads and as writes, as in the flow scan.
+
+    Raises `ValueError` when the store holds no row of the run, when the run has no event
+    with the id of a seed, or when a table does not hold what the record model defines.
+    Raises `OSError` when the store cannot be read.
+    """
+    if isinstance(seeds, str):
+        raise TypeError("seeds is a sequence of event ids, not one string")
+    timed, actors, versions = _core.trace_forward(
+        store.root,
+        run_id,
+        list(seeds),
+        [origin.value for origin in read_origins],
+        [origin.value for origin in write_origins],
+    )
+    return Trace(
+        run_id=run_id,
+        seeds=tuple(seeds),
+        timed=timed,
+        actors=tuple(
+            ReachedActor(actor, _reach(possible), _reach(certain) if certain else None)
+            for actor, possible, certain in actors
+        ),
+        versions=tuple(starmap(CarryingVersion, versions)),
+    )
+
+
+def sources_of(
+    store: Store,
+    *,
+    run_id: str,
+    event_id: str,
+    read_origins: tuple[Origin, ...] = (Origin.OBSERVED, Origin.INFERRED, Origin.DECLARED),
+    write_origins: tuple[Origin, ...] = (Origin.OBSERVED, Origin.INFERRED, Origin.DECLARED),
+) -> tuple[Source, ...]:
+    """Return the transfers one step back from an event.
+
+    These are the transfers into the actor of the event that the actor read before the
+    event, or may have read before it. A read that ended before the event began is before
+    it (`certain`). A read may be before the event unless it began after the event ended;
+    the reads of the event itself are of this kind. The transfers come in the order of the
+    scan result.
+
+    Raises the errors of `trace_forward`. For many events, `sources_of_each` reads the
+    store once.
+    """
+    found = sources_of_each(
+        store,
+        events_by_run={run_id: [event_id]},
+        read_origins=read_origins,
+        write_origins=write_origins,
+    )
+    return found[run_id][event_id]
+
+
+def sources_of_each(
+    store: Store,
+    *,
+    events_by_run: Mapping[str, Sequence[str]],
+    read_origins: tuple[Origin, ...] = (Origin.OBSERVED, Origin.INFERRED, Origin.DECLARED),
+    write_origins: tuple[Origin, ...] = (Origin.OBSERVED, Origin.INFERRED, Origin.DECLARED),
+) -> dict[str, dict[str, tuple[Source, ...]]]:
+    """Return what `sources_of` gives for each of many events, by run id and event id.
+
+    `events_by_run` gives the event ids to look at for each run. The store is read once
+    for all of them. A run with no event ids gets an empty result; it must be in the
+    store all the same.
+
+    The result for one event holds every earlier transfer into its actor. For all events
+    of an actor that reads often, the size grows with the square of the number of reads.
+    """
+    for run_id, event_ids in events_by_run.items():
+        if isinstance(event_ids, str):
+            raise TypeError(
+                f"the events of run '{run_id}' are a sequence of event ids, not one string"
+            )
+    rows = _core.sources_of(
+        store.root,
+        [(run_id, list(event_ids)) for run_id, event_ids in events_by_run.items()],
+        [origin.value for origin in read_origins],
+        [origin.value for origin in write_origins],
+    )
+    return {
+        run_id: {
+            event_id: tuple(Source(Transfer(*transfer), certain) for transfer, certain in sources)
+            for event_id, sources in zip(event_ids, sources_of_run, strict=True)
+        }
+        for (run_id, event_ids), sources_of_run in zip(events_by_run.items(), rows, strict=True)
+    }
+
+
+def _reach(row: tuple[float, str, int, str, list[tuple[str, str, str, str, str]]]) -> Reach:
+    moment, event, seq, seed, steps = row
+    return Reach(moment, event, seq, seed, tuple(starmap(Step, steps)))
