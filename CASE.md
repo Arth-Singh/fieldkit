@@ -848,6 +848,24 @@ Limits of this result, in order of weight:
   compare traces with the closure of the recorded reads: 1,384 of 1,384 pairs reached,
   none certain against the exact order. The scan takes a write at the instant a read
   ends as a possible source.
+- 2026-11-28: SwarmForm runs are public, in a bucket of their own
+  (`ai4collaboration/swarmform-rollout`, not the SwarmHarm bucket): 64 runs, two models,
+  4 and 16 agents, 4 tasks, 4 channels between the agents (direct messaging, a shared
+  file system, mapped memory, a socket). The environment runs every agent command under
+  `strace` and keeps the whole log, so a run records the reads, writes and deletes of
+  each command at the level of single system calls. That is the second environment
+  family that the results above lack, with stronger ground truth than SwarmHarm has.
+  Status of the work, stated as it is: on `main` are the bucket source (listing,
+  selective download of 1,100 to 1,700 files for a 4-agent run, waits on the rate limit
+  of the service) and the first part of the adapter `swarmform` (runs, agents, one event
+  for each shell command with its time span, and a check of every trace log against the
+  size and the digest of its receipt). The adapter does not read the traces into
+  footprints yet; the parser for them is in work. Checked on two runs: the events equal
+  the tool-call counts of the run summaries for every agent (136 of 136 and 117 of 117),
+  and all 257 trace logs match their receipts. First number from outside the sample,
+  preliminary, two runs of one model: the static shell analysis cannot read 176 of 253
+  commands (69.6%; public SwarmHarm runs: 20.4%). The agents compile and run their own
+  programs there, and commands hold variables the analysis does not resolve.
 - 2026-11-28: the trace backward from an event (`trace_backward`, `fieldkit trace --to
   EVENT`), seeds by file (`--from-file`), and the backward part of check V8 (157 of 157
   pairs found, none certain against the exact order). Three corrections came with it.
