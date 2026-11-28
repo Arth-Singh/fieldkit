@@ -76,7 +76,7 @@ def bundle_of(run_id: str, steps: Sequence[Step], order: Sequence[int] | None = 
                 outcome=fp.outcome,
                 origin=fp.origin,
                 extractor="test",
-                detail={"is_glob": True} if fp.is_glob else {},
+                detail=fp.detail(),
             )
             for fp in step.footprints
         )
@@ -110,15 +110,19 @@ ALL_ORIGINS = tuple(Origin)
 # in its name, and an extractor can call an exact path a pattern.
 plain_path = st.tuples(st.sampled_from(PATHS), st.sampled_from([False] * 9 + [True]))
 pattern_path = st.tuples(st.sampled_from(PATTERNS), st.sampled_from([True] * 4 + [False]))
+# Some footprints say that they make a directory. The flag counts on a write only, so it
+# comes on the other effects too.
+makes_directory = st.sampled_from([False] * 4 + [True])
 footprints = st.builds(
-    lambda effect, path, origin, outcome, namespace: Fp(
-        effect, path[0], origin, path[1], outcome, namespace
+    lambda effect, path, origin, outcome, namespace, directory: Fp(
+        effect, path[0], origin, path[1], outcome, namespace, directory
     ),
     st.sampled_from([Effect.READ] * 4 + [Effect.WRITE] * 4 + [Effect.DELETE, Effect.EXECUTE]),
     st.one_of(plain_path, plain_path, plain_path, pattern_path),
     st.sampled_from([Origin.OBSERVED] * 3 + [Origin.INFERRED] * 2 + [Origin.DECLARED]),
     st.sampled_from([Outcome.APPLIED] * 9 + [Outcome.DENIED]),
     st.sampled_from(["shared"] * 5 + ["a"]),
+    makes_directory,
 )
 # Spans on a coarse grid touch and overlap often. Spans with any length do not.
 grid_times = st.tuples(

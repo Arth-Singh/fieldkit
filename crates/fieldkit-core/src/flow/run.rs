@@ -55,6 +55,15 @@ pub(crate) enum Action {
     Delete,
 }
 
+/// A selected change that the scan counts and does not follow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unfollowed {
+    /// A write or a delete of a pattern: it does not say which files it changed.
+    PatternChange,
+    /// A write that only makes a directory: it makes no version of a file.
+    DirectoryWrite,
+}
+
 /// One selected footprint on a file, as the reader hands it over.
 pub(crate) struct Footprint<'a> {
     pub seq: i64,
@@ -107,8 +116,9 @@ pub(crate) struct RunRows {
     /// For each resource, the byte at which its path starts.
     path_starts: Vec<usize>,
     footprints: Vec<FootprintRow>,
-    /// The events of the writes to a pattern. The scan counts them and does not follow them.
-    pattern_write_events: Vec<u32>,
+    /// The changes of each kind that the scan counts and does not follow.
+    unfollowed_pattern_writes: u64,
+    directory_writes: u64,
     /// The events a caller asked for by id, with what the table `events` says about them.
     named_events: Vec<NamedEvent>,
     times: EventTimes,
@@ -124,6 +134,7 @@ struct NamedEvent {
 pub(crate) struct RunTransfers {
     pub transfers: Vec<Transfer>,
     pub unfollowed_pattern_writes: u64,
+    pub directory_writes: u64,
 }
 
 /// What [`RunRows::follow`] found in one run. Events, actors and files are numbers; the
@@ -207,9 +218,14 @@ impl RunRows {
         Ok(())
     }
 
-    pub fn add_pattern_write(&mut self, event_id: &str) -> Result<(), String> {
-        let event = self.events.id(event_id).ok_or(TOO_MANY_NAMES)?;
-        self.pattern_write_events.push(event);
+    /// Count a change that the scan does not follow. Its event counts as one the scan uses,
+    /// so an event without a time puts the run on the sequence clock.
+    pub fn add_unfollowed(&mut self, event_id: &str, change: Unfollowed) -> Result<(), String> {
+        self.events.id(event_id).ok_or(TOO_MANY_NAMES)?;
+        match change {
+            Unfollowed::PatternChange => self.unfollowed_pattern_writes += 1,
+            Unfollowed::DirectoryWrite => self.directory_writes += 1,
+        }
         Ok(())
     }
 
@@ -259,7 +275,8 @@ impl RunRows {
             .collect();
         Ok(RunTransfers {
             transfers,
-            unfollowed_pattern_writes: self.pattern_write_events.len() as u64,
+            unfollowed_pattern_writes: self.unfollowed_pattern_writes,
+            directory_writes: self.directory_writes,
         })
     }
 
@@ -816,26 +833,35 @@ mod tests {
     }
 
     #[test]
-    fn a_write_to_a_pattern_in_an_event_without_time_puts_the_run_on_the_sequence_clock() {
-        let mut rows = run(
-            &[
-                (1, "a", FILE, Action::Write),
-                (2, "c", FILE, Action::Write),
-                (3, "b", FILE, read_action(Origin::Observed)),
-            ],
-            &[
-                (1, Some((0.0, 1.0))),
-                (2, Some((4.0, 6.0))),
-                (3, Some((5.0, 9.0))),
-                (4, None),
-            ],
-        );
-        rows.add_pattern_write("4")
-            .expect("a small run has few names");
-        let run_id: Arc<str> = Arc::from("r");
-        let found = rows.transfers(&run_id).expect("the run is consistent");
-        assert_eq!(found.unfollowed_pattern_writes, 1);
-        assert_eq!(sources(&rows), [source("2", "3", false)]);
+    fn an_unfollowed_change_in_an_event_without_time_puts_the_run_on_the_sequence_clock() {
+        for (change, counts) in [
+            (Unfollowed::PatternChange, (1, 0)),
+            (Unfollowed::DirectoryWrite, (0, 1)),
+        ] {
+            let mut rows = run(
+                &[
+                    (1, "a", FILE, Action::Write),
+                    (2, "c", FILE, Action::Write),
+                    (3, "b", FILE, read_action(Origin::Observed)),
+                ],
+                &[
+                    (1, Some((0.0, 1.0))),
+                    (2, Some((4.0, 6.0))),
+                    (3, Some((5.0, 9.0))),
+                    (4, None),
+                ],
+            );
+            rows.add_unfollowed("4", change)
+                .expect("a small run has few names");
+            let run_id: Arc<str> = Arc::from("r");
+            let found = rows.transfers(&run_id).expect("the run is consistent");
+            assert_eq!(
+                (found.unfollowed_pattern_writes, found.directory_writes),
+                counts,
+                "{change:?}"
+            );
+            assert_eq!(sources(&rows), [source("2", "3", false)], "{change:?}");
+        }
     }
 
     #[test]

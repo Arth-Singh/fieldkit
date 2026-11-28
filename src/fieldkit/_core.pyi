@@ -22,7 +22,7 @@ def scan_transfers(
     read_origins: Sequence[str],
     write_origins: Sequence[str],
     run_id: str | None = None,
-) -> tuple[list[_TransferRow], int]: ...
+) -> tuple[list[_TransferRow], int, int]: ...
 def trace_forward(
     store_root: str | PathLike[str],
     run_id: str,

@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use arrow_array::Array;
 use rayon::prelude::*;
 
-use super::run::{Action, Footprint, RunRows};
+use super::run::{Action, Footprint, RunRows, Unfollowed};
 use super::{Origin, ReadEffect};
 use crate::error::Error;
 use crate::store::{self, Batch, TableFile};
@@ -58,6 +58,8 @@ const APPLIED: &str = "applied";
 const FILE_SCHEME: &str = "file://";
 /// The detail key under which an extractor says that the path of a footprint is a pattern.
 const PATTERN_KEY: &str = "is_glob";
+/// The detail key under which an extractor says that a write only makes a directory.
+const DIRECTORY_KEY: &str = "makes_directory";
 const MICROSECONDS_PER_SECOND: f64 = 1_000_000.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -305,21 +307,31 @@ fn read_footprints(
             let Some(rows) = cursor.rows(run_id, &batch, row)? else {
                 continue;
             };
-            let is_pattern = !details.is_null(row)
-                && is_pattern(details.value(row))
-                    .map_err(|problem| batch.value_error(DETAIL, row, problem))?;
+            let flags = if details.is_null(row) {
+                DetailFlags::default()
+            } else {
+                DetailFlags::parse(details.value(row))
+                    .map_err(|problem| batch.value_error(DETAIL, row, problem))?
+            };
             let event_id = event_ids.value(row);
             let action = match effect {
                 FileEffect::Read(effect) => Action::Read {
                     effect,
                     origin,
-                    is_pattern,
+                    is_pattern: flags.is_pattern,
                 },
                 FileEffect::Write => Action::Write,
                 FileEffect::Delete => Action::Delete,
             };
-            let added = if is_pattern && !matches!(action, Action::Read { .. }) {
-                rows.add_pattern_write(event_id)
+            let unfollowed = match action {
+                Action::Write if flags.makes_directory => Some(Unfollowed::DirectoryWrite),
+                Action::Write | Action::Delete if flags.is_pattern => {
+                    Some(Unfollowed::PatternChange)
+                }
+                _ => None,
+            };
+            let added = if let Some(change) = unfollowed {
+                rows.add_unfollowed(event_id, change)
             } else {
                 let resource = resources.value(row);
                 let path_start = path_start(resource).ok_or_else(|| {
@@ -514,29 +526,44 @@ fn path_start(resource: &str) -> Option<usize> {
     Some(FILE_SCHEME.len() + after_scheme.find('/')?)
 }
 
-/// Whether the detail of a footprint says that its path is a pattern.
-///
-/// A file the environment observed can have `*` or `[` in its name, so a path is a pattern
-/// only when its extractor says so. The detail is a JSON object. The value under the key
-/// counts as Python counts it: `false`, `null`, zero and an empty text, list or object say
-/// no.
-fn is_pattern(detail: &str) -> Result<bool, String> {
-    if detail.is_empty() {
-        return Ok(false);
+/// What the detail of a footprint says about the footprint.
+#[derive(Debug, Default)]
+struct DetailFlags {
+    /// The path is a pattern. A file the environment observed can have `*` or `[` in its
+    /// name, so a path is a pattern only when its extractor says so.
+    is_pattern: bool,
+    /// The footprint only makes a directory. On a write, it makes no version of a file.
+    makes_directory: bool,
+}
+
+impl DetailFlags {
+    /// Read the flags of a detail. The detail is a JSON object. The value under a key counts
+    /// as Python counts it: `false`, `null`, zero and an empty text, list or object say no.
+    fn parse(detail: &str) -> Result<Self, String> {
+        if detail.is_empty() {
+            return Ok(Self::default());
+        }
+        let parsed: serde_json::Value = serde_json::from_str(detail)
+            .map_err(|problem| format!("the value is not JSON ({problem}): {detail}"))?;
+        let serde_json::Value::Object(fields) = parsed else {
+            return Err(format!("the value is not a JSON object: {detail}"));
+        };
+        Ok(Self {
+            is_pattern: is_set(fields.get(PATTERN_KEY)),
+            makes_directory: is_set(fields.get(DIRECTORY_KEY)),
+        })
     }
-    let parsed: serde_json::Value = serde_json::from_str(detail)
-        .map_err(|problem| format!("the value is not JSON ({problem}): {detail}"))?;
-    let serde_json::Value::Object(fields) = parsed else {
-        return Err(format!("the value is not a JSON object: {detail}"));
-    };
-    Ok(match fields.get(PATTERN_KEY) {
+}
+
+fn is_set(value: Option<&serde_json::Value>) -> bool {
+    match value {
         None | Some(serde_json::Value::Null) => false,
         Some(serde_json::Value::Bool(flag)) => *flag,
         Some(serde_json::Value::Number(number)) => number.as_f64() != Some(0.0),
         Some(serde_json::Value::String(text)) => !text.is_empty(),
         Some(serde_json::Value::Array(items)) => !items.is_empty(),
         Some(serde_json::Value::Object(fields)) => !fields.is_empty(),
-    })
+    }
 }
 
 #[cfg(test)]
@@ -569,32 +596,64 @@ mod tests {
     }
 
     #[test]
-    fn a_detail_names_a_pattern_when_its_flag_is_true_as_python_counts_it() {
+    fn a_flag_of_a_detail_is_set_when_its_value_is_true_as_python_counts_it() {
+        for key in [PATTERN_KEY, DIRECTORY_KEY] {
+            for (value, expected) in [
+                ("true", true),
+                ("false", false),
+                ("null", false),
+                ("0", false),
+                ("0.0", false),
+                ("-0.0", false),
+                ("2", true),
+                (r#""""#, false),
+                (r#""no""#, true),
+                ("[]", false),
+                ("[0]", true),
+                ("{}", false),
+            ] {
+                let detail = format!(r#"{{"{key}": {value}, "rule": "cmd.mkdir.path"}}"#);
+                let flags = DetailFlags::parse(&detail).expect("the detail is a JSON object");
+                let set = (flags.is_pattern, flags.makes_directory);
+                let only_this = if key == PATTERN_KEY {
+                    (expected, false)
+                } else {
+                    (false, expected)
+                };
+                assert_eq!(set, only_this, "{detail}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_detail_without_a_flag_sets_none_and_the_last_value_of_a_key_counts() {
         for (detail, expected) in [
-            ("", false),
-            ("{}", false),
-            (r#"{"is_glob": true}"#, true),
-            (r#"{"is_glob": false, "rule": "cmd.cat.file"}"#, false),
-            (r#"{"is_glob": null}"#, false),
-            (r#"{"is_glob": 0}"#, false),
-            (r#"{"is_glob": 0.0}"#, false),
-            (r#"{"is_glob": -0.0}"#, false),
-            (r#"{"is_glob": 2}"#, true),
-            (r#"{"is_glob": ""}"#, false),
-            (r#"{"is_glob": "no"}"#, true),
-            (r#"{"is_glob": []}"#, false),
-            (r#"{"is_glob": [0]}"#, true),
-            (r#"{"is_glob": {}}"#, false),
-            (r#" {"is_glob": true, "is_glob": false} "#, false),
+            ("", (false, false)),
+            ("{}", (false, false)),
+            (r#"{"rule": "cmd.cat.file"}"#, (false, false)),
+            (
+                r#"{"is_glob": true, "makes_directory": true}"#,
+                (true, true),
+            ),
+            (r#" {"is_glob": true, "is_glob": false} "#, (false, false)),
+            (
+                r#"{"makes_directory": false, "makes_directory": 1}"#,
+                (false, true),
+            ),
         ] {
-            assert_eq!(is_pattern(detail), Ok(expected), "{detail}");
+            let flags = DetailFlags::parse(detail).expect("the detail is a JSON object");
+            assert_eq!(
+                (flags.is_pattern, flags.makes_directory),
+                expected,
+                "{detail}"
+            );
         }
     }
 
     #[test]
     fn a_detail_that_is_not_a_json_object_is_an_error() {
         for detail in ["{", "[]", "null", "1", "nonsense"] {
-            assert!(is_pattern(detail).is_err(), "{detail}");
+            assert!(DetailFlags::parse(detail).is_err(), "{detail}");
         }
     }
 }

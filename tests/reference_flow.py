@@ -28,6 +28,8 @@ READ_EFFECTS = (Effect.READ, Effect.EXECUTE)
 WRITE_EFFECTS = (Effect.WRITE, Effect.DELETE)
 # The detail key under which an extractor says that the path of a footprint is a pattern.
 PATTERN_KEY = "is_glob"
+# The detail key under which an extractor says that a write only makes a directory.
+DIRECTORY_KEY = "makes_directory"
 # When several footprints of one event read the same file, the transfer names the origin
 # that gives the strongest evidence, and a read before an execute.
 _ORIGIN_RANK = {Origin.OBSERVED.value: 0, Origin.DECLARED.value: 1, Origin.INFERRED.value: 2}
@@ -92,6 +94,7 @@ class FollowedRun:
     writes: list[tuple[Span, str]]
     named: dict[str, Span]
     unfollowed_pattern_writes: int
+    directory_writes: int
 
 
 def scan_transfers(
@@ -108,12 +111,13 @@ def scan_transfers(
     """
     rows = _selected_footprints(connection, read_origins, write_origins, run_id)
     transfers: list[Transfer] = []
-    unfollowed = 0
+    unfollowed = directories = 0
     for run, grouped in groupby(rows, key=lambda row: row[0]):
         followed = _follow(run, list(grouped), [])
         transfers.extend(link.transfer for link in followed.links)
         unfollowed += followed.unfollowed_pattern_writes
-    return FlowScan(tuple(transfers), unfollowed)
+        directories += followed.directory_writes
+    return FlowScan(tuple(transfers), unfollowed, directories)
 
 
 def follow_run(
@@ -187,12 +191,14 @@ def _follow(
     changes: dict[str, dict[str, list[_Change]]] = defaultdict(lambda: defaultdict(list))
     reads: list[_Read] = []
     writes: list[tuple[Span, str]] = []
-    unfollowed = 0
+    unfollowed = directories = 0
     for _, seq, event_id, actor, resource, effect, origin, detail, start, end in run_rows:
         span = span_of(event_id, seq, actor, start, end)
-        is_pattern = _is_pattern(detail)
+        is_pattern, makes_directory = _flags(detail)
         if effect in READ_EFFECTS:
             reads.append(_Read(span, resource, effect, origin, is_pattern))
+        elif effect == Effect.WRITE and makes_directory:
+            directories += 1
         elif is_pattern:
             unfollowed += 1
         else:
@@ -205,7 +211,9 @@ def _follow(
         event_id: span_of(event_id, seq, actor, start, end)
         for event_id, seq, actor, start, end in named_rows
     }
-    return FollowedRun(timed, _links_of_run(run_id, reads, changes), writes, named, unfollowed)
+    return FollowedRun(
+        timed, _links_of_run(run_id, reads, changes), writes, named, unfollowed, directories
+    )
 
 
 def _links_of_run(
@@ -319,13 +327,15 @@ def _preference(transfer: Transfer) -> tuple[int, bool, int, bool, str, int, str
     )
 
 
-def _is_pattern(detail: str | None) -> bool:
-    """A footprint names a pattern only when its extractor says so.
+def _flags(detail: str | None) -> tuple[bool, bool]:
+    """Whether the detail says that the path is a pattern, and that the footprint only
+    makes a directory.
 
-    A file the environment observed can have `*` or `[` in its name.
+    A footprint names a pattern only when its extractor says so: a file the environment
+    observed can have `*` or `[` in its name.
     """
     parsed: dict[str, Any] = json.loads(detail) if detail else {}
-    return bool(parsed.get(PATTERN_KEY))
+    return bool(parsed.get(PATTERN_KEY)), bool(parsed.get(DIRECTORY_KEY))
 
 
 def _with_path(resource: str, path: str) -> str:

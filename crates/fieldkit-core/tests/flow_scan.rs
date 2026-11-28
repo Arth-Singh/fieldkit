@@ -64,7 +64,8 @@ const X: &str = "file://shared/n/x";
 const Y: &str = "file://shared/n/y";
 
 /// Three runs. In `first`, b reads what a wrote, and c what b wrote after it. In `second`,
-/// two writes overlap the read. `third` has no time, a pattern read and a pattern write.
+/// two writes overlap the read. `third` has no time, a pattern read, a pattern write, and a
+/// write that only makes a directory of a file name: the read after it sees the file.
 fn footprints() -> Vec<Fp> {
     vec![
         fp("first", 1, "a", "write", X),
@@ -96,6 +97,11 @@ fn footprints() -> Vec<Fp> {
             origin: "declared",
             detail: Some(r#"{"is_glob": true}"#),
             ..fp("third", 4, "b", "write", "file://shared/n/*")
+        },
+        Fp {
+            origin: "inferred",
+            detail: Some(r#"{"rule": "cmd.mkdir.path", "makes_directory": true}"#),
+            ..fp("third", 4, "b", "write", Y)
         },
         Fp {
             detail: None,
@@ -310,7 +316,10 @@ fn scan_error(store: &TempDir) -> String {
 fn a_store_with_one_file_for_each_table_is_followed() {
     let found = scan(&store_in_one_file(1024));
     assert_eq!(links(&found), expected_links());
-    assert_eq!(found.unfollowed_pattern_writes, 1);
+    assert_eq!(
+        (found.unfollowed_pattern_writes, found.directory_writes),
+        (1, 1)
+    );
 }
 
 #[test]
@@ -452,7 +461,11 @@ fn the_caller_chooses_which_origins_count() {
     };
     let found = scan_transfers(store.path(), &options).expect("the store is valid");
     assert_eq!(links(&found), expected_links()[5..7]);
-    assert_eq!(found.unfollowed_pattern_writes, 0);
+    // The writes to a pattern and of a directory are of other origins.
+    assert_eq!(
+        (found.unfollowed_pattern_writes, found.directory_writes),
+        (0, 0)
+    );
 }
 
 #[test]
@@ -640,7 +653,11 @@ fn a_selected_footprint_with_a_bad_resource_or_detail_is_an_error() {
         );
         let message = scan_error(&store);
         assert!(message.contains(&format!("column '{column}'")), "{message}");
-        assert!(message.contains("row 15 of row group 0"), "{message}");
+        let last_row = rows.len() - 1;
+        assert!(
+            message.contains(&format!("row {last_row} of row group 0")),
+            "{message}"
+        );
     }
 }
 

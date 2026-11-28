@@ -36,8 +36,9 @@ mod core_module {
 
     /// Follow the file footprints of the store at `store_root`.
     ///
-    /// Returns the transfers and the number of writes to a pattern. A transfer is a tuple
-    /// with the fields of `fieldkit.crossrun.flow.Transfer`, in their order.
+    /// Returns the transfers, the number of writes to a pattern and the number of writes
+    /// that only make a directory. A transfer is a tuple with the fields of
+    /// `fieldkit.crossrun.flow.Transfer`, in their order.
     #[pyfunction]
     #[pyo3(signature = (store_root, read_origins, write_origins, run_id=None))]
     fn scan_transfers<'py>(
@@ -46,7 +47,7 @@ mod core_module {
         read_origins: Vec<String>,
         write_origins: Vec<String>,
         run_id: Option<String>,
-    ) -> PyResult<(Bound<'py, PyList>, u64)> {
+    ) -> PyResult<(Bound<'py, PyList>, u64, u64)> {
         let read_origins = origins(&read_origins)?;
         let write_origins = origins(&write_origins)?;
         let scan = py
@@ -59,7 +60,11 @@ mod core_module {
                 flow::scan_transfers(&store_root, &options)
             })
             .map_err(python_error)?;
-        Ok((transfer_rows(py, &scan)?, scan.unfollowed_pattern_writes))
+        Ok((
+            transfer_rows(py, &scan)?,
+            scan.unfollowed_pattern_writes,
+            scan.directory_writes,
+        ))
     }
 
     /// Follow the seed events of one run forward through its file transfers.

@@ -31,7 +31,10 @@ POOL = "file://shared"
 
 
 class Fp(NamedTuple):
-    """One file footprint of a step. `path` is absolute; `namespace` picks the file tree."""
+    """One file footprint of a step. `path` is absolute; `namespace` picks the file tree.
+
+    `is_glob` and `makes_directory` become the flags of the same name in the detail.
+    """
 
     effect: Effect
     path: str
@@ -39,6 +42,11 @@ class Fp(NamedTuple):
     is_glob: bool = False
     outcome: Outcome = Outcome.APPLIED
     namespace: str = "shared"
+    makes_directory: bool = False
+
+    def detail(self) -> dict[str, bool]:
+        flags = {"is_glob": self.is_glob, "makes_directory": self.makes_directory}
+        return {key: True for key, value in flags.items() if value}
 
 
 Step = tuple[str, Sequence[Fp]]
@@ -81,7 +89,7 @@ def make_run(run_id: str, steps: Sequence[Step], spans: Spans | None = None) -> 
                 outcome=fp.outcome,
                 origin=fp.origin,
                 extractor="test",
-                detail={"is_glob": True} if fp.is_glob else {},
+                detail=fp.detail(),
             )
             for fp in effects
         )
@@ -105,6 +113,11 @@ def read(path: str, **kwargs: object) -> Fp:
 
 def delete(path: str) -> Fp:
     return Fp(Effect.DELETE, path)
+
+
+def make_directory(path: str, **kwargs: object) -> Fp:
+    """A write that only makes a directory, as `mkdir -p` or `os.makedirs`."""
+    return Fp(Effect.WRITE, path, makes_directory=True, **kwargs)  # type: ignore[arg-type]
 
 
 def scan(tmp_path: Path, *steps: Step, spans: Spans | None = None, **kwargs: object) -> FlowScan:
@@ -285,6 +298,66 @@ def test_a_write_to_a_pattern_is_counted_and_not_followed(tmp_path: Path) -> Non
     assert (found.transfers, found.unfollowed_pattern_writes) == ((), 1)
 
 
+def test_a_write_that_makes_a_directory_is_counted_and_not_followed(tmp_path: Path) -> None:
+    # `mkdir -p registry` of one actor, then `ls registry` and `ls *` of others.
+    found = scan(
+        tmp_path,
+        ("a", [make_directory("/n/registry")]),
+        ("b", [read("/n/registry")]),
+        ("c", [read("/n/*", is_glob=True), Fp(Effect.EXECUTE, "/n/registry")]),
+    )
+    assert (found.transfers, found.directory_writes, found.unfollowed_pattern_writes) == ((), 1, 0)
+
+
+def test_a_directory_made_where_a_file_was_written_leaves_the_version_of_the_file(
+    tmp_path: Path,
+) -> None:
+    found = scan(
+        tmp_path,
+        ("a", [write("/n/x")]),
+        ("c", [make_directory("/n/x")]),
+        ("b", [read("/n/x")]),
+    )
+    assert links(found) == [("a", "1", "b", "3", "/n/x")]
+    assert found.directory_writes == 1
+
+
+@pytest.mark.parametrize("delete_first", [False, True])
+def test_a_delete_in_the_event_that_makes_a_directory_of_the_name_ends_the_version(
+    tmp_path: Path, delete_first: bool
+) -> None:
+    # `rm -rf out && mkdir out`: the directory is no file, so nothing keeps the file of a.
+    effects = [make_directory("/n/x"), delete("/n/x")]
+    found = scan(
+        tmp_path,
+        ("a", [write("/n/x")]),
+        ("c", effects[::-1] if delete_first else effects),
+        ("b", [read("/n/x")]),
+    )
+    assert (found.transfers, found.directory_writes) == ((), 1)
+
+
+def test_the_directory_flag_counts_on_a_write_only(tmp_path: Path) -> None:
+    flagged_read = Fp(Effect.READ, "/n/x", makes_directory=True)
+    flagged_delete = Fp(Effect.DELETE, "/n/y", makes_directory=True)
+    found = scan(
+        tmp_path,
+        ("a", [write("/n/x"), write("/n/y")]),
+        ("c", [flagged_delete]),
+        ("b", [flagged_read, read("/n/y")]),
+    )
+    assert links(found) == [("a", "1", "b", "3", "/n/x")]
+    assert found.directory_writes == 0
+
+
+def test_a_write_to_a_pattern_that_makes_directories_counts_as_a_directory_write(
+    tmp_path: Path,
+) -> None:
+    directories = make_directory("/n/*/cache", is_glob=True)
+    found = scan(tmp_path, ("a", [directories, Fp(Effect.DELETE, "/n/*.tmp", is_glob=True)]))
+    assert (found.directory_writes, found.unfollowed_pattern_writes) == (1, 1)
+
+
 def test_runs_are_followed_apart_and_one_run_can_be_chosen(tmp_path: Path) -> None:
     store = Store(tmp_path)
     store.write_run(make_run("first", [("a", [write("/n/x")])]))
@@ -412,7 +485,7 @@ def test_a_store_directory_that_does_not_exist_is_an_error(tmp_path: Path) -> No
 
 
 def test_a_store_without_tables_has_no_transfers(tmp_path: Path) -> None:
-    assert scan_transfers(Store(tmp_path)) == FlowScan((), 0)
+    assert scan_transfers(Store(tmp_path)) == FlowScan((), 0, 0)
 
 
 def test_a_table_file_without_a_column_is_an_error_that_names_file_and_column(

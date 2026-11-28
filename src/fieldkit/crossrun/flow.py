@@ -8,6 +8,10 @@ The model:
 
 - A file holds what its last applied write put there. A delete ends that version, so a
   later read of the file is no transfer.
+- A write whose detail has `makes_directory` set only makes a directory, as `mkdir` and
+  `os.makedirs` do. It makes no version of a file, so it is no source and the scan does
+  not follow it. `directory_writes` counts these footprints. The flag counts on a write
+  only.
 - A read of a pattern reads every file that exists and matches the pattern.
 - Running a file counts as reading it: a program one actor wrote and another runs
   carries instructions.
@@ -32,9 +36,11 @@ Limits of the model:
 - The order of effects inside one event is not recorded. When one event both reads a
   file and writes it, the read may have seen the earlier version or the actor's own.
   Such a transfer is reported with `own_write_in_event` set. When one event both writes
-  and deletes a file, the file is taken to exist afterwards.
+  and deletes a file, the file is taken to exist afterwards. A write that only makes a
+  directory does not count here: after it and a delete, the version of the file is gone.
 - A write to a pattern does not say which files it changed. It is not followed, and
-  `unfollowed_pattern_writes` counts these footprints.
+  `unfollowed_pattern_writes` counts these footprints. A write to a pattern that only
+  makes directories is counted in `directory_writes` instead.
 - A read of a directory shows names, not content. It is no transfer here.
 - Channels that keep every message are not covered: there, a reader sees all earlier
   writers, not the last one.
@@ -78,6 +84,7 @@ class Transfer:
 class FlowScan:
     transfers: tuple[Transfer, ...]
     unfollowed_pattern_writes: int
+    directory_writes: int
 
 
 def scan_transfers(
@@ -96,10 +103,10 @@ def scan_transfers(
     and the sequence number of the write. Raises `OSError` when the store cannot be read
     and `ValueError` when a table does not hold what the record model defines.
     """
-    rows, unfollowed_pattern_writes = _core.scan_transfers(
+    rows, unfollowed_pattern_writes, directory_writes = _core.scan_transfers(
         store.root,
         [origin.value for origin in read_origins],
         [origin.value for origin in write_origins],
         run_id,
     )
-    return FlowScan(tuple(starmap(Transfer, rows)), unfollowed_pattern_writes)
+    return FlowScan(tuple(starmap(Transfer, rows)), unfollowed_pattern_writes, directory_writes)
