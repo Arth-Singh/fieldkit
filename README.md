@@ -320,3 +320,7 @@ cargo fmt --check && cargo clippy --all-targets -- -D warnings
 cargo test
 cargo run --release --example scan_transfers -- data/store    # time the scan without Python
 ```
+
+## License
+
+MIT. See [LICENSE](LICENSE).

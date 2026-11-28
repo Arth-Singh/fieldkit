@@ -4,4 +4,6 @@ The core is one event store. Adapters turn the logs of a given agent setup into 
 records, and assessment modules run on those records.
 """
 
-__version__ = "0.1.0"
+from importlib.metadata import version
+
+__version__ = version("fieldkit")
