@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
@@ -701,12 +702,17 @@ def swarmharm_pull(
     workers: Annotated[int, typer.Option("--workers", min=1, help="Parallel downloads.")] = 8,
     profiles: ProfilesOption = None,
 ) -> None:
-    """Download reviewed SwarmHarm runs from their bucket and write them to the store."""
+    """Download reviewed SwarmHarm runs from their bucket and write them to the store.
+
+    The Hugging Face token of this machine, when it has one (`HF_TOKEN` or the token file
+    of the Hugging Face command line), goes with each request: the service then allows
+    20,000 requests in 5 minutes, not 3,000.
+    """
     adapter = adapters.get("swarmharm")
     declared = load_profiles(profiles) if profiles else NO_PROFILES
     target = Store(store)
     failures: list[str] = []
-    with HfBucket(swarmharm_bucket.BUCKET, cache) as bucket:
+    with HfBucket(swarmharm_bucket.BUCKET, cache, token=default_token()) as bucket:
         selected = [
             run
             for run in swarmharm_bucket.list_runs(bucket)
@@ -760,17 +766,30 @@ def swarmform_pull(
     limit: Annotated[int | None, typer.Option("--limit", help="Stop after this many runs.")] = None,
     workers: Annotated[int, typer.Option("--workers", min=1, help="Parallel downloads.")] = 8,
     profiles: ProfilesOption = None,
+    drop_downloads: Annotated[
+        bool,
+        typer.Option(
+            "--drop-downloads",
+            help="Delete the downloaded files of each run once the run is in the store.",
+        ),
+    ] = False,
 ) -> None:
     """Download complete SwarmForm runs from their bucket and write them to the store.
 
     A run brings its records, the logs of its agents and their system call traces, about
-    1,100 to 3,500 files for four agents. The service limits the rate of requests, and the
-    download waits for it.
+    1,100 to 3,500 files for four agents and up to about 14,000 for sixteen. The service
+    limits the rate of requests, and the download waits for it. The Hugging Face token of
+    this machine, when it has one, goes with each request, as in `swarmharm-pull`; with
+    it, more `--workers` make the download faster.
+
+    The next run downloads while the current one is analysed, so at most two runs are on
+    disk at a time. All 64 runs hold about 200 GB of traces and the store of each takes
+    about 1 MB, so `--drop-downloads` keeps a full pull within a small disk.
     """
     adapter = adapters.get("swarmform")
     declared = load_profiles(profiles) if profiles else NO_PROFILES
     target = Store(store)
-    with HfBucket(swarmform_bucket.BUCKET, cache) as bucket:
+    with HfBucket(swarmform_bucket.BUCKET, cache, token=default_token()) as bucket:
         selected = [
             run
             for run in swarmform_bucket.list_runs(bucket)
@@ -780,17 +799,29 @@ def swarmform_pull(
             and (not task or run.task in task)
             and (not channel or run.channel in channel)
         ][:limit]
-        for number, run in enumerate(selected, 1):
-            location = swarmform_bucket.fetch_run(bucket, run, workers=workers)
-            bundle = infer_shell_footprints(
-                adapter.load(location, run_id=run.path, source_uri=bucket.uri(run.path)),
-                declared,
-            )
-            target.write_run(bundle)
-            typer.echo(
-                f"[{number}/{len(selected)}] {run.path}: {len(bundle.events)} events,"
-                f" {len(bundle.footprints)} footprints"
-            )
+
+        def fetch(run: swarmform_bucket.RunRef) -> Path:
+            return swarmform_bucket.fetch_run(bucket, run, workers=workers)
+
+        with ThreadPoolExecutor(max_workers=1) as ahead:
+            next_location = ahead.submit(fetch, selected[0]) if selected else None
+            for number, run in enumerate(selected, 1):
+                assert next_location is not None
+                location = next_location.result()
+                next_location = (
+                    ahead.submit(fetch, selected[number]) if number < len(selected) else None
+                )
+                bundle = infer_shell_footprints(
+                    adapter.load(location, run_id=run.path, source_uri=bucket.uri(run.path)),
+                    declared,
+                )
+                target.write_run(bundle)
+                if drop_downloads:
+                    shutil.rmtree(location)
+                typer.echo(
+                    f"[{number}/{len(selected)}] {run.path}: {len(bundle.events)} events,"
+                    f" {len(bundle.footprints)} footprints"
+                )
 
 
 @app.command("company-pull")

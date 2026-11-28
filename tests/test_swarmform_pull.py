@@ -8,6 +8,7 @@ from typer.testing import CliRunner
 
 from fieldkit import cli
 from fieldkit.cli import app
+from fieldkit.sources import swarmform_bucket
 from fieldkit.store import Store
 
 RUN = "swarmform/opus/vendor-model/n4/task-filesystem-r1-abc"
@@ -82,11 +83,13 @@ class Bucket:
 def test_swarmform_pull_writes_the_selected_complete_runs_to_the_store(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, options: list[str], runs: list[str]
 ) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("HF_TOKEN", raising=False)
     fake = Bucket(bucket_files(tmp_path))
     real = cli.HfBucket
 
-    def with_fake(bucket: str, cache: Path) -> cli.HfBucket:
-        return real(bucket, cache, transport=httpx.MockTransport(fake))
+    def with_fake(bucket: str, cache: Path, *, token: str | None) -> cli.HfBucket:
+        return real(bucket, cache, token=token, transport=httpx.MockTransport(fake))
 
     monkeypatch.setattr(cli, "HfBucket", with_fake)
     store = tmp_path / "store"
@@ -111,3 +114,73 @@ def test_swarmform_pull_writes_the_selected_complete_runs_to_the_store(
             (run, "file://shared/var/tmp/exports/board.txt", "observed"),
         )
     ]
+
+
+@pytest.mark.parametrize(
+    ("variable", "token_file", "sent"),
+    [
+        ("from-variable", "from-file", "Bearer from-variable"),
+        (None, "from-file\n", "Bearer from-file"),
+        (None, None, None),
+    ],
+    ids=["variable wins", "token file", "no token"],
+)
+def test_swarmform_pull_sends_the_token_of_this_machine(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    variable: str | None,
+    token_file: str | None,
+    sent: str | None,
+) -> None:
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    if variable is None:
+        monkeypatch.delenv("HF_TOKEN", raising=False)
+    else:
+        monkeypatch.setenv("HF_TOKEN", variable)
+    if token_file is not None:
+        (home / ".cache" / "huggingface").mkdir(parents=True)
+        (home / ".cache" / "huggingface" / "token").write_text(token_file)
+    fake = Bucket(bucket_files(tmp_path))
+    seen: list[str | None] = []
+
+    def recording(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers.get("Authorization"))
+        return fake(request)
+
+    real = cli.HfBucket
+
+    def with_fake(bucket: str, cache: Path, *, token: str | None) -> cli.HfBucket:
+        return real(bucket, cache, token=token, transport=httpx.MockTransport(recording))
+
+    monkeypatch.setattr(cli, "HfBucket", with_fake)
+    arguments = ["swarmform-pull", "--store", str(tmp_path / "store")]
+    outcome = CliRunner().invoke(app, [*arguments, "--cache", str(tmp_path / "cache")])
+    assert outcome.exit_code == 0, outcome.output
+    assert seen
+    assert set(seen) == {sent}
+
+
+@pytest.mark.parametrize("drop", [True, False], ids=["drop downloads", "keep downloads"])
+def test_swarmform_pull_drops_the_downloads_of_each_run_only_when_asked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drop: bool
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    fake = Bucket(bucket_files(tmp_path))
+    real = cli.HfBucket
+
+    def with_fake(bucket: str, cache: Path, *, token: str | None) -> cli.HfBucket:
+        return real(bucket, cache, token=token, transport=httpx.MockTransport(fake))
+
+    monkeypatch.setattr(cli, "HfBucket", with_fake)
+    cache = tmp_path / "cache"
+    store = tmp_path / "store"
+    arguments = ["swarmform-pull", "--store", str(store), "--cache", str(cache)]
+    outcome = CliRunner().invoke(app, [*arguments, *(["--drop-downloads"] if drop else [])])
+    assert outcome.exit_code == 0, outcome.output
+    run_directories = [cache / swarmform_bucket.BUCKET / run for run in (RUN, OTHER)]
+    assert [directory.is_dir() for directory in run_directories] == [not drop, not drop]
+    with Store(store).connect() as connection:
+        runs = connection.execute("SELECT run_id FROM runs ORDER BY run_id").fetchall()
+    assert runs == sorted([(RUN,), (OTHER,)])
