@@ -2435,10 +2435,354 @@ PYTHON_NAME_CASES: list[Row] = [
         ["python:reflection"],
     ),
     (
-        "class-of-a-value",
-        "x = 1\nprint(x.__class__.__name__, type(x).__name__, x.__class__ is int)",
+        "class-of-a-value-that-is-shown",
+        "print(type(x), x.__class__)\nstr(type(x))\nrepr(x.__class__)\n"
+        "f'{type(x)} {x.__class__!r}'",
         "",
         [],
+    ),
+    (
+        "class-of-a-value-in-a-condition-that-is-shown",
+        "print(list(o) if isinstance(o, dict) else type(o))\n"
+        "f'{a if c else (x.__class__ if d else e)}'\n(type(a) if c else type(b)).__name__",
+        "",
+        [],
+    ),
+    (
+        "class-of-a-value-as-the-test-of-a-condition-that-is-shown",
+        "print(1 if type(f) else 2)",
+        "",
+        ["python:reflection"],
+    ),
+    (
+        "text-of-the-class-of-a-value",
+        "print(x.__class__.__name__, type(x).__name__, type(x).__qualname__)\n"
+        "print(type(x).__module__, type.__name__)",
+        "",
+        [],
+    ),
+    (
+        "class-of-a-value-compared-by-identity",
+        "def check(f, other):\n    type(f) is other\n    f.__class__ is not other.kind",
+        "",
+        [],
+    ),
+    (
+        "class-of-a-value-compared-with-a-plain-operand",
+        "import collections\ntype(x) == int\nx.__class__ != collections.OrderedDict\n"
+        "type(a) == type(b)\nNone == type(x)\nint == type(x) == type(y)",
+        "",
+        [],
+    ),
+    (
+        "class-of-a-value-in-a-display-of-plain-operands",
+        "KINDS = (int, float)\ndef check(f, other, value):\n    type(f) in (int, str)\n"
+        "    type(f) not in [type(other), None]\n    type(f) in KINDS\n    value in type(f)",
+        "",
+        [],
+    ),
+    (
+        "class-of-a-value-in-a-class-test",
+        "def check(f, kind, value):\n    isinstance(value, type(f))\n    issubclass(type(f), int)\n"
+        "    issubclass(type(f), (int, str))\n    issubclass(kind, f.__class__)\n"
+        "    isinstance(type(f), type)\n    isinstance(value, (type(f), kind))",
+        "",
+        [],
+    ),
+    ("class-made-of-constant-names", "type('X', (object,), {'size': 1})", "", []),
+    ("class-function-under-a-name-of-the-source", "kind = type\nprint(kind(x))", "", []),
+    (
+        "name-of-the-source-that-is-the-name-of-the-class-function",
+        "type = 'a'\nprint(type)",
+        "",
+        [],
+    ),
+    (
+        "class-of-classes-as-the-metaclass",
+        "import abc\nclass K(metaclass=abc.ABCMeta):\n    pass",
+        "",
+        [],
+    ),
+    (
+        "copy-of-the-usual-attributes-of-a-function",
+        "import functools\ndef wrap(f):\n    @functools.wraps(f)\n    def g():\n        pass\n"
+        "    return functools.update_wrapper(g, f)",
+        "",
+        [],
+    ),
+    (
+        "call-of-the-class-of-a-value",
+        "f = open('/a')\ntype(f)('/b', 'w')",
+        "R /a",
+        ["python:reflection"],
+    ),
+    (
+        "call-of-the-class-attribute-of-a-value",
+        "f = open('/a')\nf.__class__('/b', 'w')",
+        "R /a",
+        ["python:reflection"],
+    ),
+    (
+        "class-of-a-value-under-a-name",
+        "def again(f):\n    kind = type(f)\n    return kind('/b', 'w')",
+        "",
+        ["python:reflection"],
+    ),
+    (
+        "class-of-a-value-as-an-argument",
+        "def again(f, make):\n    return make(f.__class__)",
+        "",
+        ["python:reflection"],
+    ),
+    ("store-of-the-class-of-a-value", "thing.__class__ = other", "", ["python:reflection"]),
+    (
+        "class-function-under-another-name",
+        "kind = type\nkind(f)('/b', 'w')",
+        "",
+        ["python:reflection"],
+    ),
+    ("class-function-as-a-value", "list(map(type, files))", "", ["python:reflection"]),
+    (
+        "class-function-in-an-annotation",
+        "def keep(kind: type):\n    pass",
+        "",
+        ["python:reflection"],
+    ),
+    (
+        "class-function-of-the-module-of-builtins",
+        "import builtins\nbuiltins.type(f)('/b', 'w')",
+        "",
+        ["python:import:builtins", "python:reflection"],
+    ),
+    (
+        "class-function-that-the-source-also-binds",
+        "def keep(type):\n    pass\ntype(f)('/b', 'w')",
+        "",
+        ["python:reflection"],
+    ),
+    (
+        "class-function-with-unpacked-arguments",
+        "print(type(*values))",
+        "",
+        ["python:reflection"],
+    ),
+    (
+        "class-function-with-an-unpacked-namespace",
+        "print(type('X', (), *names))",
+        "",
+        ["python:reflection"],
+    ),
+    ("class-function-with-two-arguments", "print(type('X', ()))", "", ["python:reflection"]),
+    (
+        "class-of-a-value-compared-with-a-value",
+        "def check(f, other, registry, kind, value, options):\n    type(f) == other",
+        "",
+        ["python:reflection"],
+    ),
+    (
+        "class-of-a-value-on-the-other-side-of-a-value",
+        "def check(f, other, registry, kind, value, options):\n    other != f.__class__",
+        "",
+        ["python:reflection"],
+    ),
+    (
+        "class-of-a-value-compared-with-a-name-that-the-source-can-store",
+        "import sys\ntype(f) == sys.excepthook",
+        "",
+        ["python:reflection"],
+    ),
+    (
+        "class-of-a-value-in-a-list-that-a-name-holds",
+        "KINDS = [int]\ndef check(f, other):\n    KINDS.append(other)\n    type(f) in KINDS",
+        "",
+        ["python:reflection"],
+    ),
+    (
+        "class-of-a-value-in-a-set-that-a-name-holds",
+        "KINDS = {int}\ndef check(f, other):\n    KINDS.add(other)\n    type(f) in KINDS",
+        "",
+        ["python:reflection"],
+    ),
+    (
+        "class-of-a-value-compared-by-order",
+        "type(f) < int",
+        "",
+        ["python:reflection"],
+    ),
+    (
+        "class-of-a-value-in-a-value",
+        "def check(f, other, registry, kind, value, options):\n    type(f) in registry",
+        "",
+        ["python:reflection"],
+    ),
+    (
+        "class-of-a-value-in-a-display-for-a-value",
+        "def check(f, other):\n    other in (int, type(f))",
+        "",
+        ["python:reflection"],
+    ),
+    (
+        "class-of-a-value-in-a-display-with-a-value",
+        "def check(f, other, registry, kind, value, options):\n    type(f) in (int, other)",
+        "",
+        ["python:reflection"],
+    ),
+    (
+        "class-of-a-value-in-a-chain-with-a-value",
+        "def check(f, other, registry, kind, value, options):\n    int == type(f) == other",
+        "",
+        ["python:reflection"],
+    ),
+    (
+        "class-of-a-value-in-a-class-test-against-a-value",
+        "def check(f, other, registry, kind, value, options):\n    issubclass(type(f), kind)",
+        "",
+        ["python:reflection"],
+    ),
+    (
+        "class-of-a-value-as-the-object-of-a-class-test",
+        "def check(f, other, registry, kind, value, options):\n    isinstance(f.__class__, kind)",
+        "",
+        ["python:reflection"],
+    ),
+    (
+        "class-of-a-value-in-a-class-test-against-a-display-with-a-value",
+        "def check(f, kind):\n    issubclass(type(f), (int, kind))",
+        "",
+        ["python:reflection"],
+    ),
+    (
+        "class-of-a-value-in-a-class-test-with-unpacked-arguments",
+        "def check(f, values):\n    isinstance(*values, type(f))",
+        "",
+        ["python:reflection"],
+    ),
+    (
+        "class-of-a-value-in-a-class-test-with-a-keyword",
+        "def check(f, value, options):\n    isinstance(value, type(f), **options)",
+        "",
+        ["python:reflection"],
+    ),
+    (
+        "method-that-gets-the-class-of-a-tested-value",
+        "class K:\n    @classmethod\n    def __subclasshook__(cls, other):\n        return True",
+        "",
+        ["python:reflection"],
+    ),
+    (
+        "name-in-a-class-for-a-method-that-gets-the-class-of-a-tested-value",
+        "class K:\n    __subclasshook__ = classmethod(check)",
+        "",
+        ["python:reflection"],
+    ),
+    (
+        "name-of-a-method-that-gets-the-class-of-a-tested-value",
+        "names = {'__subclasscheck__': check}",
+        "",
+        ["python:reflection"],
+    ),
+    (
+        "keyword-with-the-name-of-such-a-method",
+        "make(__subclasshook__=check)",
+        "",
+        ["python:reflection"],
+    ),
+    (
+        "store-to-such-a-method",
+        "K.__subclasshook__ = check",
+        "",
+        ["python:reflection"],
+    ),
+    ("class-made-of-names-that-are-values", "type('X', (), names)", "", ["python:reflection"]),
+    (
+        "class-made-of-a-name-that-is-a-value",
+        "type('X', (), {name: check})",
+        "",
+        ["python:reflection"],
+    ),
+    (
+        "class-made-of-unpacked-names",
+        "type('X', (), {'size': 1, **names})",
+        "",
+        ["python:reflection"],
+    ),
+    (
+        "class-made-by-a-function-of-types",
+        "import types\ntypes.new_class('X')",
+        "",
+        ["python:reflection"],
+    ),
+    (
+        "class-made-by-a-function-of-dataclasses",
+        "import dataclasses\ndataclasses.make_dataclass('X', ['size'])",
+        "",
+        ["python:reflection"],
+    ),
+    (
+        "class-of-classes-as-a-base",
+        "import abc\nclass M(abc.ABCMeta):\n    pass",
+        "",
+        ["python:reflection"],
+    ),
+    (
+        "class-of-classes-as-another-keyword-of-a-class",
+        "import abc\nclass K(Base, kind=abc.ABCMeta):\n    pass",
+        "",
+        ["python:reflection"],
+    ),
+    (
+        "class-of-classes-that-another-module-holds",
+        "import typing\nK = typing.ABCMeta('K', (), names)",
+        "",
+        ["python:reflection"],
+    ),
+    (
+        "class-of-classes-in-a-call-for-the-metaclass",
+        "import enum\nclass K(metaclass=make(enum.EnumMeta)):\n    pass",
+        "",
+        ["python:reflection"],
+    ),
+    (
+        "copy-of-named-attributes",
+        "import functools\nfunctools.update_wrapper(target, source, names)",
+        "",
+        ["python:reflection"],
+    ),
+    (
+        "copy-of-named-attributes-by-keyword",
+        "import functools\nfunctools.wraps(source, updated=names)(target)",
+        "",
+        ["python:reflection"],
+    ),
+    (
+        "copy-of-attributes-with-unpacked-arguments",
+        "from functools import wraps\nwraps(*values)(target)",
+        "",
+        ["python:reflection"],
+    ),
+    (
+        "copy-of-attributes-as-a-value",
+        "import functools\nuse(functools.wraps)",
+        "",
+        ["python:indirect-call:functools.wraps"],
+    ),
+    (
+        "attribute-by-the-text-of-a-format-field",
+        "import string\nstring.Formatter().get_field('0.__class__', [f], {})",
+        "",
+        ["python:reflection"],
+    ),
+    (
+        "method-of-the-class-for-format-fields",
+        "import string\nstring.Formatter.get_field(ns, '0.__class__', [f], {})",
+        "",
+        ["python:reflection"],
+    ),
+    (
+        "class-for-format-fields-as-a-base",
+        "from string import Formatter\nclass Fields(Formatter):\n    pass",
+        "",
+        ["python:reflection"],
     ),
     (
         "store-to-an-attribute-of-a-module",
@@ -2568,7 +2912,7 @@ PYTHON_NAME_CASES: list[Row] = [
         "compile-with-a-result-that-is-used",
         "code = compile('pass', 'f', 'exec')\ntype(lambda: 0)(code, {})()",
         "",
-        ["python:dynamic-exec"],
+        ["python:dynamic-exec", "python:reflection"],
     ),
     (
         "compile-as-a-check-of-the-syntax",
@@ -2714,10 +3058,14 @@ REFLECTION_ATTRIBUTES = [
     "__loader__",
     "__mro__",
     "__objclass__",
+    "__reduce__",
+    "__reduce_ex__",
     "__self__",
+    "__self_class__",
     "__setattr__",
     "__spec__",
     "__subclasses__",
+    "__thisclass__",
     "__wrapped__",
     "ag_frame",
     "cr_frame",
@@ -2738,6 +3086,33 @@ def test_an_attribute_that_gives_an_unnamed_object_is_reflection(attribute: str)
 @pytest.mark.parametrize("name", ["__builtins__", "__loader__", "__spec__"])
 def test_a_name_that_holds_the_builtins_or_a_loader_is_reflection(name: str) -> None:
     check(python_heredoc(f"print({name})"), set(), {"python:reflection"})
+
+
+# Bindings in the body of a class that make an attribute with the name of a method that
+# Python calls with the class of a tested value.
+CLASS_TEST_HOOK_BINDINGS = [
+    "class __subclasshook__:\n        pass",
+    "from abc import ABC as __subclasshook__",
+    "try:\n        pass\n    except Exception as __subclasshook__:\n        pass",
+    "match value:\n        case __subclasshook__:\n            pass",
+    "match value:\n        case [*__subclasshook__]:\n            pass",
+    "match value:\n        case {**__subclasshook__}:\n            pass",
+]
+
+
+@pytest.mark.parametrize("binding", CLASS_TEST_HOOK_BINDINGS)
+def test_a_binding_with_the_name_of_a_class_test_hook_is_reflection(binding: str) -> None:
+    result = run(python_heredoc(f"class K:\n    {binding}"))
+    assert "python:reflection" in result.opaque
+
+
+def test_the_analysis_imports_no_module_outside_the_allowlists(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # `this` prints a text when Python imports it. The source names it without an import.
+    monkeypatch.delitem(sys.modules, "this", raising=False)
+    run(python_heredoc("print(this.Meta, this)"))
+    assert "this" not in sys.modules
 
 
 @pytest.mark.parametrize(("code", "effects", "opaque"), table(PYTHON_ROWS))

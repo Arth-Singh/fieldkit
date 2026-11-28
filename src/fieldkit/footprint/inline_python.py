@@ -29,6 +29,34 @@ Soundness rests on these rules:
    (`__subclasses__`, `__globals__`, `__dict__`, `__self__`, `f_globals`, ...), the name
    `__builtins__`, `operator.attrgetter` and `operator.methodcaller`, and a store to an
    attribute of a known module, as in `json.dumps = os.remove`.
+   The class of a value is such an object: `type(f)('/b', 'w')` opens a file when `f` is an
+   open file. `type(value)`, `value.__class__` and the name `type` as a value are reported,
+   unless the source only shows or compares the class. These forms do that:
+   - an argument of `print`, `str` or `repr`, and a field of an f-string;
+   - the object of `.__name__`, `.__qualname__` and `.__module__`;
+   - in these two places, either value of `a if test else b`, but not the test;
+   - an operand of `is` and `is not`;
+   - an operand of `==` and `!=` when the other operand is plain: a constant, a dotted name
+     of a module or a builtin that the source cannot store, or another class of a value;
+   - the right operand of `in` and `not in`; the left operand when the right one is a
+     display of plain operands or a name that holds only a tuple of them; an item of such
+     a display when the left operand is plain;
+   - in `isinstance` and `issubclass` with two arguments and no keyword: the second
+     argument and each item of it, and the first argument when the second one is plain or
+     a display of plain operands.
+   In any other comparison, code of the source can stand behind the other operand and get
+   the class. A list or a set that a name holds can get other items before the comparison,
+   so only a tuple counts.
+   Python also gives the class of a value to `__subclasshook__` and `__subclasscheck__`, in
+   a class test. A source that holds one of these names is reported: as a name, an
+   attribute, a keyword, a text constant, or the name that a definition, an import, an
+   `except` clause or a pattern of `match` binds. So are the ways to give a class a method
+   under a name that is a value: `type` with a namespace that is not a display of constant
+   names, `types.new_class`, `dataclasses.make_dataclass`, a class of classes
+   (`abc.ABCMeta`) in any place but the `metaclass` of a class statement, and
+   `functools.wraps` or `functools.update_wrapper` with the names to copy.
+   `string.Formatter` is reported in any use, because its methods read attributes that a
+   text names.
 5. A function with an effect that is used as a value, as in `map(os.remove, names)`, adds
    `python:indirect-call:<name>`, because the analyser does not see the call. A name that
    the body of a class binds is an attribute of the class: `class A: f = open` is such a use
@@ -48,10 +76,6 @@ A module in `_PURE_MODULES` is taken to have no file, process or network effect 
 The calls of these modules that have one are modelled or reported: `io.open`, `io.FileIO`,
 `io.open_code`, `argparse.FileType`, the `main` of `ast`, `base64` and `json.tool`,
 `shlex.shlex`, and the calls that read a file to show a line of it.
-
-Limit of the names: the class of a value, `type(value)` or `value.__class__`, is no reason.
-A call of it makes another object of that class. For a raw open file, an archive or a
-`subprocess.Popen`, that call has an effect that the analyser does not see.
 
 The source can change its own working directory and environment. The analyser does not follow
 the order of such changes. After a call of `os.chdir` or `contextlib.chdir` anywhere in the
@@ -944,9 +968,11 @@ _DYNAMIC_EXEC_CALLS = frozenset(
         "typing.get_type_hints",
     }
 )
-# Calls that read or change an attribute by a name that is a value, or give all the names.
+# Calls that read or change an attribute by a name that is a value, give all the names, or
+# make a class with names that are values (`dataclasses.make_dataclass`, `types.new_class`).
 _REFLECTION_CALLS = frozenset(
     {
+        "dataclasses.make_dataclass",
         "delattr",
         "getattr",
         "globals",
@@ -954,12 +980,33 @@ _REFLECTION_CALLS = frozenset(
         "operator.attrgetter",
         "operator.methodcaller",
         "setattr",
+        "types.new_class",
         "vars",
     }
 )
+# Classes whose methods read attributes that a text names. Any use of them is reflection,
+# also a use of a method through the class, as in `string.Formatter.get_field`.
+_REFLECTION_CLASSES = frozenset({"string.Formatter"})
+# Calls that copy attributes from one object to another. They are reflection when a call
+# names the attributes, which is the argument at this position or of one of these names.
+_COPY_ATTRIBUTE_CALLS = {"functools.update_wrapper": 2, "functools.wraps": 1}
+_COPY_ATTRIBUTE_NAMES = ("assigned", "updated")
+# The call and the attribute that give the class of a value.
+_CLASS_CALL = "type"
+_CLASS_ATTRIBUTE = "__class__"
+_DISPLAYS = ast.Tuple | ast.List | ast.Set
+# The tests that give their first argument to the methods of the class in the second one.
+_CLASS_TESTS = frozenset({"isinstance", "issubclass"})
+# Calls that make text of their arguments and do not call them.
+_SHOW_CALLS = frozenset({"print", "repr", "str"})
+# Attributes of a class that hold text.
+_TEXT_ATTRIBUTES = frozenset({"__module__", "__name__", "__qualname__"})
+# Methods that Python calls with the class of a value, in an `isinstance` test.
+_CLASS_TEST_HOOKS = frozenset({"__subclasscheck__", "__subclasshook__"})
 # Attributes that lead to an object that the source does not name: the classes around a
 # class, the module and the names of a function, the function of a method, the code of a
-# function, the frames of the run.
+# function, the frames of the run, the class in the result of `__reduce__`, the class of
+# the object of a `super`.
 _REFLECTION_ATTRIBUTES = frozenset(
     {
         "__base__",
@@ -976,10 +1023,14 @@ _REFLECTION_ATTRIBUTES = frozenset(
         "__loader__",
         "__mro__",
         "__objclass__",
+        "__reduce__",
+        "__reduce_ex__",
         "__self__",
+        "__self_class__",
         "__setattr__",
         "__spec__",
         "__subclasses__",
+        "__thisclass__",
         "__wrapped__",
         "ag_frame",
         "cr_frame",
@@ -1347,6 +1398,87 @@ def _constant_index(node: ast.Subscript) -> int | None:
     return None
 
 
+def _values_of(node: ast.expr) -> set[int]:
+    """Return the id of the node and of each node whose value it can have.
+
+    `a if test else b` has the value of `a` or of `b`. The test is not such a node.
+    """
+    found: set[int] = set()
+    pending = [node]
+    while pending:
+        part = pending.pop()
+        found.add(id(part))
+        if isinstance(part, ast.IfExp):
+            pending.extend((part.body, part.orelse))
+    return found
+
+
+def _has_arguments(call: ast.Call, number: int) -> bool:
+    """True when the call gives exactly this number of arguments by position."""
+    return len(call.args) == number and not any(isinstance(item, ast.Starred) for item in call.args)
+
+
+def _has_constant_names(namespace: ast.expr) -> bool:
+    """True for a display of a dictionary in which each key is a text constant."""
+    return isinstance(namespace, ast.Dict) and all(
+        isinstance(key, ast.Constant) and isinstance(key.value, str) for key in namespace.keys
+    )
+
+
+def _holds_name(node: ast.AST, names: frozenset[str]) -> bool:
+    """True when the node spells one of the names.
+
+    That is a name, an attribute, a keyword, a text constant, and the name that a
+    definition, an import, an `except` clause or a pattern of `match` binds. In the body of
+    a class, each binding makes an attribute of the class.
+    """
+    if isinstance(node, ast.Name):
+        return node.id in names
+    if isinstance(node, ast.Attribute):
+        return node.attr in names
+    if isinstance(node, ast.keyword):
+        return node.arg in names
+    if isinstance(node, ast.alias):
+        return (node.asname or node.name) in names
+    if isinstance(node, ast.MatchMapping):
+        return node.rest in names
+    if isinstance(
+        node,
+        ast.FunctionDef
+        | ast.AsyncFunctionDef
+        | ast.ClassDef
+        | ast.ExceptHandler
+        | ast.MatchAs
+        | ast.MatchStar,
+    ):
+        return node.name in names
+    return isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value in names
+
+
+@functools.lru_cache(maxsize=65536)
+def _is_class_of_classes(qualified: str) -> bool:
+    """True when the dotted name is a class whose objects are classes, as `abc.ABCMeta`.
+
+    Another module can hold the class under its own name, as `typing.ABCMeta` shows, so the
+    modules of the running Python are read. Only a standard module of the allowlists is
+    imported: the import of another module can have an effect, as `import antigravity`
+    opens a web browser. The source cannot reach another module without a reason (rule 1).
+    """
+    root, *names = qualified.split(".")
+    is_allowed = root in _PURE_MODULES or root in _MODELLED_MODULES
+    if not is_allowed or root not in sys.stdlib_module_names:
+        return False
+    try:
+        part: object = importlib.import_module(root)
+    except ImportError:
+        return False
+    for name in names:
+        part = _part_of_module(part, name) if isinstance(part, ModuleType) else None
+        if part is None:
+            return False
+    return isinstance(part, type) and issubclass(part, type)
+
+
 def _argument(call: ast.Call, index: int, name: str | None) -> ast.expr | None:
     if index < len(call.args):
         return call.args[index]
@@ -1393,7 +1525,7 @@ class _Analyser:
         calls = [node for node in nodes if isinstance(node, ast.Call)]
         calls.sort(key=lambda call: (call.lineno, call.col_offset))
         self._survey(nodes, calls)
-        self._reflection(nodes)
+        self._reflection(nodes, calls)
         for call in calls:
             self._call(call)
         self._indirect_references(nodes, calls)
@@ -1440,7 +1572,7 @@ class _Analyser:
                 if changes_path or qualified in _IMPORT_OBJECT_NAMES:
                     self._add_opaque(OPAQUE_IMPORT_PATH)
 
-    def _reflection(self, nodes: list[ast.AST]) -> None:
+    def _reflection(self, nodes: list[ast.AST], calls: list[ast.Call]) -> None:
         """Report the ways to an object that go around the names of the source."""
         stored_values = {
             id(target): node.value
@@ -1448,9 +1580,37 @@ class _Analyser:
             if isinstance(node, ast.Assign)
             for target in node.targets
         }
+        # The nodes that are no use of a value: the function of a call, and the value of a
+        # plain assignment, because a use of the assigned name is resolved to the value.
+        no_use = {id(call.func) for call in calls}
+        no_use.update(id(value) for value in self._bindings.constants.values())
+        metaclasses = {
+            id(keyword.value)
+            for node in nodes
+            if isinstance(node, ast.ClassDef)
+            for keyword in node.keywords
+            if keyword.arg == "metaclass"
+        }
+        shown = self._shown(nodes, calls, no_use)
         for node in nodes:
             if isinstance(node, ast.Name) and node.id in _REFLECTION_NAMES:
                 self._add_opaque(OPAQUE_REFLECTION)
+            if _holds_name(node, _CLASS_TEST_HOOKS):
+                self._add_opaque(OPAQUE_REFLECTION)
+            if self._gives_class(node, no_use) and id(node) not in shown:
+                self._add_opaque(OPAQUE_REFLECTION)
+            if isinstance(node, ast.Call) and self._makes_class_of_values(node):
+                self._add_opaque(OPAQUE_REFLECTION)
+            if isinstance(node, ast.Name | ast.Attribute):
+                qualified = self._qualified_name(node)
+                if qualified in _REFLECTION_CLASSES:
+                    self._add_opaque(OPAQUE_REFLECTION)
+                if (
+                    qualified is not None
+                    and id(node) not in metaclasses
+                    and _is_class_of_classes(qualified)
+                ):
+                    self._add_opaque(OPAQUE_REFLECTION)
             if not isinstance(node, ast.Attribute):
                 continue
             if node.attr in _REFLECTION_ATTRIBUTES:
@@ -1459,6 +1619,123 @@ class _Analyser:
                 node, stored_values.get(id(node))
             ):
                 self._add_opaque(OPAQUE_REFLECTION)
+
+    def _names_class_call(self, node: ast.expr) -> bool:
+        """True for the name `type`, also when the source gives it another name.
+
+        The name counts also when the source binds it: the analyser does not follow in which
+        part of the source the name is the builtin.
+        """
+        if isinstance(node, ast.Name) and node.id == _CLASS_CALL:
+            return True
+        return self._qualified_name(node) in (_CLASS_CALL, f"builtins.{_CLASS_CALL}")
+
+    def _gives_class(self, node: ast.AST, no_use: set[int]) -> bool:
+        """True for an expression that gives the class of a value, or the way to it."""
+        if isinstance(node, ast.Attribute) and node.attr == _CLASS_ATTRIBUTE:
+            return True
+        if isinstance(node, ast.Call):
+            return self._names_class_call(node.func) and _has_arguments(node, 1)
+        if isinstance(node, ast.Name | ast.Attribute) and isinstance(node.ctx, ast.Load):
+            return id(node) not in no_use and self._names_class_call(node)
+        return False
+
+    def _makes_class_of_values(self, call: ast.Call) -> bool:
+        """True for a call of `type` that can make a class with names that are values.
+
+        `type(value)` makes no class. `type(name, bases, namespace)` makes one, and its
+        names are those of the source when the namespace is a display of constant names.
+        """
+        if not self._names_class_call(call.func) or _has_arguments(call, 1):
+            return False
+        return not (_has_arguments(call, 3) and _has_constant_names(call.args[2]))
+
+    def _shown(self, nodes: list[ast.AST], calls: list[ast.Call], no_use: set[int]) -> set[int]:
+        """Return the id of each node whose value the source only shows or compares.
+
+        No code of the source gets the value of such a node. A comparison gives an operand
+        to the methods of the other operand, so the other operand must be plain.
+        """
+        shown: set[int] = set()
+        compared: set[int] = set()
+        not_plain: set[int] = set()
+        for node in nodes:
+            if isinstance(node, ast.FormattedValue):
+                shown.update(_values_of(node.value))
+            if isinstance(node, ast.Attribute) and node.attr in _TEXT_ATTRIBUTES:
+                shown.update(_values_of(node.value))
+            if isinstance(node, ast.Compare):
+                operands = [node.left, *node.comparators]
+                for left, operator, right in zip(operands, node.ops, operands[1:], strict=False):
+                    compared.update((id(left), id(right)))
+                    if isinstance(operator, ast.Is | ast.IsNot):
+                        continue
+                    if isinstance(operator, ast.Eq | ast.NotEq):
+                        is_plain = self._is_plain(left, no_use), self._is_plain(right, no_use)
+                    elif isinstance(operator, ast.In | ast.NotIn):
+                        # Python compares the left operand with each item on the right. A
+                        # class on the right is not given to the left operand.
+                        items = right.elts if isinstance(right, _DISPLAYS) else []
+                        compared.update(map(id, items))
+                        if not self._is_plain(left, no_use):
+                            not_plain.update(map(id, items))
+                        is_plain = True, self._is_plain_display(right, no_use)
+                    else:
+                        is_plain = False, False
+                    if not is_plain[1]:
+                        not_plain.add(id(left))
+                    if not is_plain[0]:
+                        not_plain.add(id(right))
+        for call in calls:
+            qualified = self._qualified_name(call.func)
+            if qualified in _SHOW_CALLS:
+                for argument in call.args:
+                    shown.update(_values_of(argument))
+            elif qualified in _CLASS_TESTS and not call.keywords:
+                shown.update(self._tested(call, no_use))
+        return shown | (compared - not_plain)
+
+    def _tested(self, call: ast.Call, no_use: set[int]) -> set[int]:
+        """Return the id of each argument of a class test that no code of the source gets.
+
+        Python gives the first argument to the methods of the classes in the second one. So
+        a class in the second argument, alone or in a display, goes to no code of the
+        source, and the first argument does not when the second is plain.
+        """
+        if len(call.args) != 2 or any(isinstance(item, ast.Starred) for item in call.args):
+            return set()
+        first, second = call.args
+        tested = {id(second)}
+        if isinstance(second, _DISPLAYS):
+            tested.update(map(id, second.elts))
+        if self._is_plain(second, no_use) or self._is_plain_display(second, no_use):
+            tested.add(id(first))
+        return tested
+
+    def _is_plain(self, node: ast.expr, no_use: set[int]) -> bool:
+        """True for an operand that no code of the source stands behind.
+
+        That is a constant, a dotted name of a module or a builtin, and the class of a value.
+        A name that the source can store, as `sys.excepthook`, can hold any object.
+        """
+        if isinstance(node, ast.Constant) or self._gives_class(node, no_use):
+            return True
+        qualified = self._qualified_name(node)
+        return qualified is not None and qualified not in _STORED_NAMES
+
+    def _is_plain_display(self, node: ast.expr, no_use: set[int]) -> bool:
+        """True for a display of plain operands, or a name that holds only a tuple of them.
+
+        A list or a set that a name holds can get other items before the comparison, as
+        `kinds.append(value)` gives one.
+        """
+        if isinstance(node, ast.Name) and node.id in self._bindings.constants:
+            node = self._bindings.constants[node.id]
+            if not isinstance(node, ast.Tuple):
+                return False
+        if not isinstance(node, _DISPLAYS):
+            return False
+        return all(self._is_plain(item, no_use) for item in node.elts)
 
     def _changes_module(self, target: ast.Attribute, value: ast.expr | None) -> bool:
         """True when a store or a delete gives a name of a known module another meaning.
@@ -1513,6 +1790,7 @@ class _Analyser:
             qualified == _COMPILE_CALL
             or qualified in _DYNAMIC_EXEC_CALLS
             or qualified in _REFLECTION_CALLS
+            or qualified in _COPY_ATTRIBUTE_CALLS
             or qualified in _CHANGE_DIRECTORY_CALLS
             or qualified in _COMMAND_LINE_FILE_CALLS
             or qualified in _FILE_READ_CALLS
@@ -1875,6 +2153,9 @@ class _Analyser:
                 self._add_opaque(OPAQUE_DYNAMIC_EXEC)
         elif qualified in _REFLECTION_CALLS:
             self._add_opaque(OPAQUE_REFLECTION)
+        elif qualified in _COPY_ATTRIBUTE_CALLS:
+            if self._names_attributes(call, _COPY_ATTRIBUTE_CALLS[qualified]):
+                self._add_opaque(OPAQUE_REFLECTION)
         elif qualified in _OPEN_CALLS:
             self._builtin_open(call)
         elif qualified in _OPENERS:
@@ -1915,6 +2196,12 @@ class _Analyser:
             self._add_opaque(OPAQUE_DYNAMIC_PATH)
         elif self._has_no_model(qualified):
             self._add_opaque(f"python:unmodelled-call:{qualified}")
+
+    def _names_attributes(self, call: ast.Call, position: int) -> bool:
+        """True when a call that copies attributes can name the attributes to copy."""
+        if _has_dynamic_arguments(call) or len(call.args) > position:
+            return True
+        return any(keyword.arg in _COPY_ATTRIBUTE_NAMES for keyword in call.keywords)
 
     def _has_no_model(self, qualified: str) -> bool:
         """True for a name of a known module that can have an effect and has no model."""
