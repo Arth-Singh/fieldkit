@@ -695,6 +695,22 @@ def test_a_child_that_ended_before_its_parent_returned_leaves_nothing_behind() -
     ) == ["/var/a"]
 
 
+def test_a_process_that_ended_beside_a_parent_in_clone_does_not_hide_a_later_child() -> None:
+    # Process 8 ends while process 6 is inside clone. Later process 7 gets a child with the
+    # number 8, and that child starts in the directory of process 7.
+    assert made(
+        found(
+            (7, f"clone({NEW_PROCESS}, child_tidptr=0x7f10) = 8"),
+            (6, f"clone({NEW_PROCESS} <unfinished ...>"),
+            (8, "+++ exited with 0 +++"),
+            (6, "<... clone resumed>, child_tidptr=0x7f10) = 9"),
+            (7, f"chdir({quoted('/tmp')}) = 0"),
+            (7, f"clone({NEW_PROCESS}, child_tidptr=0x7f10) = 8"),
+            (8, make("a")),
+        )
+    ) == ["/tmp/a"]
+
+
 def test_a_data_call_on_a_pipe_or_on_an_unknown_descriptor_is_counted_and_gives_nothing() -> None:
     found_here, stats = counted(
         (7, f"read({on(0, 'pipe:[123]')}, {quoted('ab')}, 4096) = 2"),

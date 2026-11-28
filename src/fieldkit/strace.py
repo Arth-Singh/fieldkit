@@ -500,7 +500,9 @@ class _Parser:
             return ()
         if rule is None:
             return self._returned(name, line)
-        call = _Call(number, pid, process, at, at, name.decode(), process.directory.path, True)
+        call = _Call(
+            number, pid, process, at, at, name.decode(), process.directory.path, one_line=True
+        )
         return self._run(rule, call, line, start)
 
     def finish(self) -> Iterator[Operation]:
@@ -565,8 +567,6 @@ class _Parser:
         self.cloning.pop(pid, None)
         if process is not None and self.cloning:
             self.ended_early.add(pid)
-        elif not self.cloning:
-            self.ended_early.clear()
         if process is None or process.waiting is None:
             return ()
         waiting = process.waiting
@@ -1021,10 +1021,11 @@ class _Parser:
         return ()
 
     def _clone(self, call: _Call) -> Sequence[Operation]:
-        if call.value is None or call.value <= 0:
-            return ()
-        if call.value in self.ended_early:
-            self.ended_early.discard(call.value)
+        ended_early = call.value in self.ended_early
+        if not self.cloning:
+            # No call can return the number of a process that ended before now.
+            self.ended_early.clear()
+        if call.value is None or call.value <= 0 or ended_early:
             return ()
         parent = call.process.directory
         shares = call.has(b"CLONE_FS")
