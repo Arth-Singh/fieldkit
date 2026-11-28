@@ -5,6 +5,7 @@ reasons it must report. Both sets are compared exactly: a missing effect and an 
 should not be there fail the same way, and so does a missing or a spurious opaque reason.
 """
 
+import os
 import posixpath
 import re
 import shlex
@@ -717,6 +718,101 @@ PYTHON_CASES: list[Row] = [
         [],
     ),
     ("f-string", "base = '/data'\nopen(f'{base}/sub/{1}.txt')", "R /data/sub/1.txt", []),
+    ("percent-template", "open('%s/%s.txt' % ('/data', 'a'))", "R /data/a.txt", []),
+    (
+        "format-template",
+        "open('{0}/{name}{0}'.format('/data', name='a'))",
+        "R /data/a/data",
+        [],
+    ),
+    ("replace-in-a-path", "open('/data/a-b'.replace('-', '_'))", "R /data/a_b", []),
+    (
+        "percent-template-with-a-width",
+        "open('/data/%99999999s' % 'a')",
+        "",
+        ["python:dynamic-path"],
+    ),
+    (
+        "format-template-with-a-width",
+        "open('/data/{:>99999999}'.format('a'))",
+        "",
+        ["python:dynamic-path"],
+    ),
+    (
+        "format-template-that-reads-an-attribute",
+        "open('/data/{0.__class__}'.format('a'))",
+        "",
+        ["python:dynamic-path"],
+    ),
+    (
+        "format-template-that-makes-long-text",
+        "s = '/" + "a" * 2000 + "'\nopen('" + "{0}" * 600 + "'.format(s))",
+        "",
+        ["python:dynamic-path"],
+    ),
+    (
+        "replace-that-makes-long-text",
+        "s = '/" + "a" * 2000 + "'\nopen(s.replace('a', s))",
+        "",
+        ["python:dynamic-path"],
+    ),
+    (
+        "text-that-doubles-past-the-limit",
+        "a0 = '/"
+        + "x" * 2000
+        + "'\n"
+        + "".join(f"a{n} = a{n - 1} + a{n - 1}\n" for n in range(1, 13))
+        + "open(a12)",
+        "",
+        ["python:dynamic-path"],
+    ),
+    (
+        "f-string-that-doubles-past-the-limit",
+        "a0 = '/"
+        + "x" * 2000
+        + "'\n"
+        + "".join(f"a{n} = f'{{a{n - 1}}}{{a{n - 1}}}'\n" for n in range(1, 13))
+        + "open(a12)",
+        "",
+        ["python:dynamic-path"],
+    ),
+    (
+        "join-that-doubles-past-the-limit",
+        "import os\na0 = '"
+        + "x" * 2000
+        + "'\n"
+        + "".join(f"a{n} = os.path.join(a{n - 1}, a{n - 1})\n" for n in range(1, 13))
+        + "open(a12)",
+        "",
+        ["python:dynamic-path"],
+    ),
+    (
+        "path-that-doubles-past-the-limit",
+        "from pathlib import Path\na0 = Path('"
+        + "x" * 2000
+        + "')\n"
+        + "".join(f"a{n} = a{n - 1}.joinpath(a{n - 1})\n" for n in range(1, 13))
+        + "a12.unlink()",
+        "",
+        ["python:dynamic-path"],
+    ),
+    ("name-that-is-bound-to-itself-two-times", "x = x + x\nopen(x)", "", ["python:dynamic-path"]),
+    (
+        "name-that-is-used-two-times-at-each-of-many-steps",
+        "import os\na0 = '/x'\n"
+        + "".join(f"a{n} = os.path.join(a{n - 1}, a{n - 1})\n" for n in range(1, 31))
+        + "open(a30)",
+        "R /x",
+        [],
+    ),
+    (
+        "path-that-is-used-two-times-at-each-of-many-steps",
+        "from pathlib import Path\na0 = Path('/x')\n"
+        + "".join(f"a{n} = a{n - 1} / a{n - 1}\n" for n in range(1, 31))
+        + "a30.unlink()",
+        "D /x",
+        [],
+    ),
     (
         "os-path-join",
         "import os\nopen(os.path.join('/data', 'sub', 'f.txt'))",
@@ -4488,6 +4584,34 @@ def test_a_public_method_of_a_known_object_has_a_model_or_a_reason_unless_it_is_
             # `name` is not a constant, so a method with a model has a reason too.
             assert known.opaque, method
             assert "python:dynamic-path" in unknown.opaque, method
+
+
+def test_text_that_doubles_at_each_line_is_analysed_in_bounded_time() -> None:
+    """Thirty lines that each double a text make 2 GiB. The analysis must not build it.
+
+    The analysis runs in another process, so a defect fails the test and does not stop it.
+    """
+    lines = ["a0 = '/x'", *(f"a{n} = a{n - 1} + a{n - 1}" for n in range(1, 31)), "open(a30, 'w')"]
+    program = (
+        "import sys, time\n"
+        "from fieldkit.footprint.inline_python import analyse_python\n"
+        "source = sys.stdin.read()\n"
+        "start = time.perf_counter()\n"
+        "result = analyse_python(source)\n"
+        "print(time.perf_counter() - start, len(result.effects), *result.opaque)\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", program],
+        input="\n".join(lines),
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+    seconds, effects, *opaque = done.stdout.split()
+    assert float(seconds) < 0.5
+    assert (effects, opaque) == ("0", ["python:dynamic-path"])
 
 
 SHELL_FRAGMENTS = [

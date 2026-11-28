@@ -44,6 +44,14 @@ The caller can give the words of the command line and the path of the program fi
 or a slice of `sys.argv` and `len(sys.argv)` are the only uses that keep the list known.
 `__file__` is the absolute path of the file, as Python 3.9 and later set it.
 
+Constant text. A path, a command or a URL has a known value when the source builds it from
+constants: `+`, `/` on a path, an f-string, `%` with `%s`, `str.format` with plain fields,
+and some methods of `str` and `pathlib.Path`. The cost is kept in bounds for any source: a
+name is evaluated one time, and text of more than 1,048,576 characters (`_MAX_TEXT`) has no
+known value. A use of such a value as a path adds `python:dynamic-path`. A `%` template with
+a width, and a `format` field with a format, a conversion or an attribute, have no known
+value either, because they can make text of any length.
+
 Objects. The analyser knows what a value is when a call that makes one kind of object gives
 it: an open file (`open`, `gzip.open`, `io.BytesIO`, the standard streams), an archive
 (`zipfile.ZipFile`, `tarfile.open`), an `ElementTree` or a plain container (`set()`, a list).
@@ -108,6 +116,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field, replace
 from enum import Enum
+from string import Formatter
 from urllib.parse import urlsplit
 
 from fieldkit.model import Effect
@@ -125,6 +134,13 @@ OPAQUE_IMPORT_PATH = "python:import-path"
 RULE_RUN_PATH = "python.runpy.run_path"
 
 _MAX_DEPTH = 64
+# The longest text that an operation of the source can make and still have a known value. A
+# path or a command is far shorter. The limit keeps the cost of the analysis in bounds for
+# source that makes long text, such as `a = a0 + a0`, `b = a + a` and so on.
+_MAX_TEXT = 1 << 20
+# A `%` template with no conversion but `%s`. A width, as in `%99999s`, can make text of
+# any length.
+_PLAIN_PERCENT_TEMPLATE = re.compile(r"(?:[^%]|%[s%])*")
 
 
 @dataclass(frozen=True)
@@ -1064,6 +1080,31 @@ def _archive_mode_effects(mode: str) -> tuple[bool, bool]:
     return letter not in ("w", "x"), letter in ("w", "x", "a")
 
 
+def _fits(*texts: str) -> bool:
+    """True when the texts together are no longer than a known value can be."""
+    return sum(map(len, texts)) <= _MAX_TEXT
+
+
+def _plain_format_fields(template: str) -> int | None:
+    """Return the number of fields of a `str.format` template that only puts values in.
+
+    None when a field has a format or a conversion, which can make text of any length, or
+    reads an attribute or an item of its value.
+    """
+    try:
+        parts = list(Formatter().parse(template))
+    except ValueError:
+        return None
+    count = 0
+    for _, name, spec, conversion in parts:
+        if name is None:
+            continue
+        if spec or conversion or not (name == "" or name.isdigit() or name.isidentifier()):
+            return None
+        count += 1
+    return count
+
+
 def _has_dynamic_arguments(call: ast.Call) -> bool:
     return any(isinstance(argument, ast.Starred) for argument in call.args) or any(
         keyword.arg is None for keyword in call.keywords
@@ -1140,9 +1181,9 @@ class _Analyser:
         self._file_methods = _FILE_METHOD_NAMES.union(
             *(_EFFECT_METHODS.get(module, ()) for module in self._bindings.modules)
         )
-        # The kind of object that a name holds, for each name that was asked for. None while
-        # the answer is not known, also inside the search for it.
-        self._objects: dict[str, _Object | None] = {}
+        # What a name holds, for each name that was asked for. None when the value is not
+        # known, also inside the search for it.
+        self._values: dict[str, _Value] = {}
 
     def run(self) -> None:
         nodes = list(ast.walk(self._tree))
@@ -1288,10 +1329,7 @@ class _Analyser:
         if isinstance(node, ast.Name):
             if node.id == _FILE_NAME and node.id not in self._bindings.bound:
                 return None if self._file is None else _Text(self._file)
-            bound = self._bindings.constants.get(node.id)
-            if bound is not None:
-                return self._evaluate(bound, depth + 1)
-            return self._object_of(node.id, depth)
+            return self._value_of(node.id, depth)
         if isinstance(node, ast.Subscript):
             return self._evaluate_argument(node, depth)
         if isinstance(node, ast.JoinedStr):
@@ -1304,18 +1342,27 @@ class _Analyser:
             return self._evaluate_attribute(node, depth)
         return None
 
-    def _object_of(self, name: str, depth: int) -> _Object | None:
-        """Return the kind of object that a name holds, when every binding gives that kind."""
-        if name not in self._objects:
+    def _value_of(self, name: str, depth: int) -> _Value:
+        """Return what a name holds: its one constant, or the kind of object of every binding.
+
+        A name is evaluated one time. So the cost does not double with each step of
+        `b = a + a`, `c = b + b`, and a name in a chain of more than `_MAX_DEPTH` names has
+        no value.
+        """
+        if name not in self._values:
             # A binding that reads the name itself finds no answer.
-            self._objects[name] = None
-            makers = self._bindings.makers.get(name, ())
-            made = {self._evaluate(maker, depth + 1) for maker in makers}
-            if len(made) == 1:
-                (value,) = made
-                if isinstance(value, _Object):
-                    self._objects[name] = value
-        return self._objects[name]
+            self._values[name] = None
+            bound = self._bindings.constants.get(name)
+            if bound is not None:
+                self._values[name] = self._evaluate(bound, depth + 1)
+            else:
+                makers = self._bindings.makers.get(name, ())
+                made = {self._evaluate(maker, depth + 1) for maker in makers}
+                if len(made) == 1:
+                    (value,) = made
+                    if isinstance(value, _Object):
+                        self._values[name] = value
+        return self._values[name]
 
     def _evaluate_argument(self, node: ast.Subscript, depth: int) -> _Value:
         """Return the value of `sys.argv[N]` when the caller gave that word."""
@@ -1354,21 +1401,20 @@ class _Analyser:
             if text is None:
                 return None
             parts.append(text)
-        return _Text("".join(parts))
+        return _Text("".join(parts)) if _fits(*parts) else None
 
     def _evaluate_operator(self, node: ast.BinOp, depth: int) -> _Value:
         left = self._evaluate(node.left, depth + 1)
         if isinstance(node.op, ast.Mod) and isinstance(left, _Text):
             return self._evaluate_percent(left.value, node.right, depth)
         right = self._evaluate(node.right, depth + 1)
+        if not isinstance(left, _Text | _PathObject) or not isinstance(right, _Text | _PathObject):
+            return None
+        if not _fits(left.value, right.value):
+            return None
         if isinstance(node.op, ast.Add) and isinstance(left, _Text) and isinstance(right, _Text):
             return _Text(left.value + right.value)
-        if (
-            isinstance(node.op, ast.Div)
-            and isinstance(left, _Text | _PathObject)
-            and isinstance(right, _Text | _PathObject)
-            and (isinstance(left, _PathObject) or isinstance(right, _PathObject))
-        ):
+        if isinstance(node.op, ast.Div) and _PathObject in (type(left), type(right)):
             return _PathObject(posixpath.join(left.value, right.value))
         return None
 
@@ -1380,6 +1426,8 @@ class _Analyser:
             if text is None:
                 return None
             values.append(text)
+        if _PLAIN_PERCENT_TEMPLATE.fullmatch(template) is None or not _fits(template, *values):
+            return None
         try:
             return _Text(template % tuple(values))
         except (TypeError, ValueError, KeyError):
@@ -1431,6 +1479,8 @@ class _Analyser:
             if text is None:
                 return None
             texts.append(text)
+        if not _fits(*texts):
+            return None
         if qualified in _PATH_CLASSES:
             return _PathObject(posixpath.join(*texts) if texts else ".")
         if qualified == "os.path.join" and texts:
@@ -1469,6 +1519,8 @@ class _Analyser:
             if text is None:
                 return None
             texts.append(text)
+        if not _fits(receiver.value, *texts):
+            return None
         method = function.attr
         if method == "joinpath":
             return _PathObject(posixpath.join(receiver.value, *texts))
@@ -1501,6 +1553,15 @@ class _Analyser:
             if text is None or keyword.arg is None:
                 return None
             named[keyword.arg] = text
+        if method == "format":
+            fields = _plain_format_fields(receiver)
+            longest = max(map(len, [*positional, *named.values()]), default=0)
+            if fields is None or len(receiver) + fields * longest > _MAX_TEXT:
+                return None
+        if method == "replace" and len(positional) == 2:
+            old, new = positional
+            if len(receiver) + receiver.count(old) * len(new) > _MAX_TEXT:
+                return None
         try:
             result = getattr(receiver, method)(*positional, **named)
         except (TypeError, ValueError, KeyError, IndexError, AttributeError):
