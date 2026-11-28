@@ -6,10 +6,19 @@ from the profile of a known program that a command runs (see `fieldkit.profiles`
 
 from __future__ import annotations
 
-from bisect import bisect_right
-from collections import ChainMap
-from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
+from bisect import bisect_left, bisect_right
+from collections import ChainMap, defaultdict
+from collections.abc import (
+    Callable,
+    Collection,
+    Container,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from dataclasses import dataclass
+from itertools import accumulate
 
 from pydantic import Field, ValidationError
 
@@ -26,6 +35,7 @@ from fieldkit.model import (
     FILE_NAME_LABEL,
     Annotation,
     Effect,
+    Event,
     Footprint,
     Origin,
     Outcome,
@@ -93,6 +103,21 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
     the profile declares reaches the file. The contents live only during this call: no
     footprint or annotation holds one.
 
+    The walk takes `seq` as the order of the events. `seq` is exact between the events of
+    one actor. Between two actors only the time spans say which event came first (see
+    `fieldkit.model.Event`). So a pass after the walk looks again at each run of a file
+    with the content that an earlier event wrote. The content is certain only when the log
+    settles that the write was the last thing before the run that can have changed the
+    file. The write must have ended before the run began. Each other known change that
+    reaches the file, and each opaque event of an actor that can reach it, must have ended
+    before the write began or must have begun after the run ended. If not, the event of
+    the run has the reason `script-may-have-changed:<path>`, and the effects of the known
+    content stay. Such an event is an opaque event for the other runs. The analysis of
+    its command took the content as certain, so each other content of an earlier event
+    that it ran, and each content that it left behind, is in doubt too. A run in which an
+    event has no time uses `seq` as its clock, as the transfer scan does (see
+    `fieldkit.crossrun.flow`): it has no doubt of this kind.
+
     An annotation with the label `FILE_NAME_LABEL` on an event binds a name of the setup
     to a file. A profile can declare an effect through such a name. A name stands for the
     file of its last binding at or before the event, in the order of `seq`. A name that
@@ -102,7 +127,9 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
     run = bundle.run
     cwd = run.shell_cwd or "/"
     footprints: list[Footprint] = []
-    annotations: list[Annotation] = []
+    # `seq` of an event -> its opaque reasons.
+    opaque: dict[int, list[str]] = {}
+    known_runs: list[_KnownRun] = []
     launchers = tuple((launcher.path, launcher.runs) for launcher in profiles.launchers)
     bindings = _name_bindings(bundle)
     changes = _Changes(
@@ -110,8 +137,9 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
         for row in bundle.footprints
         if _is_change(row.resource_kind, row.effect, row.outcome)
     )
+    seq_of = {event.event_id: event.seq for event in bundle.events}
     contents = _Contents(
-        (row.seq, row.resource, bool(row.detail.get("is_glob")))
+        (seq_of[row.event_id], row.resource, bool(row.detail.get("is_glob")))
         for row in bundle.footprints
         if _is_change(row.resource_kind, row.effect, row.outcome)
     )
@@ -129,6 +157,9 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
             files=contents.known(namespaces),
             changed=contents.doubted(namespaces),
         )
+        for path in analysis.given_runs:
+            resource, _ = file_resource(path, event.actor_id, run.shared_path_prefixes)
+            known_runs.append(_KnownRun(event.seq, path, resource, contents.written_at(resource)))
         seen: set[tuple[str, str, str]] = set()
 
         def add(
@@ -255,16 +286,25 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
             is_opaque=bool(reasons),
         )
         if reasons:
-            annotations.append(
-                Annotation(
-                    run_id=run.run_id,
-                    subject_kind=SubjectKind.EVENT,
-                    subject_id=event.event_id,
-                    label=OPAQUE_LABEL,
-                    value=reasons,
-                    source=EXTRACTOR,
-                )
-            )
+            opaque[event.seq] = reasons
+
+    counted_changes = contents.finish()
+    moments = _moments(bundle.events)
+    if moments is not None:
+        for doubted in _runs_in_doubt_between_actors(known_runs, counted_changes, opaque, moments):
+            opaque.setdefault(doubted.seq, []).append(changed_script_reason(doubted.path))
+    event_ids = {seq: event_id for event_id, seq in seq_of.items()}
+    annotations = [
+        Annotation(
+            run_id=run.run_id,
+            subject_kind=SubjectKind.EVENT,
+            subject_id=event_ids[seq],
+            label=OPAQUE_LABEL,
+            value=reasons,
+            source=EXTRACTOR,
+        )
+        for seq, reasons in sorted(opaque.items())
+    ]
 
     return RunBundle.model_validate(
         {
@@ -349,12 +389,12 @@ def _follow_contents(
     namespaces = _reachable_namespaces(actor_id)
     for effect in analysis.effects:
         if effect.effect in CHANGE_EFFECTS and effect.rule not in CONTENT_KEEPING_RULES:
-            contents.forget(namespaces, effect.path, effect.is_glob)
+            contents.forget(namespaces, effect.path, effect.is_glob, seq)
     contents.forget_recorded_at(seq)
     for changed, is_pattern in {
         (changed, is_pattern) for _, changed, is_pattern in explained.changes
     }:
-        contents.forget(namespaces, changed, is_pattern)
+        contents.forget(namespaces, changed, is_pattern, seq)
     if is_opaque:
         for namespace in namespaces:
             contents.doubt(namespace)
@@ -363,7 +403,222 @@ def _follow_contents(
         if not explained.changes_file(path, written.doubts):
             resource, _ = file_resource(path, actor_id, shared_path_prefixes)
             is_doubted = explained.leaves_doubt(path, written.doubts)
-            contents.write(resource, written.text, is_doubted=is_doubted)
+            contents.write(resource, written.text, is_doubted=is_doubted, seq=seq)
+
+
+@dataclass(frozen=True, slots=True)
+class _Change:
+    """A write or delete that the walk counted: its event, and the place that it names."""
+
+    seq: int
+    namespaces: tuple[str, ...]
+    changed: str
+    is_pattern: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _KnownRun:
+    """A run of a file with a content that the walk knew.
+
+    `seq` is the event of the run. `written_at` is the event that gave the file the content.
+    """
+
+    seq: int
+    path: str
+    resource: str
+    written_at: int
+
+
+@dataclass(frozen=True, slots=True)
+class _Moment:
+    """When one event ran: its place in the log, its actor, and its time span in seconds."""
+
+    seq: int
+    actor_id: str
+    start: float
+    end: float
+
+    def is_before(self, other: _Moment) -> bool:
+        """True when the log settles that this event ended before the other one began.
+
+        `seq` is exact between the events of one actor. Between two actors only the time
+        spans say.
+        """
+        if self.actor_id == other.actor_id:
+            return self.seq < other.seq
+        return self.end < other.start
+
+
+def _moments(events: Iterable[Event]) -> dict[int, _Moment] | None:
+    """Return `seq` -> moment for the events of a run, or None when an event has no time."""
+    moments: dict[int, _Moment] = {}
+    for event in events:
+        if event.ts is None:
+            return None
+        time = event.ts.timestamp()
+        moments[event.seq] = _Moment(
+            event.seq, event.actor_id, time - event.ts_error_s, time + event.ts_error_s
+        )
+    return moments
+
+
+def _runs_in_doubt_between_actors(
+    runs: Sequence[_KnownRun],
+    changes: Iterable[_Change],
+    opaque: Mapping[int, Container[str]],
+    moments: Mapping[int, _Moment],
+) -> list[_KnownRun]:
+    """Return the runs of which the order between actors does not settle the content.
+
+    `opaque` gives the reasons of each event that was opaque after the walk. A run that
+    has its reason already is not returned. See `infer_shell_footprints` for the rule.
+    """
+    waiting = [
+        run for run in runs if changed_script_reason(run.path) not in opaque.get(run.seq, ())
+    ]
+    doubted: list[_KnownRun] = []
+
+    def doubt_where(is_in_doubt: Callable[[_KnownRun], bool]) -> frozenset[int]:
+        """Move the waiting runs that are in doubt to `doubted`. Return their events."""
+        nonlocal waiting
+        found = [run for run in waiting if is_in_doubt(run)]
+        taken = set(found)
+        waiting = [run for run in waiting if run not in taken]
+        doubted.extend(found)
+        return frozenset(run.seq for run in found)
+
+    changes_by_file = _ChangesByFile(changes)
+    changes_of: dict[str, _Between] = {}
+
+    def has_unsettled_change(run: _KnownRun) -> bool:
+        if run.resource not in changes_of:
+            changes_of[run.resource] = _Between(
+                moments[seq] for seq in changes_by_file.reaching(run.resource)
+            )
+        write, at = moments[run.written_at], moments[run.seq]
+        return not write.is_before(at) or changes_of[run.resource].has_one(write, at)
+
+    def has_unsettled_event(
+        events: Collection[int], *, also_inside: bool
+    ) -> Callable[[_KnownRun], bool]:
+        """Return the test for an opaque event among `events` that the log does not settle.
+
+        With `also_inside`, a run is in doubt too when its own event or the event of its
+        write is among them: the analysis of that command took a content as certain that
+        is now in doubt, so the order inside the command says nothing.
+        """
+        between = _Between(moments[seq] for seq in events)
+
+        def is_in_doubt(run: _KnownRun) -> bool:
+            if also_inside and (run.seq in events or run.written_at in events):
+                return True
+            at = moments[run.seq]
+            # An opaque event can change the files that its actor can reach.
+            is_shared = file_namespace(run.resource) == _SHARED_NAMESPACE
+            return between.has_one(
+                moments[run.written_at], at, of_actor=None if is_shared else at.actor_id
+            )
+
+        return is_in_doubt
+
+    events = doubt_where(has_unsettled_change)
+    events |= doubt_where(has_unsettled_event(opaque.keys(), also_inside=False))
+    while events:
+        # An event with a run that is in doubt is an opaque event for the other runs.
+        events = doubt_where(has_unsettled_event(events, also_inside=True))
+    return doubted
+
+
+class _ChangesByFile:
+    """The changes that the walk counted, in a form that gives those that reach one file."""
+
+    def __init__(self, changes: Iterable[_Change]) -> None:
+        # (namespace, file or directory) -> the events that changed it.
+        self._plain: dict[tuple[str, str], list[int]] = defaultdict(list)
+        # (namespace, directory) -> the patterns of which every match is below the
+        # directory, each with its events.
+        self._patterns: dict[tuple[str, str], dict[str, list[int]]] = defaultdict(
+            lambda: defaultdict(list)
+        )
+        for change in changes:
+            for namespace in dict.fromkeys(change.namespaces):
+                if change.is_pattern:
+                    directory = pattern_start(change.changed).rpartition("/")[0]
+                    self._patterns[namespace, directory][change.changed].append(change.seq)
+                else:
+                    self._plain[namespace, change.changed.rstrip("/")].append(change.seq)
+
+    def reaching(self, resource: str) -> list[int]:
+        """Return the `seq` of each event with a change that reaches the file."""
+        namespace, path = file_namespace(resource), file_path(resource)
+        seqs = list(self._plain.get((namespace, path), ()))
+        for directory in _directories_above(path):
+            seqs.extend(self._plain.get((namespace, directory), ()))
+            for pattern, events in self._patterns.get((namespace, directory), {}).items():
+                if change_reaches(pattern, True, path):
+                    seqs.extend(events)
+        return seqs
+
+
+class _Between:
+    """Answers whether one of some events can lie between a write and a run of its content.
+
+    An event lies outside when the log settles that it ended before the write began, or
+    that it began after the run ended (see `_Moment.is_before`). The events of the write
+    and of the run themselves are never counted: the analysis of a command follows the
+    order inside it.
+    """
+
+    def __init__(self, moments: Iterable[_Moment]) -> None:
+        by_actor: dict[str, set[_Moment]] = defaultdict(set)
+        for moment in moments:
+            by_actor[moment.actor_id].add(moment)
+        self._actors = {actor: _EventsOfActor(events) for actor, events in by_actor.items()}
+
+    def has_one(self, write: _Moment, run: _Moment, *, of_actor: str | None = None) -> bool:
+        """True when one of the events can lie between. `of_actor` limits them to one actor."""
+        if of_actor is not None:
+            events = self._actors.get(of_actor)
+            return events is not None and events.has_one_between(of_actor, write, run)
+        return any(
+            events.has_one_between(actor, write, run) for actor, events in self._actors.items()
+        )
+
+
+class _EventsOfActor:
+    """Some events of one actor, in the forms that the question of `_Between` needs."""
+
+    def __init__(self, moments: Iterable[_Moment]) -> None:
+        ordered = sorted(moments, key=lambda moment: moment.seq)
+        starts = [moment.start for moment in ordered]
+        ends = [moment.end for moment in ordered]
+        self._seqs = [moment.seq for moment in ordered]
+        self._spans = list(zip(starts, ends, strict=True))
+        # For each position in the order of `seq`: the latest end of the events up to it,
+        # and the earliest start of the events from it on.
+        self._latest_end = list(accumulate(ends, max))
+        self._earliest_start = list(accumulate(reversed(starts), min))
+        self._earliest_start.reverse()
+        self._starts = sorted(starts)
+        self._ends = sorted(ends)
+
+    def has_one_between(self, actor_id: str, write: _Moment, run: _Moment) -> bool:
+        # The events of the actor after the write and before the run, in the order of `seq`.
+        after_write = bisect_right(self._seqs, write.seq)
+        before_run = bisect_left(self._seqs, run.seq)
+        is_writer = actor_id == write.actor_id
+        is_runner = actor_id == run.actor_id
+        if is_writer and is_runner:
+            return after_write < before_run
+        if is_writer:
+            return after_write < len(self._seqs) and self._earliest_start[after_write] <= run.end
+        if is_runner:
+            return before_run > 0 and self._latest_end[before_run - 1] >= write.start
+        if write.start <= run.end:
+            # Each event that ended before the write began is among the events that began
+            # before the run ended.
+            return bisect_right(self._starts, run.end) > bisect_left(self._ends, write.start)
+        return any(start <= run.end and end >= write.start for start, end in self._spans)
 
 
 class _FileName(Record):
@@ -492,6 +747,8 @@ class _Contents:
         # event, the resource, and whether it is a pattern.
         self._ahead = sorted(recorded, reverse=True)
         self._spaces: dict[str, _Namespace] = {}
+        # Every change that the walk counted so far, for the pass after the walk.
+        self._changes: list[_Change] = []
 
     def advance(self, seq: int) -> None:
         """Move to the event with this `seq`: the recorded changes of earlier events count."""
@@ -501,11 +758,16 @@ class _Contents:
         """Count the changes that the bundle records for the event with this `seq`."""
         self._forget_recorded(lambda recorded_seq: recorded_seq == seq)
 
+    def finish(self) -> list[_Change]:
+        """End the walk. Return every change of the run that the walk counts."""
+        self._forget_recorded(lambda _: True)
+        return self._changes
+
     def _forget_recorded(self, is_due: Callable[[int], bool]) -> None:
         while self._ahead and is_due(self._ahead[-1][0]):
-            _, resource, is_pattern = self._ahead.pop()
+            seq, resource, is_pattern = self._ahead.pop()
             namespaces = (file_namespace(resource), _SHARED_NAMESPACE)
-            self.forget(namespaces, file_path(resource), is_pattern)
+            self.forget(namespaces, file_path(resource), is_pattern, seq)
 
     def known(self, namespaces: Sequence[str]) -> Mapping[str, str]:
         """Return path -> text for the files of these namespaces. No path is in two of them."""
@@ -516,12 +778,13 @@ class _Contents:
         """Return the paths of these namespaces whose file may have changed."""
         return _Doubted(self._filled(namespaces))
 
-    def forget(self, namespaces: Sequence[str], changed: str, is_pattern: bool) -> None:
-        """A write or delete of `changed` ran: the files it reaches have an unknown content.
+    def forget(self, namespaces: Sequence[str], changed: str, is_pattern: bool, seq: int) -> None:
+        """The event `seq` wrote or deleted `changed`: the files it reaches have an unknown content.
 
         `namespaces` are those that the change can reach: the one of its path and the
         shared one, because a directory such as `/` is above every shared file.
         """
+        self._changes.append(_Change(seq, tuple(namespaces), changed, is_pattern))
         for name in namespaces:
             space = self._spaces.get(name)
             if space is not None:
@@ -532,9 +795,14 @@ class _Contents:
         if namespace in self._spaces:
             self._spaces[namespace].opaque_events += 1
 
-    def write(self, resource: str, text: str, *, is_doubted: bool) -> None:
+    def write(self, resource: str, text: str, *, is_doubted: bool, seq: int) -> None:
+        """The event `seq` left the file with this text."""
         space = self._spaces.setdefault(file_namespace(resource), _Namespace())
-        space.write(file_path(resource), text, is_doubted=is_doubted)
+        space.write(file_path(resource), text, is_doubted=is_doubted, seq=seq)
+
+    def written_at(self, resource: str) -> int:
+        """Return the `seq` of the event that gave a known file its content."""
+        return self._spaces[file_namespace(resource)].written_at[file_path(resource)]
 
     def _filled(self, namespaces: Sequence[str]) -> list[_Namespace]:
         spaces = [self._spaces.get(name) for name in namespaces]
@@ -546,6 +814,8 @@ class _Namespace:
 
     def __init__(self) -> None:
         self.texts: dict[str, str] = {}
+        # Path -> the `seq` of the event that wrote the text.
+        self.written_at: dict[str, int] = {}
         # The number of opaque events that could reach the namespace so far.
         self.opaque_events = 0
         # Path -> the value of `opaque_events` up to which the content is not in doubt.
@@ -556,11 +826,12 @@ class _Namespace:
     def is_doubted(self, path: str) -> bool:
         return self._sure_until.get(path, self.opaque_events) < self.opaque_events
 
-    def write(self, path: str, text: str, *, is_doubted: bool) -> None:
+    def write(self, path: str, text: str, *, is_doubted: bool, seq: int) -> None:
         if path not in self.texts:
             for directory in _directories_above(path):
                 self._below.setdefault(directory, set()).add(path)
         self.texts[path] = text
+        self.written_at[path] = seq
         self._sure_until[path] = self.opaque_events - 1 if is_doubted else self.opaque_events
 
     def forget(self, changed: str, is_pattern: bool) -> None:
@@ -575,6 +846,7 @@ class _Namespace:
         for path in candidates:
             if path in self.texts and change_reaches(changed, is_pattern, path):
                 del self.texts[path]
+                del self.written_at[path]
                 del self._sure_until[path]
                 for directory in _directories_above(path):
                     self._below[directory].discard(path)

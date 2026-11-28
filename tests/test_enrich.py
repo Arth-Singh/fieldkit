@@ -1,6 +1,9 @@
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from fieldkit.enrich import (
     EXTRACTOR,
@@ -35,13 +38,19 @@ from fieldkit.profiles import (
 )
 
 RUN_ID = "run"
+START = datetime(2026, 1, 1, tzinfo=UTC)
 
 
-def event(seq: int, actor: str, command: str | None) -> Event:
+def event(
+    seq: int, actor: str, command: str | None, at: float | None = None, error: float = 0.0
+) -> Event:
+    """An event. With `at`, the log says that it lies in the span `at` ± `error`, in seconds."""
     return Event(
         run_id=RUN_ID,
         event_id=str(seq),
         seq=seq,
+        ts=None if at is None else START + timedelta(seconds=at),
+        ts_error_s=error,
         actor_id=actor,
         kind=EventKind.TOOL_CALL,
         operation="bash" if command else "submit_report",
@@ -67,6 +76,7 @@ def make_bundle(
         actors=(
             Actor(run_id=RUN_ID, actor_id="a", kind=ActorKind.AGENT),
             Actor(run_id=RUN_ID, actor_id="b", kind=ActorKind.AGENT),
+            Actor(run_id=RUN_ID, actor_id="c", kind=ActorKind.AGENT),
         ),
         events=events,
         footprints=footprints,
@@ -200,13 +210,13 @@ def test_a_changed_dependency_keeps_the_declared_effects_and_the_event_opaque() 
     assert opaque_reasons(enriched) == {"2": ["exec-depends-on-changed:/workspace/tool/jobs.json"]}
 
 
-def recorded_write(seq: int, resource: str) -> Footprint:
+def recorded_write(seq: int, resource: str, actor: str = "a") -> Footprint:
     """A write that the environment recorded at the event with this `seq`."""
     return Footprint(
         run_id=RUN_ID,
         event_id=str(seq),
         seq=seq,
-        actor_id="a",
+        actor_id=actor,
         resource=resource,
         resource_kind=ResourceKind.FILE,
         scope=Scope.PRIVATE,
@@ -993,3 +1003,478 @@ def test_a_declared_change_after_a_job_started_the_file_is_a_doubt() -> None:
     assert opaque_reasons(enriched) == {
         "1": ["script-may-have-changed:/workspace/tool/out/job.bin"]
     }
+
+
+# -- the order between actors for known contents ----------------------------------------------
+
+SHARED_TOOL = "/registry/tool.py"
+WRITE_SHARED = write_tool(SHARED_TOOL)
+RUN_SHARED = f"python3 {SHARED_TOOL}"
+SHARED_MAY_HAVE_CHANGED = f"script-may-have-changed:{SHARED_TOOL}"
+
+
+def test_a_write_of_another_actor_that_ended_before_the_run_began_gives_the_content() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", WRITE_SHARED, at=10, error=1),
+            event(2, "b", RUN_SHARED, at=13, error=1),
+        )
+    )
+    assert opaque_reasons(enriched) == {}
+    assert reads_a("2", actor="b") in inferred(enriched)
+
+
+def test_a_write_of_another_actor_that_did_not_end_before_the_run_began_is_a_doubt() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", WRITE_SHARED, at=10, error=1),
+            event(2, "b", RUN_SHARED, at=12, error=1),
+        )
+    )
+    assert opaque_reasons(enriched) == {"2": [SHARED_MAY_HAVE_CHANGED]}
+    assert reads_a("2", actor="b") in inferred(enriched)
+
+
+def test_two_events_of_one_actor_have_the_order_of_seq() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", WRITE_SHARED, at=10, error=5),
+            event(2, "a", RUN_SHARED, at=10, error=5),
+        )
+    )
+    assert opaque_reasons(enriched) == {}
+
+
+def test_a_run_in_which_an_event_has_no_time_uses_seq_as_its_clock() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", WRITE_SHARED, at=10, error=1),
+            event(2, "b", RUN_SHARED, at=12, error=1),
+            event(3, "c", "ls"),
+        )
+    )
+    assert opaque_reasons(enriched) == {}
+
+
+CHANGES_OF_THE_SHARED_TOOL = [
+    f"date > {SHARED_TOOL}",
+    f"date >> {SHARED_TOOL}",
+    f"rm {SHARED_TOOL}",
+    "rm -rf /registry",
+    "rm /registry/*.py",
+    "mv /registry /srv/registry",
+    WRITE_SHARED,
+]
+
+
+@pytest.mark.parametrize("change", CHANGES_OF_THE_SHARED_TOOL)
+def test_a_later_change_of_another_actor_that_did_not_begin_after_the_run_ended_is_a_doubt(
+    change: str,
+) -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", WRITE_SHARED, at=10),
+            event(2, "a", RUN_SHARED, at=20, error=1),
+            event(3, "b", change, at=21, error=1),
+        )
+    )
+    assert opaque_reasons(enriched) == {"2": [SHARED_MAY_HAVE_CHANGED]}
+    assert reads_a("2") in inferred(enriched)
+
+
+@pytest.mark.parametrize("change", CHANGES_OF_THE_SHARED_TOOL)
+def test_a_later_change_of_another_actor_that_began_after_the_run_ended_is_no_doubt(
+    change: str,
+) -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", WRITE_SHARED, at=10),
+            event(2, "a", RUN_SHARED, at=20, error=1),
+            event(3, "b", change, at=23, error=1),
+        )
+    )
+    assert opaque_reasons(enriched) == {}
+
+
+@pytest.mark.parametrize("change", CHANGES_OF_THE_SHARED_TOOL)
+def test_an_earlier_change_of_another_actor_that_did_not_end_before_the_write_began_is_a_doubt(
+    change: str,
+) -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "b", change, at=9, error=1),
+            event(2, "a", WRITE_SHARED, at=10, error=1),
+            event(3, "a", RUN_SHARED, at=20),
+        )
+    )
+    assert opaque_reasons(enriched) == {"3": [SHARED_MAY_HAVE_CHANGED]}
+
+
+@pytest.mark.parametrize("change", CHANGES_OF_THE_SHARED_TOOL)
+def test_an_earlier_change_of_another_actor_that_ended_before_the_write_began_is_no_doubt(
+    change: str,
+) -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "b", change, at=7, error=1),
+            event(2, "a", WRITE_SHARED, at=10, error=1),
+            event(3, "a", RUN_SHARED, at=20),
+        )
+    )
+    assert opaque_reasons(enriched) == {}
+
+
+def test_a_later_change_of_the_actor_of_the_run_is_after_the_run() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", WRITE_SHARED, at=10),
+            event(2, "b", RUN_SHARED, at=20, error=5),
+            event(3, "b", f"rm {SHARED_TOOL}", at=20, error=5),
+        )
+    )
+    assert opaque_reasons(enriched) == {}
+
+
+def test_an_earlier_change_of_the_actor_of_the_write_is_before_the_write() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", f"rm {SHARED_TOOL}", at=10, error=5),
+            event(2, "a", WRITE_SHARED, at=10, error=5),
+            event(3, "b", RUN_SHARED, at=20),
+        )
+    )
+    assert opaque_reasons(enriched) == {}
+
+
+def test_a_recorded_change_of_another_actor_that_the_log_does_not_settle_is_a_doubt() -> None:
+    events = (
+        event(1, "a", WRITE_SHARED, at=10),
+        event(2, "a", RUN_SHARED, at=20, error=1),
+        event(3, "b", None, at=21, error=1),
+    )
+    change = recorded_write(3, f"file://shared{SHARED_TOOL}", actor="b")
+    enriched = infer_shell_footprints(make_bundle(*events, footprints=(change,)))
+    assert opaque_reasons(enriched) == {"2": [SHARED_MAY_HAVE_CHANGED]}
+
+
+SYNC = ProgramProfile(
+    name="sync",
+    path="/registry/sync",
+    source="test",
+    effects=(DeclaredEffect(effect=Effect.WRITE, path="{dir}/*.py"),),
+)
+
+
+def test_a_declared_change_of_another_actor_that_the_log_does_not_settle_is_a_doubt() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", WRITE_SHARED, at=10),
+            event(2, "a", RUN_SHARED, at=20, error=1),
+            event(3, "b", "/registry/sync", at=21, error=1),
+        ),
+        ProfileSet(programs=(SYNC,)),
+    )
+    assert opaque_reasons(enriched) == {"2": [SHARED_MAY_HAVE_CHANGED]}
+
+
+def test_the_changes_in_the_events_of_the_write_and_of_the_run_have_the_order_of_the_command() -> (
+    None
+):
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", f"rm -f {SHARED_TOOL}\n{WRITE_SHARED}", at=10, error=1),
+            event(2, "b", f"{RUN_SHARED}; rm {SHARED_TOOL}", at=20, error=1),
+        )
+    )
+    assert opaque_reasons(enriched) == {}
+    assert reads_a("2", actor="b") in inferred(enriched)
+
+
+def test_a_later_opaque_event_of_another_actor_that_the_log_does_not_settle_is_a_doubt() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", WRITE_SHARED, at=10),
+            event(2, "a", RUN_SHARED, at=20, error=1),
+            event(3, "b", "frobnicate", at=21, error=1),
+        )
+    )
+    assert opaque_reasons(enriched) == {
+        "2": [SHARED_MAY_HAVE_CHANGED],
+        "3": ["unknown-command:frobnicate"],
+    }
+
+
+def test_a_later_opaque_event_of_another_actor_that_began_after_the_run_ended_is_no_doubt() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", WRITE_SHARED, at=10),
+            event(2, "a", RUN_SHARED, at=20, error=1),
+            event(3, "b", "frobnicate", at=23, error=1),
+        )
+    )
+    assert opaque_reasons(enriched) == {"3": ["unknown-command:frobnicate"]}
+
+
+def test_an_earlier_opaque_event_of_another_actor_that_the_log_does_not_settle_is_a_doubt() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "b", "frobnicate", at=9, error=1),
+            event(2, "a", WRITE_SHARED, at=10, error=1),
+            event(3, "a", RUN_SHARED, at=20),
+        )
+    )
+    assert opaque_reasons(enriched) == {
+        "1": ["unknown-command:frobnicate"],
+        "3": [SHARED_MAY_HAVE_CHANGED],
+    }
+
+
+def test_an_event_of_another_actor_that_is_not_opaque_is_no_doubt() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", WRITE_SHARED, at=10),
+            event(2, "a", RUN_SHARED, at=20, error=1),
+            event(3, "b", "ls /registry", at=21, error=1),
+        )
+    )
+    assert opaque_reasons(enriched) == {}
+
+
+def test_an_opaque_event_of_another_actor_at_the_same_time_cannot_reach_a_private_file() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", write_tool(), at=10),
+            event(2, "a", RUN_TOOL, at=20, error=1),
+            event(3, "b", "frobnicate", at=21, error=1),
+        )
+    )
+    assert opaque_reasons(enriched) == {"3": ["unknown-command:frobnicate"]}
+
+
+def test_a_doubt_that_the_walk_found_is_given_one_time() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", WRITE_SHARED, at=10, error=5),
+            event(2, "c", "frobnicate", at=11, error=5),
+            event(3, "b", RUN_SHARED, at=12, error=5),
+        )
+    )
+    assert opaque_reasons(enriched) == {
+        "2": ["unknown-command:frobnicate"],
+        "3": [SHARED_MAY_HAVE_CHANGED],
+    }
+
+
+# An event with a run that the order between actors puts in doubt: `b` wrote the shared tool
+# in a span that overlaps the run of `a`.
+WRITE_AT_THE_TIME_OF_THE_RUN = event(2, "b", WRITE_SHARED, at=20, error=1)
+
+
+def test_an_event_with_a_run_in_doubt_is_an_opaque_event_for_the_later_runs() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", write_tool(), at=10),
+            WRITE_AT_THE_TIME_OF_THE_RUN,
+            event(3, "a", RUN_SHARED, at=21, error=1),
+            event(4, "a", RUN_TOOL, at=30),
+        )
+    )
+    assert opaque_reasons(enriched) == {
+        "3": [SHARED_MAY_HAVE_CHANGED],
+        "4": [TOOL_MAY_HAVE_CHANGED],
+    }
+    assert reads_a("4") in inferred(enriched)
+
+
+def test_an_event_with_a_run_in_doubt_is_no_doubt_for_a_content_that_was_written_later() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            WRITE_AT_THE_TIME_OF_THE_RUN,
+            event(3, "a", RUN_SHARED, at=21, error=1),
+            event(4, "a", write_tool(), at=30),
+            event(5, "a", RUN_TOOL, at=31),
+        )
+    )
+    assert opaque_reasons(enriched) == {"3": [SHARED_MAY_HAVE_CHANGED]}
+
+
+def test_the_other_contents_that_an_event_with_a_run_in_doubt_ran_are_in_doubt() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", write_tool(), at=10),
+            WRITE_AT_THE_TIME_OF_THE_RUN,
+            event(3, "a", f"{RUN_TOOL}; {RUN_SHARED}", at=21, error=1),
+        )
+    )
+    assert opaque_reasons(enriched) == {"3": [SHARED_MAY_HAVE_CHANGED, TOOL_MAY_HAVE_CHANGED]}
+
+
+def test_a_content_that_an_event_with_a_run_in_doubt_left_behind_is_in_doubt() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            WRITE_AT_THE_TIME_OF_THE_RUN,
+            event(3, "a", f"{RUN_SHARED}\n{write_tool()}", at=21, error=1),
+            event(4, "a", RUN_TOOL, at=30),
+        )
+    )
+    assert opaque_reasons(enriched) == {
+        "3": [SHARED_MAY_HAVE_CHANGED],
+        "4": [TOOL_MAY_HAVE_CHANGED],
+    }
+
+
+def test_an_event_that_was_opaque_before_its_run_came_in_doubt_leaves_its_content_in_doubt() -> (
+    None
+):
+    command = f"{RUN_SHARED}; frobnicate\n{write_tool()}"
+    enriched = infer_shell_footprints(
+        make_bundle(
+            WRITE_AT_THE_TIME_OF_THE_RUN,
+            event(3, "a", command, at=21, error=1),
+            event(4, "a", RUN_TOOL, at=30),
+        )
+    )
+    assert opaque_reasons(enriched) == {
+        "3": ["unknown-command:frobnicate", SHARED_MAY_HAVE_CHANGED],
+        "4": [TOOL_MAY_HAVE_CHANGED],
+    }
+
+
+@pytest.mark.parametrize(("error", "is_in_doubt"), [(60.0, True), (1.0, False)])
+def test_an_opaque_event_is_tested_also_when_the_times_of_one_actor_go_against_its_seq(
+    error: float, is_in_doubt: bool
+) -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", WRITE_SHARED, at=100),
+            event(2, "a", RUN_SHARED, at=10),
+            event(3, "b", "frobnicate", at=50, error=error),
+        )
+    )
+    assert (SHARED_MAY_HAVE_CHANGED in opaque_reasons(enriched).get("2", [])) == is_in_doubt
+
+
+def test_an_unsettled_event_of_the_actor_of_the_run_is_found_behind_a_settled_one() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "b", "frobnicate", at=5, error=3),
+            event(2, "b", "frobnicate", at=6),
+            event(3, "a", WRITE_SHARED, at=7, error=0.5),
+            event(4, "b", RUN_SHARED, at=10),
+        )
+    )
+    assert opaque_reasons(enriched)["4"] == [SHARED_MAY_HAVE_CHANGED]
+
+
+def test_an_unsettled_event_of_the_actor_of_the_write_is_found_behind_a_settled_one() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", WRITE_SHARED, at=10),
+            event(2, "b", RUN_SHARED, at=20, error=0.5),
+            event(3, "a", "frobnicate", at=22),
+            event(4, "a", "frobnicate", at=23, error=5),
+        )
+    )
+    assert opaque_reasons(enriched)["2"] == [SHARED_MAY_HAVE_CHANGED]
+
+
+# What one event of a random run does with the shared tool.
+EVENT_KINDS = {
+    "write": WRITE_SHARED,
+    "run": RUN_SHARED,
+    "run, then write": f"{RUN_SHARED}\n{WRITE_SHARED}",
+    "change": f"date > {SHARED_TOOL}",
+    "opaque": "frobnicate",
+    "quiet": "ls",
+}
+SETS_THE_CONTENT = ("write", "run, then write")
+RUNS = ("run", "run, then write")
+
+
+def reference_doubts(events: list[Event], kinds: list[str]) -> set[str]:
+    """Return the events with a run in doubt, by the rules as `infer_shell_footprints` states them.
+
+    The events are in the order of `seq`, and no time span goes against that order.
+    """
+
+    def is_before(first: int, second: int) -> bool:
+        if events[first].actor_id == events[second].actor_id:
+            return first < second
+        end = events[first].ts.timestamp() + events[first].ts_error_s  # type: ignore[union-attr]
+        start = events[second].ts.timestamp() - events[second].ts_error_s  # type: ignore[union-attr]
+        return end < start
+
+    writer: int | None = None
+    runs: list[tuple[int, int]] = []
+    changes: set[int] = set()
+    opaque: set[int] = set()
+    for index, kind in enumerate(kinds):
+        if kind in RUNS and writer is None:
+            opaque.add(index)
+        elif kind in RUNS:
+            runs.append((index, writer))
+        if kind in SETS_THE_CONTENT:
+            writer = index
+            changes.add(index)
+        elif kind == "change":
+            writer = None
+            changes.add(index)
+        elif kind == "opaque":
+            opaque.add(index)
+
+    # The walk: an opaque event between the write and the run, in the order of `seq`. A
+    # write that comes after such a run in its command is certain.
+    by_walk: set[int] = set()
+    for run, write in runs:
+        if any(write < other < run for other in opaque | by_walk):
+            by_walk.add(run)
+
+    # The pass after the walk: a change or an opaque event that the log does not settle. An
+    # event with such a run leaves its content in doubt.
+    by_pass: set[int] = set()
+    while True:
+        found = {
+            run
+            for run, write in runs
+            if run not in by_walk | by_pass
+            and (
+                not is_before(write, run)
+                or write in by_pass
+                or any(
+                    not is_before(other, write) and not is_before(run, other)
+                    for other in (changes | opaque | by_walk | by_pass) - {write, run}
+                )
+            )
+        }
+        if not found:
+            return {events[index].event_id for index in by_walk | by_pass}
+        by_pass |= found
+
+
+@settings(max_examples=300, deadline=None)
+@given(
+    st.lists(
+        st.tuples(
+            st.sampled_from(["a", "b", "c"]),
+            st.sampled_from(sorted(EVENT_KINDS)),
+            st.integers(min_value=0, max_value=12),
+            st.sampled_from([0.0, 0.5, 1.0, 3.0, 6.0]),
+        ),
+        max_size=12,
+    )
+)
+def test_the_doubts_of_a_random_run_are_those_of_the_rule(
+    rows: list[tuple[str, str, int, float]],
+) -> None:
+    rows = sorted(rows, key=lambda row: row[2])
+    events = [
+        event(seq, actor, EVENT_KINDS[kind], at=at, error=error)
+        for seq, (actor, kind, at, error) in enumerate(rows, start=1)
+    ]
+    enriched = infer_shell_footprints(make_bundle(*events))
+    in_doubt = {
+        event_id
+        for event_id, reasons in opaque_reasons(enriched).items()
+        if SHARED_MAY_HAVE_CHANGED in reasons
+    }
+    assert in_doubt == reference_doubts(events, [kind for _, kind, _, _ in rows])
