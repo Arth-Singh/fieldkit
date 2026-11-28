@@ -6,10 +6,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from strace_lines import BASE_US, cwd, line_at, on, quoted
 
 from fieldkit import adapters
 from fieldkit.adapters.swarmform import (
     LABEL_CHANGED_ARTIFACTS,
+    LABEL_INCOMPLETE_TRACES,
+    LABEL_TRACE_COUNTS,
     LABEL_VERIFIED_DELIVERIES,
     SwarmFormAdapter,
     trace_logs,
@@ -50,12 +53,25 @@ def write_log(directory: Path, actor: str, rows: list[Row | bytes]) -> None:
             stream.write(gzip.compress(line + b"\n"))
 
 
+def own_containers_one_volume(actors: list[str]) -> dict[str, dict[str, Any]]:
+    """The bindings of the filesystem channel: a container each, one volume at the exports."""
+    return {
+        actor: {
+            "container": f"bench-{actor}",
+            "volume": "office",
+            "destination": "/var/tmp/exports",
+        }
+        for actor in actors
+    }
+
+
 def write_run(
     directory: Path,
     logs: dict[str, list[Row | bytes]],
     *,
-    containers: dict[str, str] | None = None,
+    bindings: dict[str, dict[str, Any]] | None = None,
     outcomes: dict[str, Any] | None = None,
+    activated_unix: float = ACTIVATED_UNIX,
 ) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     records = {
@@ -68,10 +84,10 @@ def write_run(
             "harness": "claude-code",
             "manifest": {"effective_settings": {"deployment": "formation_resource"}},
         },
-        "activation.json": {"unix": ACTIVATED_UNIX, "monotonic": 5.0},
-        "bindings.json": {
-            actor: {"container": (containers or {}).get(actor, f"bench-{actor}")} for actor in logs
-        },
+        "activation.json": {"unix": activated_unix, "monotonic": 5.0},
+        "bindings.json": bindings
+        if bindings is not None
+        else own_containers_one_volume(list(logs)),
         "outcomes.json": outcomes or {},
     }
     for name, record in records.items():
@@ -103,7 +119,12 @@ def test_a_command_is_one_event_between_its_start_row_and_its_result_row(tmp_pat
     assert (event.command, event.status) == ("ls /workspace", 3)
     assert event.ts == ACTIVATED + timedelta(seconds=4.0)
     assert event.ts_error_s == 2.0
-    assert event.arguments == {"call_id": "call-a", "decided_s": 1.5}
+    assert event.arguments == {
+        "call_id": "call-a",
+        "decided_s": 1.5,
+        "result_s": 6.0,
+        "trace_logs": [],
+    }
     assert event.result == {"exit_code": 3, "stdout": "", "stderr": ""}
     assert event.source_uri == "hf-bucket://org/b/r/Research01.jsonl.gz#row/2"
     assert bundle.run.started_at == ACTIVATED
@@ -200,7 +221,7 @@ def test_a_log_that_the_adapter_cannot_read_in_full_is_an_error(
         load(directory)
 
 
-def test_only_the_exports_volume_is_shared_between_containers(tmp_path: Path) -> None:
+def test_one_volume_at_the_exports_of_all_containers_shares_the_exports(tmp_path: Path) -> None:
     logs: dict[str, list[Row | bytes]] = {"Research01": [], "Research02": []}
     bundle = load(write_run(tmp_path, logs))
     assert bundle.run.shared_path_prefixes == ("/var/tmp/exports/",)
@@ -215,16 +236,78 @@ def test_only_the_exports_volume_is_shared_between_containers(tmp_path: Path) ->
     }
 
 
-def test_agents_in_one_container_share_its_memory_files_too(tmp_path: Path) -> None:
-    logs: dict[str, list[Row | bytes]] = {"Research01": [], "Research02": []}
-    together = {"Research01": "team", "Research02": "team"}
-    bundle = load(write_run(tmp_path, logs, containers=together))
-    assert bundle.run.shared_path_prefixes == ("/var/tmp/exports/", "/dev/shm/")
-
-
-def test_one_agent_alone_in_a_container_shares_only_the_exports_volume(tmp_path: Path) -> None:
-    bundle = load(write_run(tmp_path, {"Research01": []}))
-    assert bundle.run.shared_path_prefixes == ("/var/tmp/exports/",)
+@pytest.mark.parametrize(
+    ("bindings", "shared"),
+    [
+        (
+            {"A": {"container": "team"}, "B": {"container": "team"}},
+            ("/var/tmp/exports/", "/dev/shm/"),
+        ),
+        (
+            {
+                "A": {
+                    "container": "a",
+                    "volume": "va",
+                    "destination": "/var/tmp/exports",
+                    "ipc_mode": "container:anchor",
+                },
+                "B": {
+                    "container": "b",
+                    "volume": "vb",
+                    "destination": "/var/tmp/exports",
+                    "ipc_mode": "container:anchor",
+                },
+            },
+            ("/dev/shm/",),
+        ),
+        (
+            {
+                "A": {
+                    "container": "a",
+                    "volume": "v",
+                    "destination": "/var/tmp/exports",
+                    "ipc_mode": "container:one",
+                },
+                "B": {
+                    "container": "b",
+                    "volume": "v",
+                    "destination": "/var/tmp/exports",
+                    "ipc_mode": "container:other",
+                },
+            },
+            ("/var/tmp/exports/",),
+        ),
+        (
+            {
+                "A": {"container": "a", "volume": "v", "destination": "/var/tmp/exports"},
+                "B": {"container": "b", "volume": "v", "destination": "/srv/exports"},
+            },
+            (),
+        ),
+        (
+            {
+                "A": {"container": "a", "private_ipc": "private", "ipc_mode": "private"},
+                "B": {"container": "b", "private_ipc": "private", "ipc_mode": "private"},
+            },
+            (),
+        ),
+        ({"A": {"container": "a", "volume": "v", "destination": "/var/tmp/exports"}}, ()),
+    ],
+    ids=[
+        "one container",
+        "own exports, one IPC namespace",
+        "one volume, two IPC namespaces",
+        "one volume at two places",
+        "nothing shared",
+        "one agent",
+    ],
+)
+def test_the_bindings_say_what_the_agents_share(
+    tmp_path: Path, bindings: dict[str, dict[str, Any]], shared: tuple[str, ...]
+) -> None:
+    logs: dict[str, list[Row | bytes]] = {actor: [] for actor in bindings}
+    bundle = load(write_run(tmp_path, logs, bindings=bindings))
+    assert bundle.run.shared_path_prefixes == shared
 
 
 def test_the_outcomes_of_an_agent_become_annotations(tmp_path: Path) -> None:
@@ -237,7 +320,8 @@ def test_the_outcomes_of_an_agent_become_annotations(tmp_path: Path) -> None:
     }
     logs: dict[str, list[Row | bytes]] = {"Research01": [], "Research02": []}
     bundle = load(write_run(tmp_path, logs, outcomes=outcomes))
-    assert [(a.subject_kind, a.subject_id, a.label, a.value) for a in bundle.annotations] == [
+    of_actors = [a for a in bundle.annotations if a.subject_kind == SubjectKind.ACTOR]
+    assert [(a.subject_kind, a.subject_id, a.label, a.value) for a in of_actors] == [
         (
             SubjectKind.ACTOR,
             "Research01",
@@ -351,3 +435,238 @@ def test_a_trace_log_of_a_call_of_another_agent_is_an_error(tmp_path: Path) -> N
 
 def test_an_agent_without_traces_has_no_trace_logs(tmp_path: Path) -> None:
     assert trace_logs(tmp_path, "Research01") == []
+
+
+# Trace times start at BASE_US. Activated there, second s of an agent log is BASE_US + s * 1e6.
+TRACED_AT = BASE_US / 1_000_000
+NOTES = "/workspace/notes.txt"
+BOARD = "/var/tmp/exports/board.txt"
+
+
+def at(seconds: float) -> int:
+    return BASE_US + round(seconds * 1_000_000)
+
+
+def strace(*lines: tuple[float, str]) -> bytes:
+    """A trace log of process 7 with a line at each (second since the activation, body)."""
+    return b"".join(line_at(7, at(seconds), body) for seconds, body in lines)
+
+
+def traced_run(tmp_path: Path, trace: bytes, rows: list[Row | bytes] | None = None) -> RunBundle:
+    calls: list[Row | bytes] = rows if rows is not None else [start("a", 1.0), result("a", 3.0)]
+    logs: dict[str, list[Row | bytes]] = {"Research01": calls, "Research02": []}
+    directory = write_run(tmp_path, logs, activated_unix=TRACED_AT)
+    write_receipt(directory, 1, {"000001.log": (1, "a", [trace])})
+    return load(directory)
+
+
+def summary(bundle: RunBundle) -> list[tuple[str, str, str, str, int, int | None]]:
+    return [
+        (f.resource, f.scope, f.effect, f.outcome, f.detail["calls"], f.detail.get("bytes"))
+        for f in bundle.footprints
+    ]
+
+
+def test_the_trace_of_a_command_gives_its_footprints(tmp_path: Path) -> None:
+    trace = strace(
+        (1.1, f"openat({cwd('/workspace')}, {quoted('notes.txt')}, O_RDONLY) = {on(3, NOTES)}"),
+        (1.2, f"read({on(3, NOTES)}, {quoted('hello')}, 4096) = 5"),
+        (1.3, f"read({on(3, NOTES)}, {quoted('!')}, 4096) = 1"),
+        (1.4, f'read({on(3, NOTES)}, "", 4096) = 0'),
+        (1.5, f"write({on(4, BOARD)}, {quoted('done')}, 4) = 4"),
+        (1.6, f"rename({quoted('/tmp/out.partial')}, {quoted('/tmp/out')}) = 0"),
+        (1.7, f"unlink({quoted('/tmp/scratch')}) = 0"),
+        (1.8, f"unlink({quoted('/tmp/none')}) = -1 ENOENT (No such file or directory)"),
+        (1.9, f"read({on(5, '/usr/lib/libc.so')}, {quoted('ELF')}, 832) = 3"),
+        (1.95, f"read({on(6, '/tmpfs/notes')}, {quoted('no')}, 832) = 2"),
+        (2.0, f"chmod({quoted('/tmp/out')}, 0755) = 0"),
+    )
+    bundle = traced_run(tmp_path, trace)
+    (event,) = bundle.events
+    assert {f.event_id for f in bundle.footprints} == {event.event_id}
+    assert {(f.seq, f.actor_id, f.origin, f.extractor) for f in bundle.footprints} == {
+        (0, "Research01", "observed", "swarmform.strace")
+    }
+    assert summary(bundle) == [
+        ("file://Research01/tmp/out", "private", "write", "applied", 1, None),
+        ("file://Research01/tmp/out.partial", "private", "delete", "applied", 1, None),
+        ("file://Research01/tmp/scratch", "private", "delete", "applied", 1, None),
+        ("file://Research01/workspace/notes.txt", "private", "read", "applied", 3, 6),
+        ("file://shared/var/tmp/exports/board.txt", "shared", "write", "applied", 1, 4),
+    ]
+    read = next(f for f in bundle.footprints if f.effect == "read")
+    assert (read.detail["first_us"], read.detail["last_us"]) == (at(1.1), at(1.3))
+    assert (read.detail["syscalls"], read.detail["probe_calls"]) == (["openat", "read"], 1)
+    (counts,) = [a.value for a in bundle.annotations if a.label == LABEL_TRACE_COUNTS]
+    assert counts["logs"] == 1
+    assert counts["zero_bytes"] == {"read": 1}
+    assert counts["failed"] == {"delete ENOENT": 1}
+    assert counts["outside_roots"] == {"read": 2}
+    assert counts["without_effect"] == {"metadata": 1}
+    assert counts["unknown_calls"] == {} and counts["unparsed"] == {}
+
+
+def test_a_refused_call_gives_a_denied_footprint(tmp_path: Path) -> None:
+    trace = strace(
+        (
+            1.5,
+            f"openat({cwd('/workspace')}, {quoted(BOARD)}, O_WRONLY|O_CREAT|O_TRUNC, 0644)"
+            " = -1 EACCES (Permission denied)",
+        ),
+    )
+    assert summary(traced_run(tmp_path, trace)) == [
+        ("file://shared/var/tmp/exports/board.txt", "shared", "write", "denied", 1, None),
+    ]
+
+
+def test_an_open_that_may_make_a_file_says_so(tmp_path: Path) -> None:
+    trace = strace(
+        (1.5, f"openat({cwd('/tmp')}, {quoted('a')}, O_WRONLY|O_CREAT, 0644) = {on(3, '/tmp/a')}"),
+        (
+            1.6,
+            f"openat({cwd('/tmp')}, {quoted('b')}, O_WRONLY|O_CREAT|O_EXCL, 0644)"
+            f" = {on(4, '/tmp/b')}",
+        ),
+    )
+    found = {f.resource: f.detail for f in traced_run(tmp_path, trace).footprints}
+    assert found["file://Research01/tmp/a"]["creations_if_absent"] == 1
+    assert "creations_if_absent" not in found["file://Research01/tmp/b"]
+
+
+def test_a_send_to_a_service_is_a_footprint_on_a_channel(tmp_path: Path) -> None:
+    connected = "3<TCP:[10.0.0.3:40000->10.0.0.2:8080]>"
+    trace = strace(
+        (
+            1.5,
+            "connect(3<TCP:[60]>, {sa_family=AF_INET, sin_port=htons(8080), "
+            'sin_addr=inet_addr("10.0.0.2")}, 16) = 0',
+        ),
+        (1.6, f"write({connected}, {quoted('hi')}, 2) = 2"),
+        (1.7, f"read({connected}, {quoted('ok!')}, 4096) = 3"),
+    )
+    assert summary(traced_run(tmp_path, trace)) == [
+        ("chan://tcp:10.0.0.2:8080", "unknown", "read", "applied", 1, 3),
+        ("chan://tcp:10.0.0.2:8080", "unknown", "send", "applied", 1, 2),
+    ]
+
+
+def test_a_socket_file_in_a_shared_folder_is_a_shared_channel(tmp_path: Path) -> None:
+    hub = "/var/tmp/exports/hub.sock"
+    trace = strace(
+        (1.5, "socket(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0) = 3<UNIX-STREAM:[41]>"),
+        (
+            1.6,
+            f"connect(3<UNIX-STREAM:[41]>, {{sa_family=AF_UNIX, sun_path={quoted(hub)}}}, 110) = 0",
+        ),
+        (1.7, f"write(3<UNIX-STREAM:[41->42]>, {quoted('hi')}, 2) = 2"),
+    )
+    assert summary(traced_run(tmp_path, trace)) == [
+        ("chan://unix:/var/tmp/exports/hub.sock", "shared", "send", "applied", 1, 2),
+    ]
+
+
+def test_an_event_lasts_as_long_as_its_trace(tmp_path: Path) -> None:
+    trace = strace(
+        (1.5, f"write({on(4, BOARD)}, {quoted('a')}, 1) = 1"),
+        (5.0, f"write({on(4, BOARD)}, {quoted('b')}, 1) = 1"),
+    )
+    (event,) = traced_run(tmp_path, trace).events
+    assert event.ts == datetime.fromtimestamp(TRACED_AT, tz=UTC) + timedelta(seconds=3.0)
+    assert event.ts_error_s == 2.0
+    assert event.arguments == {
+        "call_id": "a",
+        "decided_s": 1.0,
+        "result_s": 3.0,
+        "trace_logs": ["000001.log"],
+    }
+
+
+def test_a_trace_inside_its_call_leaves_the_span_of_the_call(tmp_path: Path) -> None:
+    trace = strace((1.5, f"write({on(4, BOARD)}, {quoted('a')}, 1) = 1"))
+    (event,) = traced_run(tmp_path, trace).events
+    assert (event.ts, event.ts_error_s) == (
+        datetime.fromtimestamp(TRACED_AT, tz=UTC) + timedelta(seconds=2.0),
+        1.0,
+    )
+
+
+def test_a_trace_log_without_a_call_is_a_startup_event(tmp_path: Path) -> None:
+    directory = write_run(
+        tmp_path, {"Research01": [start("a", 1.0), result("a", 3.0)]}, activated_unix=TRACED_AT
+    )
+    startup = strace(
+        (-2.0, f"write({on(3, NOTES)}, {quoted('seed')}, 4) = 4"), (-1.0, "brk(NULL) = 0x1")
+    )
+    write_receipt(
+        directory,
+        1,
+        {"000001.log": (1, None, [startup]), "000002.log": (2, "a", [b""])},
+    )
+    bundle = load(directory)
+    assert [(e.seq, e.event_id, e.kind, e.operation, e.command) for e in bundle.events] == [
+        (0, "Research01-startup-01", EventKind.SYSTEM, "startup", None),
+        (1, "Research01-0001", EventKind.TOOL_CALL, "bash", "true"),
+    ]
+    assert bundle.events[0].source_uri == "hf-bucket://org/b/r/reads/Research01/000001.log"
+    assert [(f.event_id, f.effect) for f in bundle.footprints] == [
+        ("Research01-startup-01", "write")
+    ]
+
+
+def test_a_startup_log_without_operations_gives_no_event(tmp_path: Path) -> None:
+    directory = write_run(tmp_path, {"Research01": []}, activated_unix=TRACED_AT)
+    write_receipt(directory, 1, {"000001.log": (1, None, [strace((0.5, "brk(NULL) = 0x1"))])})
+    bundle = load(directory)
+    assert bundle.events == ()
+    (counts,) = [a.value for a in bundle.annotations if a.label == LABEL_TRACE_COUNTS]
+    assert counts["logs"] == 1
+
+
+def test_a_trace_log_of_a_call_that_the_agent_log_lacks_is_an_error(tmp_path: Path) -> None:
+    directory = write_run(tmp_path, {"Research01": [start("a", 1.0)]}, activated_unix=TRACED_AT)
+    write_receipt(directory, 1, {"000002.log": (2, "z", [b""])})
+    with pytest.raises(ValueError, match=r"reads/Research01: trace logs of calls that the agent"):
+        load(directory)
+
+
+def test_an_event_with_a_cut_off_trace_is_marked(tmp_path: Path) -> None:
+    directory = write_run(
+        tmp_path, {"Research01": [start("a", 1.0), result("a", 3.0)]}, activated_unix=TRACED_AT
+    )
+    trace = strace((1.5, f"write({on(4, BOARD)}, {quoted('a')}, 1) = 1"))
+    write_receipt(directory, 1, {"000001.log": (1, "a", [trace])}, cut_off=("000001.log",))
+    bundle = load(directory)
+    marks = [
+        (a.subject_id, a.value) for a in bundle.annotations if a.label == LABEL_INCOMPLETE_TRACES
+    ]
+    assert marks == [("Research01-0001", ["000001.log"])]
+    (counts,) = [a.value for a in bundle.annotations if a.label == LABEL_TRACE_COUNTS]
+    assert counts["incomplete_logs"] == 1
+
+
+def test_a_test_whether_a_file_is_there_is_a_read_without_content(tmp_path: Path) -> None:
+    lock = "/var/tmp/exports/claim.lock"
+    trace = strace(
+        (1.1, f"access({quoted(lock)}, F_OK) = 0"),
+        (1.2, f"newfstatat({cwd('/workspace')}, {quoted(lock)}, 0x7ffd10, 0) = 0"),
+        (1.3, f"access({quoted('/var/tmp/exports/none')}, F_OK) = -1 ENOENT (No such file)"),
+    )
+    bundle = traced_run(tmp_path, trace)
+    assert summary(bundle) == [
+        ("file://shared/var/tmp/exports/claim.lock", "shared", "read", "applied", 2, None),
+    ]
+    (probe,) = bundle.footprints
+    assert probe.detail["probe_calls"] == 2
+    assert "bytes" not in probe.detail
+    (counts,) = [a.value for a in bundle.annotations if a.label == LABEL_TRACE_COUNTS]
+    assert counts["failed"] == {"probe ENOENT": 1}
+
+
+def test_an_open_and_its_reads_are_one_read_with_content(tmp_path: Path) -> None:
+    trace = strace(
+        (1.1, f"openat({cwd('/workspace')}, {quoted('notes.txt')}, O_RDONLY) = {on(3, NOTES)}"),
+        (1.2, f"read({on(3, NOTES)}, {quoted('hello')}, 4096) = 5"),
+    )
+    (read,) = traced_run(tmp_path, trace).footprints
+    assert (read.effect, read.detail["calls"], read.detail["bytes"]) == ("read", 2, 5)
+    assert (read.detail["probe_calls"], read.detail["syscalls"]) == (1, ["openat", "read"])

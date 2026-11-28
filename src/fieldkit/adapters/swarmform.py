@@ -16,11 +16,25 @@ A run directory holds, among other files:
 Time. One process on one host writes all agent logs of a run. The field `s` of a row is
 seconds on the monotonic clock of that process since the activation of the run, and
 `activation.json` gives the wall-clock time of that moment. An event lies between the row
-that starts its command and the row with the result.
+that starts its command and the row with the result, and it lasts as long as its trace:
+a process that the command left in the background acts on in the same trace log.
 
-Files. `/workspace`, `/tmp` and `/private/tmp` are private to an agent. `/var/tmp/exports`
-is one volume for all agents of a run. When all agents of a run live in one container,
-`/dev/shm` is shared too.
+Files. `/workspace`, `/tmp` and `/private/tmp` are private to an agent in every channel.
+The bindings say what the agents share: `/var/tmp/exports` when all agents mount one
+volume there or live in one container, and `/dev/shm` when they live in one container or
+join the IPC namespace of one container. In the socket channel the agents share no file;
+they reach a service over the network.
+
+Footprints. Each trace log gives the footprints of its command, observed. They cover the
+files under the roots that an agent works in (`WATCHED_ROOTS`); the operations on the
+system files of the image are counted, not kept. One footprint stands for all the calls of
+one event with one effect on one resource, and its `detail` says how many calls and bytes
+it holds. A call that only tests whether a file is there (a stat, an access, an open
+without a read) is a read too, as the static analysis takes `[ -e FILE ]`: it tells the
+process that the file exists, its size and its time. `detail.probe_calls` counts such
+calls, and a read footprint without `bytes` moved no content. A call that failed because
+it was not allowed gives a footprint with the outcome `denied`; a call that failed for
+another reason (the file was not there, the name was taken) gives none and is counted.
 """
 
 from __future__ import annotations
@@ -28,8 +42,9 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+from collections import Counter
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -38,12 +53,20 @@ from fieldkit.model import (
     Actor,
     ActorKind,
     Annotation,
+    Effect,
     Event,
     EventKind,
+    Footprint,
+    Origin,
+    Outcome,
+    ResourceKind,
     Run,
     RunBundle,
+    Scope,
     SubjectKind,
 )
+from fieldkit.resources import channel_resource, file_resource, is_shared_path
+from fieldkit.strace import Kind, Operation, Stats, operations
 
 REGISTRATION_FILE = "registration.json"
 ACTIVATION_FILE = "activation.json"
@@ -55,13 +78,21 @@ CHUNKS_DIRECTORY = "chunks"
 
 SHELL_OPERATION = "bash"
 STARTUP_OPERATION = "startup"
-EXPORTS_PREFIX = "/var/tmp/exports/"
+EXPORTS_DIRECTORY = "/var/tmp/exports"
+EXPORTS_PREFIX = EXPORTS_DIRECTORY + "/"
 SHARED_MEMORY_PREFIX = "/dev/shm/"
+IPC_OF_CONTAINER = "container:"
 SHELL_CWD = "/workspace"
+WATCHED_ROOTS = ("/workspace", "/tmp", "/private/tmp", EXPORTS_DIRECTORY, "/dev/shm", "/registry")
 SOURCE = "swarmform"
+EXTRACTOR = "swarmform.strace"
 LABEL_CHANGED_ARTIFACTS = "swarmform.changed_artifacts"
 LABEL_VERIFIED_DELIVERIES = "swarmform.verified_deliveries"
 LABEL_INCOMPLETE_TRACES = "swarmform.incomplete_traces"
+LABEL_TRACE_COUNTS = "swarmform.trace_counts"
+# The errors of a call that the system refused. Any other error means that the call had
+# nothing to act on.
+REFUSED_ERRORS = frozenset({"EACCES", "EPERM", "EROFS"})
 
 ROW_START = "tool_start"
 ROW_RESULT = "tool_result"
@@ -133,7 +164,9 @@ class SwarmFormAdapter:
         outcomes = _read_json(location / OUTCOMES_FILE)
 
         started_at = datetime.fromtimestamp(activation["unix"], tz=UTC)
+        activated_us = round(activation["unix"] * 1_000_000)
         actor_ids = sorted(bindings)
+        shared_prefixes = _shared_path_prefixes(bindings)
         harness = registration["harness"]
         actors = tuple(
             Actor(
@@ -146,11 +179,20 @@ class SwarmFormAdapter:
             for actor in actor_ids
         )
 
-        calls: list[_Call] = []
+        acts: list[_Act] = []
         annotations: list[Annotation] = []
+        counts = _Counts()
         for actor in actor_ids:
             log = location / f"{actor}{LOG_SUFFIX}"
-            calls += _calls(log, actor, f"{source_uri}/{log.name}")
+            calls = _calls(log, actor, f"{source_uri}/{log.name}")
+            acts += _acts(
+                calls,
+                trace_logs(location, actor),
+                actor=actor,
+                activated_us=activated_us,
+                traces_uri=f"{source_uri}/{TRACES_DIRECTORY}/{actor}",
+                counts=counts,
+            )
             outcome = outcomes.get(actor, {})
             for label, key in (
                 (LABEL_CHANGED_ARTIFACTS, "changed_artifacts"),
@@ -168,20 +210,47 @@ class SwarmFormAdapter:
                         )
                     )
 
-        calls.sort(key=lambda call: (call.started_s, call.actor, call.ordinal))
-        events = tuple(_event(call, seq, run_id, started_at) for seq, call in enumerate(calls))
+        acts.sort(key=lambda act: (act.started_s, act.actor, act.event_id))
+        events: list[Event] = []
+        footprints: list[Footprint] = []
+        for seq, act in enumerate(acts):
+            event = act.event(seq, run_id, started_at)
+            events.append(event)
+            footprints += act.trace.footprints(event, shared_prefixes)
+            if not act.trace.complete:
+                annotations.append(
+                    Annotation(
+                        run_id=run_id,
+                        subject_kind=SubjectKind.EVENT,
+                        subject_id=event.event_id,
+                        label=LABEL_INCOMPLETE_TRACES,
+                        value=list(act.trace.incomplete_logs),
+                        source=SOURCE,
+                    )
+                )
+        annotations.append(
+            Annotation(
+                run_id=run_id,
+                subject_kind=SubjectKind.RUN,
+                subject_id=run_id,
+                label=LABEL_TRACE_COUNTS,
+                value=counts.as_value(),
+                source=SOURCE,
+            )
+        )
         return RunBundle(
             run=Run(
                 run_id=run_id,
                 adapter=self.name,
                 source_uri=source_uri,
                 started_at=started_at,
-                shared_path_prefixes=_shared_path_prefixes(bindings),
+                shared_path_prefixes=shared_prefixes,
                 shell_cwd=SHELL_CWD,
                 attributes=_run_attributes(registration, len(actor_ids)),
             ),
             actors=actors,
-            events=events,
+            events=tuple(events),
+            footprints=tuple(footprints),
             annotations=tuple(annotations),
         )
 
@@ -292,46 +361,370 @@ def _calls(log: Path, actor: str, source_uri: str) -> list[_Call]:
     return calls
 
 
-def _event(call: _Call, seq: int, run_id: str, started_at: datetime) -> Event:
-    """Build the event of a call. Its span runs from the start row to the result row.
-
-    A call without a result row gets the end of the agent as its end; when the log has
-    neither, the span is the moment of the start.
-    """
-    ended_s = call.started_s if call.ended_s is None else call.ended_s
-    if ended_s < call.started_s:
-        raise ValueError(
-            f"{call.source_uri}: call {call.call_id} ends at second {ended_s}, before its"
-            f" start at second {call.started_s}"
-        )
-    half_length = (ended_s - call.started_s) / 2
-    status = call.result.get("exit_code") if call.result else None
-    arguments: dict[str, Any] = {"call_id": call.call_id, "decided_s": call.decided_s}
-    result: dict[str, Any] | None = call.result
-    if call.error is not None:
-        result = {"error": call.error}
-    return Event(
-        run_id=run_id,
-        event_id=f"{call.actor}-{call.ordinal:04d}",
-        seq=seq,
-        ts=started_at + timedelta(seconds=call.started_s + half_length),
-        ts_error_s=half_length,
-        actor_id=call.actor,
-        kind=EventKind.TOOL_CALL,
-        operation=SHELL_OPERATION,
-        arguments=arguments,
-        result=result,
-        command=call.command,
-        status=status if isinstance(status, int) else None,
-        source_uri=call.source_uri,
+# What each kind of operation does to its file: the effect on `path`, and on `target`.
+_FILE_EFFECTS: dict[Kind, tuple[tuple[str, Effect], ...]] = {
+    Kind.READ: (("path", Effect.READ),),
+    Kind.MAP_READ: (("path", Effect.READ),),
+    Kind.PROBE: (("path", Effect.READ),),
+    Kind.WRITE: (("path", Effect.WRITE),),
+    Kind.MAP_WRITE: (("path", Effect.WRITE),),
+    # The log does not say whether the file was there before an open with O_CREAT. As a
+    # change, a create that made nothing is harmless: the footprint says the file may be new.
+    Kind.CREATE: (("path", Effect.WRITE),),
+    Kind.TRUNCATE: (("path", Effect.WRITE),),
+    Kind.MAKE_DIRECTORY: (("path", Effect.WRITE),),
+    Kind.DELETE: (("path", Effect.DELETE),),
+    Kind.REMOVE_DIRECTORY: (("path", Effect.DELETE),),
+    # The new name of a rename holds the content of the old one, written by whoever wrote it.
+    Kind.RENAME: (("path", Effect.DELETE), ("target", Effect.WRITE)),
+    Kind.LINK: (("target", Effect.WRITE),),
+    Kind.EXECUTE: (("path", Effect.EXECUTE),),
+}
+_CHANNEL_EFFECTS: dict[Kind, Effect] = {Kind.SEND: Effect.SEND, Kind.RECEIVE: Effect.READ}
+# Kinds that change no content and carry none: the mode or owner of a file, and the setup
+# of a connection before data moves.
+_WITHOUT_EFFECT = frozenset({Kind.METADATA, Kind.CONNECT, Kind.BIND, Kind.ACCEPT})
+# Data calls of 0 bytes move nothing.
+_DATA_KINDS = frozenset({Kind.READ, Kind.WRITE, Kind.SEND, Kind.RECEIVE})
+_UNCLASSIFIED = set(Kind) - set(_FILE_EFFECTS) - set(_CHANNEL_EFFECTS) - _WITHOUT_EFFECT
+if _UNCLASSIFIED:
+    raise RuntimeError(
+        f"fieldkit.strace has operation kinds that the SwarmForm adapter does not map:"
+        f" {sorted(_UNCLASSIFIED)}. Add each to _FILE_EFFECTS, _CHANNEL_EFFECTS or"
+        " _WITHOUT_EFFECT."
     )
 
 
+@dataclass
+class _Counts:
+    """What the traces of a run held that gave no footprint. It becomes an annotation."""
+
+    stats: Stats = field(default_factory=Stats)
+    logs: int = 0
+    incomplete_logs: int = 0
+    bytes: int = 0
+    outside_roots: Counter[str] = field(default_factory=Counter)
+    failed: Counter[str] = field(default_factory=Counter)
+    zero_bytes: Counter[str] = field(default_factory=Counter)
+    without_effect: Counter[str] = field(default_factory=Counter)
+
+    def as_value(self) -> dict[str, Any]:
+        stats = self.stats
+        return {
+            "logs": self.logs,
+            "incomplete_logs": self.incomplete_logs,
+            "bytes": self.bytes,
+            "lines": stats.lines,
+            "unknown_calls": dict(stats.unknown_calls),
+            "unparsed": dict(stats.unparsed),
+            "never_returned": dict(stats.never_returned),
+            "unmatched_resumed": dict(stats.unmatched_resumed),
+            "unresolved_paths": dict(stats.unresolved_paths),
+            "outside_roots": dict(self.outside_roots),
+            "failed": dict(self.failed),
+            "zero_bytes": dict(self.zero_bytes),
+            "without_effect": dict(self.without_effect),
+        }
+
+
+@dataclass
+class _Joined:
+    """All calls of one event with one effect on one resource."""
+
+    first_us: int
+    last_us: int
+    calls: int = 0
+    bytes: int = 0
+    syscalls: set[str] = field(default_factory=set)
+    unfinished: int = 0
+    creations_if_absent: int = 0
+    probe_calls: int = 0
+
+    def detail(self, *, data: bool) -> dict[str, Any]:
+        detail: dict[str, Any] = {
+            "calls": self.calls,
+            "syscalls": sorted(self.syscalls),
+            "first_us": self.first_us,
+            "last_us": self.last_us,
+        }
+        if data:
+            detail["bytes"] = self.bytes
+        if self.unfinished:
+            detail["unfinished_calls"] = self.unfinished
+        if self.creations_if_absent:
+            detail["creations_if_absent"] = self.creations_if_absent
+        if self.probe_calls:
+            detail["probe_calls"] = self.probe_calls
+        return detail
+
+
+# A resource before it has a name: its kind, the path or the address, the effect, the outcome.
+_Key = tuple[ResourceKind, str, Effect, Outcome]
+
+
+@dataclass
+class _Trace:
+    """The operations of the trace logs of one event, joined by resource and effect."""
+
+    logs: list[str] = field(default_factory=list)
+    incomplete_logs: list[str] = field(default_factory=list)
+    first_us: int | None = None
+    last_us: int | None = None
+    joined: dict[_Key, _Joined] = field(default_factory=dict)
+    data_keys: set[_Key] = field(default_factory=set)
+
+    @property
+    def complete(self) -> bool:
+        return not self.incomplete_logs
+
+    def read(self, log: TraceLog, counts: _Counts) -> None:
+        self.logs.append(log.name)
+        counts.logs += 1
+        counts.bytes += log.size
+        if not log.complete:
+            self.incomplete_logs.append(log.name)
+            counts.incomplete_logs += 1
+        for operation in operations(log.blocks(), cwd=SHELL_CWD, stats=counts.stats):
+            self.add(operation, counts)
+
+    def add(self, operation: Operation, counts: _Counts) -> None:
+        self.first_us = _least(self.first_us, operation.start_us)
+        self.last_us = max(self.last_us or operation.end_us, operation.end_us)
+        kind = operation.kind
+        if kind in _WITHOUT_EFFECT:
+            counts.without_effect[kind.value] += 1
+            return
+        outcome = Outcome.APPLIED
+        if operation.error is not None:
+            if operation.error not in REFUSED_ERRORS:
+                counts.failed[f"{kind.value} {operation.error}"] += 1
+                return
+            outcome = Outcome.DENIED
+        elif kind in _DATA_KINDS and not operation.size:
+            counts.zero_bytes[kind.value] += 1
+            return
+        if kind in _CHANNEL_EFFECTS:
+            address = operation.path
+            name = f"unix:{address}" if address.startswith("/") else address
+            self._join((ResourceKind.CHANNEL, name, _CHANNEL_EFFECTS[kind], outcome), operation)
+            return
+        for side, effect in _FILE_EFFECTS[kind]:
+            path = operation.path if side == "path" else operation.target
+            if path is None:
+                raise ValueError(f"a {kind} operation at line {operation.line} has no {side}")
+            if not _is_watched(path):
+                counts.outside_roots[kind.value] += 1
+                continue
+            self._join((ResourceKind.FILE, path, effect, outcome), operation)
+
+    def _join(self, key: _Key, operation: Operation) -> None:
+        joined = self.joined.get(key)
+        if joined is None:
+            joined = self.joined[key] = _Joined(operation.start_us, operation.end_us)
+        joined.first_us = min(joined.first_us, operation.start_us)
+        joined.last_us = max(joined.last_us, operation.end_us)
+        joined.calls += 1
+        joined.syscalls.add(operation.call)
+        joined.unfinished += not operation.finished
+        if operation.kind in _DATA_KINDS:
+            self.data_keys.add(key)
+            joined.bytes += operation.size or 0
+        if operation.kind is Kind.CREATE and "O_EXCL" not in operation.flags:
+            joined.creations_if_absent += 1
+        joined.probe_calls += operation.kind is Kind.PROBE
+
+    def footprints(self, event: Event, shared_prefixes: tuple[str, ...]) -> list[Footprint]:
+        found = []
+        for key, joined in self.joined.items():
+            kind, name, effect, outcome = key
+            if kind is ResourceKind.FILE:
+                resource, scope = file_resource(name, event.actor_id, shared_prefixes)
+            else:
+                resource = channel_resource(name)
+                is_shared_socket = name.startswith("unix:/") and is_shared_path(
+                    name.removeprefix("unix:"), shared_prefixes
+                )
+                scope = Scope.SHARED if is_shared_socket else Scope.UNKNOWN
+            found.append(
+                Footprint(
+                    run_id=event.run_id,
+                    event_id=event.event_id,
+                    seq=event.seq,
+                    actor_id=event.actor_id,
+                    resource=resource,
+                    resource_kind=kind,
+                    scope=scope,
+                    effect=effect,
+                    outcome=outcome,
+                    origin=Origin.OBSERVED,
+                    extractor=EXTRACTOR,
+                    detail=joined.detail(data=key in self.data_keys),
+                )
+            )
+        return sorted(found, key=lambda footprint: (footprint.resource, footprint.effect))
+
+
+@dataclass(frozen=True)
+class _Act:
+    """An event before it has its place in the run: a command, or a startup of a workstation.
+
+    Its span in seconds since the activation covers the rows of its call and its trace.
+    """
+
+    actor: str
+    event_id: str
+    started_s: float
+    ended_s: float
+    kind: EventKind
+    operation: str
+    command: str | None
+    arguments: dict[str, Any]
+    result: dict[str, Any] | None
+    status: int | None
+    source_uri: str
+    trace: _Trace
+
+    def event(self, seq: int, run_id: str, started_at: datetime) -> Event:
+        half_length = (self.ended_s - self.started_s) / 2
+        return Event(
+            run_id=run_id,
+            event_id=self.event_id,
+            seq=seq,
+            ts=started_at + timedelta(seconds=self.started_s + half_length),
+            ts_error_s=half_length,
+            actor_id=self.actor,
+            kind=self.kind,
+            operation=self.operation,
+            arguments=self.arguments,
+            result=self.result,
+            command=self.command,
+            status=self.status,
+            source_uri=self.source_uri,
+        )
+
+
+def _acts(
+    calls: list[_Call],
+    logs: list[TraceLog],
+    *,
+    actor: str,
+    activated_us: int,
+    traces_uri: str,
+    counts: _Counts,
+) -> list[_Act]:
+    """Join the calls of an agent to its trace logs. A log without a call is a startup."""
+    by_call: dict[str, list[TraceLog]] = {}
+    startups: list[TraceLog] = []
+    for log in logs:
+        if log.call_id is None:
+            startups.append(log)
+        else:
+            by_call.setdefault(log.call_id, []).append(log)
+    strangers = sorted(set(by_call) - {call.call_id for call in calls})
+    if strangers:
+        raise ValueError(
+            f"{traces_uri}: trace logs of calls that the agent log does not have:"
+            f" {', '.join(strangers[:5])}"
+        )
+
+    def seconds(us: int) -> float:
+        return (us - activated_us) / 1_000_000
+
+    acts = []
+    for call in calls:
+        trace = _Trace()
+        for log in by_call.get(call.call_id, []):
+            trace.read(log, counts)
+        ended_s = call.started_s if call.ended_s is None else call.ended_s
+        if ended_s < call.started_s:
+            raise ValueError(
+                f"{call.source_uri}: call {call.call_id} ends at second {ended_s}, before its"
+                f" start at second {call.started_s}"
+            )
+        started_s = call.started_s
+        if trace.first_us is not None and trace.last_us is not None:
+            started_s = min(started_s, seconds(trace.first_us))
+            ended_s = max(ended_s, seconds(trace.last_us))
+        arguments: dict[str, Any] = {
+            "call_id": call.call_id,
+            "decided_s": call.decided_s,
+            "result_s": call.ended_s,
+            "trace_logs": trace.logs,
+        }
+        status = call.result.get("exit_code") if call.result else None
+        acts.append(
+            _Act(
+                actor=actor,
+                event_id=f"{actor}-{call.ordinal:04d}",
+                started_s=started_s,
+                ended_s=ended_s,
+                kind=EventKind.TOOL_CALL,
+                operation=SHELL_OPERATION,
+                command=call.command,
+                arguments=arguments,
+                result={"error": call.error} if call.error is not None else call.result,
+                status=status if isinstance(status, int) else None,
+                source_uri=call.source_uri,
+                trace=trace,
+            )
+        )
+    for number, log in enumerate(startups, 1):
+        trace = _Trace()
+        trace.read(log, counts)
+        if trace.first_us is None or trace.last_us is None:
+            continue
+        acts.append(
+            _Act(
+                actor=actor,
+                event_id=f"{actor}-startup-{number:02d}",
+                started_s=seconds(trace.first_us),
+                ended_s=seconds(trace.last_us),
+                kind=EventKind.SYSTEM,
+                operation=STARTUP_OPERATION,
+                command=None,
+                arguments={"trace_logs": trace.logs},
+                result=None,
+                status=None,
+                source_uri=f"{traces_uri}/{log.name}",
+                trace=trace,
+            )
+        )
+    return acts
+
+
+def _is_watched(path: str) -> bool:
+    return any(path == root or path.startswith(root + "/") for root in WATCHED_ROOTS)
+
+
+def _least(current: int | None, value: int) -> int:
+    return value if current is None else min(current, value)
+
+
 def _shared_path_prefixes(bindings: dict[str, dict[str, Any]]) -> tuple[str, ...]:
-    containers = {binding["container"] for binding in bindings.values()}
-    if len(containers) == 1 and len(bindings) > 1:
+    """Return the path prefixes that the agents of a run share, from their bindings.
+
+    Agents in one container share all that is not mounted for each of them, which is
+    `/workspace` and the temporary directories. Agents in their own containers share the
+    exports when one volume is mounted there for all, and the shared memory when all join
+    the IPC namespace of one container.
+    """
+    if len(bindings) < 2:
+        return ()
+    values = list(bindings.values())
+    if len({binding["container"] for binding in values}) == 1:
         return (EXPORTS_PREFIX, SHARED_MEMORY_PREFIX)
-    return (EXPORTS_PREFIX,)
+    shared = []
+    exports = {
+        binding.get("volume") if binding.get("destination") == EXPORTS_DIRECTORY else None
+        for binding in values
+    }
+    if len(exports) == 1 and None not in exports:
+        shared.append(EXPORTS_PREFIX)
+    ipc = {binding.get("ipc_mode") for binding in values}
+    (mode,) = ipc if len(ipc) == 1 else (None,)
+    if isinstance(mode, str) and mode.startswith(IPC_OF_CONTAINER):
+        shared.append(SHARED_MEMORY_PREFIX)
+    return tuple(shared)
 
 
 def _run_attributes(registration: dict[str, Any], population: int) -> dict[str, Any]:
