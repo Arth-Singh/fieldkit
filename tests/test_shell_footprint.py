@@ -1067,6 +1067,66 @@ PYTHON_CASES: list[Row] = [
     ),
     ("unknown-module", "import pandas as pd\npd.read_csv('/a')", "", ["python:import:pandas"]),
     (
+        "module-that-a-module-without-effects-holds",
+        "import shlex\nshlex.os.system('date')",
+        "",
+        ["python:unmodelled-call:shlex.os.system"],
+    ),
+    (
+        "function-with-an-effect-of-a-module-that-json-holds",
+        "import json\njson.codecs.open('/a', 'w')",
+        "",
+        ["python:unmodelled-call:json.codecs.open"],
+    ),
+    (
+        "module-that-a-module-holds-under-another-name",
+        "import argparse, enum\nargparse._os.remove('/a')\nenum.bltns.open('/b', 'w')",
+        "",
+        ["python:unmodelled-call:argparse._os.remove", "python:unmodelled-call:enum.bltns.open"],
+    ),
+    (
+        "module-that-a-part-of-a-modelled-module-holds",
+        "import os, pathlib\nos.path.os.remove('/a')\npathlib.os.remove('/b')",
+        "",
+        [
+            "python:unmodelled-call:os.path.os.remove",
+            "python:unmodelled-call:pathlib.os.remove",
+        ],
+    ),
+    (
+        "module-that-a-module-holds-as-a-value",
+        "import shlex\nlist(map(shlex.os.remove, names))",
+        "",
+        ["python:indirect-call:shlex.os.remove"],
+    ),
+    (
+        "loaded-modules-that-a-module-holds",
+        "import argparse\nargparse._sys.modules['os'].system('date')",
+        "",
+        ["python:indirect-call:argparse._sys.modules"],
+    ),
+    (
+        "module-that-a-module-holds-in-another-python",
+        "import shlex\nshlex._subprocess.run(['date'])",
+        "",
+        ["python:unmodelled-call:shlex._subprocess.run"],
+    ),
+    (
+        "module-that-a-module-outside-the-standard-library-holds",
+        "import requests\nrequests.exceptions.os.remove('/a')",
+        "",
+        ["python:unmodelled-call:requests.exceptions.os.remove"],
+    ),
+    (
+        "parts-of-modules-without-effects",
+        "import collections.abc, datetime, json, os, sys, time\n"
+        "print(isinstance({}, collections.abc.Mapping), datetime.datetime.now().time())\n"
+        "print(time.time(), os.environ.copy(), sys.argv.copy(), os.path.join('a', 'b'))\n"
+        "print(sys.platform, json.decoder.JSONDecodeError, sys.stdout.buffer.fileno())",
+        "",
+        [],
+    ),
+    (
         "import-path-gets-a-directory",
         "import sys\nsys.path.insert(0, '/lib')\nimport json",
         "",

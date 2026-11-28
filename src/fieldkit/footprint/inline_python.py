@@ -10,7 +10,9 @@ directory of the interpreter, which only the caller knows.
 Soundness rests on these rules:
 
 1. A module outside the allowlists below adds `python:import:<module>`, because its functions
-   can do anything.
+   can do anything. A module in the allowlists can hold another module: `shlex.os.system` is
+   `os.system`. A name that goes through such a module is reported as
+   `python:unmodelled-call:<name>` or `python:indirect-call:<name>`.
 2. A call into a modelled module (`os`, `shutil`, `pathlib`, `zipfile`, ...) is either
    modelled, known to be free of effects, or reported as `python:unmodelled-call:<name>`. The
    same holds for a method of an object that the analyser knows (see "Objects" below):
@@ -108,6 +110,8 @@ does not know.
 from __future__ import annotations
 
 import ast
+import functools
+import importlib
 import posixpath
 import re
 import sys
@@ -117,6 +121,7 @@ from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from string import Formatter
+from types import ModuleType
 from urllib.parse import urlsplit
 
 from fieldkit.model import Effect
@@ -1080,6 +1085,48 @@ def _archive_mode_effects(mode: str) -> tuple[bool, bool]:
     return letter not in ("w", "x"), letter in ("w", "x", "a")
 
 
+def _part_of_module(module: ModuleType, name: str) -> object:
+    """Return the attribute of a module, or the submodule of that name, or None."""
+    if hasattr(module, name):
+        return getattr(module, name)
+    if hasattr(module, "__path__"):
+        try:
+            return importlib.import_module(f"{module.__name__}.{name}")
+        except ImportError:
+            return None
+    return None
+
+
+@functools.lru_cache(maxsize=65536)
+def _reaches_other_module(qualified: str) -> bool:
+    """True when a dotted name goes through a module that another module holds.
+
+    `shlex.os.system` is `os.system`, because `shlex` imports `os`. A module can hold another
+    one under any name, as `enum.bltns` shows, so the modules of the running Python are
+    read. A part that the running Python does not have counts when it is the name of a
+    standard module: another version of Python can have it. For a module outside the
+    standard library, only the names are read.
+    """
+    root, *names = qualified.split(".")
+    if root not in sys.stdlib_module_names:
+        return any(name.lstrip("_") in sys.stdlib_module_names for name in names)
+    try:
+        module = importlib.import_module(root)
+    except ImportError:
+        return False
+    for name in names:
+        part = _part_of_module(module, name)
+        if part is None:
+            return name.lstrip("_") in sys.stdlib_module_names
+        if not isinstance(part, ModuleType):
+            return False
+        is_own_part = part.__name__ == f"{module.__name__}.{name}"
+        if not is_own_part and (module.__name__, name) != ("os", "path"):
+            return True
+        module = part
+    return False
+
+
 def _fits(*texts: str) -> bool:
     """True when the texts together are no longer than a known value can be."""
     return sum(map(len, texts)) <= _MAX_TEXT
@@ -1270,13 +1317,9 @@ class _Analyser:
             or self._is_unbound_path_method(qualified)
         ):
             return True
-        if qualified.partition(".")[0] not in _MODELLED_MODULES:
+        if qualified in _PURE_VALUES or _CONSTANT.fullmatch(qualified) is not None:
             return False
-        return not (
-            self._is_pure(qualified)
-            or qualified in _PURE_VALUES
-            or _CONSTANT.fullmatch(qualified) is not None
-        )
+        return self._has_no_model(qualified)
 
     def result(self) -> PythonAnalysis:
         effects = list(self._effects)
@@ -1662,15 +1705,20 @@ class _Analyser:
             self._add_host(_argument(call, 0, "host"))
         elif self._is_unbound_path_method(qualified):
             self._add_opaque(OPAQUE_DYNAMIC_PATH)
-        elif root in _MODELLED_MODULES and not self._is_pure(qualified):
+        elif self._has_no_model(qualified):
             self._add_opaque(f"python:unmodelled-call:{qualified}")
 
+    def _has_no_model(self, qualified: str) -> bool:
+        """True for a name of a known module that can have an effect and has no model."""
+        root = qualified.partition(".")[0]
+        if root in _PURE_MODULES:
+            return _reaches_other_module(qualified)
+        return root in _MODELLED_MODULES and not self._is_pure(qualified)
+
     def _is_pure(self, qualified: str) -> bool:
-        return (
-            qualified in _PURE_CALLS
-            or qualified in _PATH_CLASSES
-            or qualified.startswith(_PURE_PREFIXES)
-        )
+        if qualified in _PURE_CALLS or qualified in _PATH_CLASSES:
+            return True
+        return qualified.startswith(_PURE_PREFIXES) and not _reaches_other_module(qualified)
 
     def _is_unbound_path_method(self, qualified: str) -> bool:
         """True for `Path.read_text(p)`, where the path is an argument, not the receiver."""
