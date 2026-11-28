@@ -10,6 +10,7 @@ from typer.testing import CliRunner
 from fieldkit import adapters
 from fieldkit.adapters.transcripts import LABEL_IGNORED, ClaudeCodeAdapter, CodexAdapter
 from fieldkit.cli import app
+from fieldkit.enrich import OPAQUE_LABEL, infer_shell_footprints
 from fieldkit.model import Event, RunBundle
 from fieldkit.store import Store
 
@@ -185,6 +186,37 @@ def test_a_claude_code_log_has_one_turn_per_init(tmp_path: Path) -> None:
         "cwd_evidence": "claude-code init.cwd",
     }
     assert ignored(bundle) == {"Ada": {"result": 2}}
+
+
+def test_a_cd_of_claude_code_moves_the_later_calls_of_its_turn_only(tmp_path: Path) -> None:
+    write(
+        tmp_path / "Ada.jsonl",
+        [
+            init("s1"),
+            bash("a", 1, "cd sub"),
+            result("a", 2),
+            bash("b", 3, "cat notes.txt"),
+            result("b", 4),
+            RUN_RESULT,
+            init("s2"),
+            bash("c", 10, "cat notes.txt"),
+            result("c", 11),
+            RUN_RESULT,
+        ],
+    )
+    bundle = infer_shell_footprints(claude(tmp_path))
+    sessions = {row.event_id: row.shell_session for row in bundle.events}
+    assert sessions == {"call/Ada/1/0": "Ada/1", "call/Ada/1/1": "Ada/1", "call/Ada/2/0": "Ada/2"}
+    opaque = {row.subject_id: row.value for row in bundle.annotations if row.label == OPAQUE_LABEL}
+    assert list(opaque) == ["call/Ada/1/1"]
+    assert any(reason.startswith("cwd-may-have-changed") for reason in opaque["call/Ada/1/1"])
+    reads = [
+        row.resource
+        for row in bundle.footprints
+        if row.event_id == "call/Ada/2/0" and row.effect == "read"
+    ]
+    assert len(reads) == 1
+    assert reads[0].endswith(f"{CWD}/notes.txt")
 
 
 def test_a_call_without_a_result_can_have_run_to_the_last_time_of_its_turn(
