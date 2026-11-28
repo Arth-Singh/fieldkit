@@ -30,6 +30,8 @@ Conventions:
   come before the effects of the command itself.
 - `/dev/null`, `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, `/dev/tty` and `/dev/fd/N` are
   streams, not files. Effects on them are dropped.
+- A write that only makes a directory (`DIRECTORY_RULES`) is dropped on `/` and on the
+  working directory of the command: both exist, so it makes nothing there.
 - A glob is not expanded. It is reported as a pattern with `is_glob` set. A `**` segment
   stands for any number of directories, also none. A pattern that ends in `/**` stands for
   the directory in front of it and every path below that directory.
@@ -110,6 +112,7 @@ from tree_sitter import Language, Node, Parser
 
 from fieldkit.footprint.commands import (
     CONTENT_KEEPING_RULES,
+    DIRECTORY_RULES,
     FILE_COMPARISON_OPERATORS,
     FILE_TEST_OPERATORS,
     RULE_PROGRAM_ARGUMENT,
@@ -1351,6 +1354,8 @@ class _Analyser:
 
     def record(self, argument: Argument, effect: Effect, rule: str) -> None:
         path = self.resolve(argument)
+        if rule in DIRECTORY_RULES and path in ("/", self._state.cwd):
+            return
         if path is not None and not _is_stream(path):
             self._effects.setdefault(PathEffect(path, effect, rule, argument.is_glob))
             if effect in _CHANGE_EFFECTS and rule not in CONTENT_KEEPING_RULES:

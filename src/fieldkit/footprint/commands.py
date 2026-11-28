@@ -1426,7 +1426,8 @@ def _mkdir(context: CommandContext, arguments: Sequence[Argument]) -> None:
     """Model `mkdir`. With `-p`, a directory above an operand is made when it is missing.
 
     Which of them are missing is not known, so each directory above that the operand names
-    gets a write, `/` and a part `.` or `..` among them (see `_parents`).
+    gets a write (see `_parents`). The analyser drops the writes of `/` and of the working
+    directory, which exist.
     """
     parsed = _parse(context, "mkdir", arguments, _MKDIR_OPTIONS)
     makes_parents = parsed.has("-p", "--parents")

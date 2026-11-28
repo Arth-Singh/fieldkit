@@ -565,17 +565,30 @@ COMMAND_CASES: list[Row] = [
     (
         "mkdir-parents-of-an-absolute-path",
         "mkdir -p /tmp/build/src/",
-        "W /, W /tmp, W /tmp/build, W /tmp/build/src",
+        "W /tmp, W /tmp/build, W /tmp/build/src",
         [],
     ),
     (
         "mkdir-parents-by-long-option",
         "mkdir --parents -m 700 x/./y/../z ../up/d ./w/v",
-        "W /work/x, W /work/x/y, W /work/x/z, W /, W /up, W /up/d, W /work, W /work/w, W /work/w/v",
+        "W /work/x, W /work/x/y, W /work/x/z, W /up, W /up/d, W /work/w, W /work/w/v",
         [],
     ),
-    ("mkdir-parents-of-a-doubled-slash", "mkdir -p //a", "W /, W /a", []),
-    ("mkdir-parents-of-the-root", "mkdir -p /", "W /", []),
+    ("mkdir-parents-of-a-doubled-slash", "mkdir -p //a", "W /a", []),
+    ("mkdir-of-the-root", "mkdir -p /", "", []),
+    (
+        "attributes-of-the-working-directory-and-the-root",
+        "chmod 755 .; touch /",
+        "W /work, W /",
+        [],
+    ),
+    ("mkdir-of-the-working-directory", "mkdir -p . ./ x/..; mkdir .", "W /work/x", []),
+    (
+        "mkdir-parents-of-the-working-directory-after-cd",
+        "cd /srv/app && mkdir -p /srv/app/out ../app/x",
+        "W /srv, W /srv/app/out, W /srv/app/x",
+        [],
+    ),
     ("rmdir-without-parents", "rmdir a/b", "D /work/a/b", []),
     ("rmdir-parents", "rmdir -p a/b/c", "D /work/a/b/c, D /work/a/b, D /work/a", []),
     ("rmdir-parents-by-long-option", "rmdir --parents /x/y", "D /x/y, D /x", []),
@@ -3512,7 +3525,7 @@ def test_glob_sources_give_glob_destinations() -> None:
 
 def test_directories_above_are_made_from_the_top_and_removed_from_the_bottom() -> None:
     made = run("mkdir -p /tmp/b/c/")
-    assert [effect.path for effect in made.effects] == ["/", "/tmp", "/tmp/b", "/tmp/b/c"]
+    assert [effect.path for effect in made.effects] == ["/tmp", "/tmp/b", "/tmp/b/c"]
     removed = run("rmdir -p a/b/c")
     assert [(effect.path, effect.rule) for effect in removed.effects] == [
         ("/work/a/b/c", "cmd.rmdir.path"),
@@ -4580,8 +4593,8 @@ KEPT_CONTENT_CASES: list[Row] = [
     ("chmod", script("s.py", READS_A) + "chmod 755 s.py; python3 s.py", S + ", R /work/a.txt", []),
     (
         "directory-above-that-mkdir-makes-when-it-is-missing",
-        script("s.py", READS_A) + "mkdir -p /work/out; python3 s.py",
-        S + ", W /, W /work, W /work/out, R /work/a.txt",
+        script("s.py", READS_A) + "(cd /tmp && mkdir -p /work/out); python3 s.py",
+        S + ", W /work, W /work/out, R /work/a.txt",
         [],
     ),
     (
