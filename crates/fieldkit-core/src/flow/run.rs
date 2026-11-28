@@ -4,6 +4,9 @@
 //! The result must not depend on the order in which the rows arrive: files and row groups
 //! are read in parallel. Every choice between two candidates is therefore made by a total
 //! order, [`RunRows::lateness`] and [`RunRows::preference`].
+//!
+//! [`RunRows::follow`] gives the transfers with the spans of their events, for the trace.
+//! [`RunRows::transfers`] gives them as the scan reports them.
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -106,7 +109,15 @@ pub(crate) struct RunRows {
     footprints: Vec<FootprintRow>,
     /// The events of the writes to a pattern. The scan counts them and does not follow them.
     pattern_write_events: Vec<u32>,
+    /// The events a caller asked for by id, with what the table `events` says about them.
+    named_events: Vec<NamedEvent>,
     times: EventTimes,
+}
+
+struct NamedEvent {
+    event: u32,
+    actor: u32,
+    seq: i64,
 }
 
 /// What the scan found in one run.
@@ -115,14 +126,33 @@ pub(crate) struct RunTransfers {
     pub unfollowed_pattern_writes: u64,
 }
 
-/// An event as one of its footprints records it, with its span on the clock of the run.
-#[derive(Clone, Copy)]
-struct Occurrence {
-    event: u32,
-    actor: u32,
-    seq: i64,
-    start: f64,
-    end: f64,
+/// What [`RunRows::follow`] found in one run. Events, actors and files are numbers; the
+/// rows give their names.
+pub(crate) struct Followed {
+    /// Whether the clock of the run is the time. If not, it is the sequence number.
+    pub timed: bool,
+    /// The transfers, in the order of the scan result.
+    pub links: Vec<Link>,
+    /// Every write of a file that the scan follows, whether a read saw it or not.
+    pub writes: Vec<Write>,
+    /// The events the caller asked for by id.
+    pub named: Vec<Occurrence>,
+}
+
+/// An event as one of its rows records it, with its span on the clock of the run.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Occurrence {
+    pub event: u32,
+    pub actor: u32,
+    pub seq: i64,
+    pub start: f64,
+    pub end: f64,
+}
+
+/// One write of a file by an event.
+pub(crate) struct Write {
+    pub at: Occurrence,
+    pub resource: u32,
 }
 
 struct Change {
@@ -140,15 +170,19 @@ struct Read {
 
 /// One way in which a read event got the version of a file that a write event made.
 #[derive(Clone, Copy)]
-struct Candidate {
-    read: Occurrence,
-    write: Occurrence,
-    resource: u32,
-    effect: ReadEffect,
-    origin: Origin,
-    through_pattern: bool,
-    own_write_in_event: bool,
-    concurrent: bool,
+pub(crate) struct Link {
+    pub read: Occurrence,
+    pub write: Occurrence,
+    pub resource: u32,
+    pub effect: ReadEffect,
+    pub origin: Origin,
+    pub through_pattern: bool,
+    pub own_write_in_event: bool,
+    pub concurrent: bool,
+    /// The write is the only version the read can have seen: it is the settled source, the
+    /// reading event does not change the file itself, and no other change of the file, a
+    /// delete included, may lie between the write and the read.
+    pub only_source: bool,
 }
 
 const TOO_MANY_NAMES: &str = "the run has more than 2^32 different names";
@@ -184,21 +218,85 @@ impl RunRows {
         self.times.push(event_id, span);
     }
 
+    /// Record the actor and the sequence number of an event that the caller asked for by
+    /// id. The event then counts as one the scan uses, also when no selected footprint
+    /// names it.
+    pub fn add_named_event(
+        &mut self,
+        event_id: &str,
+        actor_id: &str,
+        seq: i64,
+    ) -> Result<(), String> {
+        let named = NamedEvent {
+            event: self.events.id(event_id).ok_or(TOO_MANY_NAMES)?,
+            actor: self.actors.id(actor_id).ok_or(TOO_MANY_NAMES)?,
+            seq,
+        };
+        self.named_events.push(named);
+        Ok(())
+    }
+
+    pub fn event_name(&self, event: u32) -> &Arc<str> {
+        self.events.name(event)
+    }
+
+    pub fn actor_name(&self, actor: u32) -> &Arc<str> {
+        self.actors.name(actor)
+    }
+
+    pub fn resource_name(&self, resource: u32) -> &Arc<str> {
+        self.resources.name(resource)
+    }
+
     /// Follow the files of the run and return its transfers, in the order
     /// `(read_seq, resource, write_seq)`.
     pub fn transfers(&self, run_id: &Arc<str>) -> Result<RunTransfers, String> {
+        let followed = self.follow()?;
+        let transfers = followed
+            .links
+            .iter()
+            .map(|link| self.transfer(run_id, link))
+            .collect();
+        Ok(RunTransfers {
+            transfers,
+            unfollowed_pattern_writes: self.pattern_write_events.len() as u64,
+        })
+    }
+
+    /// A transfer as the scan reports it.
+    pub fn transfer(&self, run_id: &Arc<str>, link: &Link) -> Transfer {
+        Transfer {
+            run_id: Arc::clone(run_id),
+            resource: Arc::clone(self.resources.name(link.resource)),
+            writer: Arc::clone(self.actors.name(link.write.actor)),
+            write_event: Arc::clone(self.events.name(link.write.event)),
+            write_seq: link.write.seq,
+            reader: Arc::clone(self.actors.name(link.read.actor)),
+            read_event: Arc::clone(self.events.name(link.read.event)),
+            read_seq: link.read.seq,
+            read_effect: link.effect,
+            read_origin: link.origin,
+            through_pattern: link.through_pattern,
+            own_write_in_event: link.own_write_in_event,
+            concurrent: link.concurrent,
+        }
+    }
+
+    /// Follow the files of the run. The transfers come in the order
+    /// `(read_seq, resource, write_seq)`, with the spans of their events.
+    pub fn follow(&self) -> Result<Followed, String> {
         let spans = self.spans_of_used_events()?;
         // A run in which a used event has no time uses the sequence numbers as its clock.
         let timed = spans.iter().all(Option::is_some);
-        let occurrence = |row: &FootprintRow| {
-            let (start, end) = match spans[row.event as usize] {
+        let occurrence = |event: u32, actor: u32, seq: i64| {
+            let (start, end) = match spans[event as usize] {
                 Some(span) if timed => span,
-                _ => (row.seq as f64, row.seq as f64),
+                _ => (seq as f64, seq as f64),
             };
             Occurrence {
-                event: row.event,
-                actor: row.actor,
-                seq: row.seq,
+                event,
+                actor,
+                seq,
                 start,
                 end,
             }
@@ -209,7 +307,7 @@ impl RunRows {
         histories.resize_with(self.resources.names.len(), Vec::new);
         let mut reads = Vec::new();
         for row in &self.footprints {
-            let at = occurrence(row);
+            let at = occurrence(row.event, row.actor, row.seq);
             match row.action {
                 Action::Read {
                     effect,
@@ -229,7 +327,7 @@ impl RunRows {
             }
         }
 
-        let mut found: HashMap<(u32, u32, u32), Candidate> = HashMap::new();
+        let mut found: HashMap<(u32, u32, u32), Link> = HashMap::new();
         let mut pattern_matches = PatternMatches::new(self, &histories);
         let mut sources = Vec::new();
         for read in &reads {
@@ -244,13 +342,13 @@ impl RunRows {
                 let own_write_in_event = history
                     .iter()
                     .any(|change| change.at.event == read.at.event);
-                self.sources(&read.at, history, &mut sources);
+                let settled_alone = self.sources(&read.at, history, &mut sources);
                 for (change, concurrent) in &sources {
                     let write = history[*change].at;
                     if write.actor == read.at.actor {
                         continue;
                     }
-                    let candidate = Candidate {
+                    let candidate = Link {
                         read: read.at,
                         write,
                         resource: *file,
@@ -259,6 +357,7 @@ impl RunRows {
                         through_pattern: read.is_pattern,
                         own_write_in_event,
                         concurrent: *concurrent,
+                        only_source: settled_alone && !concurrent && !own_write_in_event,
                     };
                     found
                         .entry((read.at.event, *file, write.event))
@@ -272,29 +371,30 @@ impl RunRows {
             }
         }
 
-        let mut kept: Vec<Candidate> = found.into_values().collect();
-        kept.sort_by(|a, b| self.report_order(a, b));
-        let transfers = kept
-            .iter()
-            .map(|candidate| Transfer {
-                run_id: Arc::clone(run_id),
-                resource: Arc::clone(self.resources.name(candidate.resource)),
-                writer: Arc::clone(self.actors.name(candidate.write.actor)),
-                write_event: Arc::clone(self.events.name(candidate.write.event)),
-                write_seq: candidate.write.seq,
-                reader: Arc::clone(self.actors.name(candidate.read.actor)),
-                read_event: Arc::clone(self.events.name(candidate.read.event)),
-                read_seq: candidate.read.seq,
-                read_effect: candidate.effect,
-                read_origin: candidate.origin,
-                through_pattern: candidate.through_pattern,
-                own_write_in_event: candidate.own_write_in_event,
-                concurrent: candidate.concurrent,
+        let mut links: Vec<Link> = found.into_values().collect();
+        links.sort_by(|a, b| self.report_order(a, b));
+        let writes = (0u32..)
+            .zip(&histories)
+            .flat_map(|(resource, history)| {
+                history
+                    .iter()
+                    .filter(|change| !change.is_delete)
+                    .map(move |change| Write {
+                        at: change.at,
+                        resource,
+                    })
             })
             .collect();
-        Ok(RunTransfers {
-            transfers,
-            unfollowed_pattern_writes: self.pattern_write_events.len() as u64,
+        let named = self
+            .named_events
+            .iter()
+            .map(|named| occurrence(named.event, named.actor, named.seq))
+            .collect();
+        Ok(Followed {
+            timed,
+            links,
+            writes,
+            named,
         })
     }
 
@@ -342,7 +442,16 @@ impl RunRows {
     /// the read ended, or it ended before the settled source began. A write that begins at
     /// the instant the read ends is not after the read. The changes of the reading event
     /// itself are left out.
-    fn sources(&self, read: &Occurrence, history: &[Change], sources: &mut Vec<(usize, bool)>) {
+    ///
+    /// Returns whether the settled source is a write that no other event may have changed
+    /// before the read. A delete counts here as a write does: after it, the read does not
+    /// see the version of the settled source.
+    fn sources(
+        &self,
+        read: &Occurrence,
+        history: &[Change],
+        sources: &mut Vec<(usize, bool)>,
+    ) -> bool {
         sources.clear();
         let settled = history
             .iter()
@@ -350,16 +459,15 @@ impl RunRows {
             .filter(|(_, change)| change.at.event != read.event && change.at.end < read.start)
             .max_by(|(_, a), (_, b)| self.lateness(a, b))
             .map(|(index, _)| index);
+        let mut settled_alone = false;
         if let Some(index) = settled
             && !history[index].is_delete
         {
             sources.push((index, false));
+            settled_alone = true;
         }
         for (index, change) in history.iter().enumerate() {
-            if change.at.event == read.event
-                || Some(index) == settled
-                || change.is_delete
-                || change.at.start > read.end
+            if change.at.event == read.event || Some(index) == settled || change.at.start > read.end
             {
                 continue;
             }
@@ -368,8 +476,12 @@ impl RunRows {
             {
                 continue;
             }
-            sources.push((index, true));
+            settled_alone = false;
+            if !change.is_delete {
+                sources.push((index, true));
+            }
         }
+        settled_alone
     }
 
     /// Order the changes of one file by when they ended.
@@ -399,7 +511,7 @@ impl RunRows {
     /// The strongest origin comes first, then an exact path before a pattern, a read before
     /// an execute, and a settled source before a possible one. The last four fields only
     /// differ when the footprints of one event disagree on its actor or sequence number.
-    fn preference(&self, a: &Candidate, b: &Candidate) -> Ordering {
+    fn preference(&self, a: &Link, b: &Link) -> Ordering {
         origin_rank(a.origin)
             .cmp(&origin_rank(b.origin))
             .then(a.through_pattern.cmp(&b.through_pattern))
@@ -420,7 +532,7 @@ impl RunRows {
     }
 
     /// The order of the transfers of a run in the result.
-    fn report_order(&self, a: &Candidate, b: &Candidate) -> Ordering {
+    fn report_order(&self, a: &Link, b: &Link) -> Ordering {
         a.read
             .seq
             .cmp(&b.read.seq)
@@ -444,7 +556,7 @@ impl RunRows {
 }
 
 /// Compare two times. The reader refuses a time that is not a number, so the order is total.
-fn compare_times(a: f64, b: f64) -> Ordering {
+pub(crate) fn compare_times(a: f64, b: f64) -> Ordering {
     a.partial_cmp(&b).unwrap_or(Ordering::Equal)
 }
 
@@ -800,6 +912,106 @@ mod tests {
             .map(|t| (t.resource.as_ref(), t.through_pattern))
             .collect();
         assert_eq!(files, [("file://shared/n/one.csv", true)]);
+    }
+
+    /// Whether the transfer of the run from event 1 to the read of actor b is the only
+    /// version that read can have seen.
+    fn first_write_is_the_only_source(rows: &RunRows) -> bool {
+        let followed = rows.follow().expect("the run is consistent");
+        let link = followed
+            .links
+            .iter()
+            .find(|link| **rows.event_name(link.write.event) == *"1")
+            .expect("the read of b sees the write of event 1");
+        assert_eq!(&**rows.actor_name(link.read.actor), "b");
+        link.only_source
+    }
+
+    #[test]
+    fn a_settled_source_is_the_only_source_when_every_other_change_ended_before_it() {
+        let rows = run(
+            &[
+                (1, "a", FILE, Action::Write),
+                (2, "c", FILE, Action::Delete),
+                (3, "c", FILE, Action::Write),
+                (4, "b", FILE, read_action(Origin::Observed)),
+                (5, "c", FILE, Action::Write),
+            ],
+            &[
+                (1, Some((4.0, 5.0))),
+                (2, Some((0.0, 1.0))),
+                (3, Some((2.0, 3.0))),
+                (4, Some((6.0, 9.0))),
+                (5, Some((9.5, 10.0))),
+            ],
+        );
+        assert!(first_write_is_the_only_source(&rows));
+    }
+
+    #[test]
+    fn a_settled_source_is_not_the_only_source_when_another_change_may_follow_it() {
+        let read = read_action(Origin::Observed);
+        // Event 1 is the settled source of the read of b in each run. Event 2 overlaps the
+        // read, begins at the instant the read ends, overlaps the write of event 1, or is
+        // the reading event.
+        let others: [(&str, Action, Span, Span); 7] = [
+            ("c", Action::Write, (4.0, 6.0), (5.0, 9.0)),
+            ("b", Action::Write, (4.0, 6.0), (5.0, 9.0)),
+            ("c", Action::Delete, (4.0, 6.0), (5.0, 9.0)),
+            ("c", Action::Write, (9.0, 10.0), (5.0, 9.0)),
+            ("c", Action::Delete, (9.0, 10.0), (5.0, 9.0)),
+            ("c", Action::Delete, (-1.0, 0.5), (5.0, 9.0)),
+            ("b", Action::Delete, (5.0, 9.0), (5.0, 9.0)),
+        ];
+        for (actor, action, span_of_other, span_of_read) in others {
+            let read_event = if span_of_other == span_of_read { 2 } else { 3 };
+            let rows = run(
+                &[
+                    (1, "a", FILE, Action::Write),
+                    (2, actor, FILE, action),
+                    (read_event, "b", FILE, read),
+                ],
+                &[
+                    (1, Some((0.0, 1.0))),
+                    (2, Some(span_of_other)),
+                    (3, Some(span_of_read)),
+                ],
+            );
+            assert!(
+                !first_write_is_the_only_source(&rows),
+                "{actor} {action:?} {span_of_other:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_named_event_gets_its_span_and_counts_as_an_event_the_scan_uses() {
+        let steps = [
+            (1, "a", FILE, Action::Write),
+            (2, "b", FILE, read_action(Origin::Observed)),
+        ];
+        let spans = [(1, Some((0.0, 1.0))), (2, Some((2.0, 3.0))), (3, None)];
+        let mut rows = run(&steps, &spans);
+        assert!(rows.follow().expect("the run is consistent").timed);
+
+        rows.add_named_event("1", "a", 1)
+            .expect("a small run has few names");
+        let followed = rows.follow().expect("the run is consistent");
+        assert!(followed.timed);
+        assert_eq!((followed.named[0].start, followed.named[0].end), (0.0, 1.0));
+
+        // Event 3 has no time and no footprint. Named, it puts the run on the sequence clock.
+        rows.add_named_event("3", "c", 3)
+            .expect("a small run has few names");
+        let followed = rows.follow().expect("the run is consistent");
+        assert!(!followed.timed);
+        let spans: Vec<Span> = followed
+            .named
+            .iter()
+            .map(|event| (event.start, event.end))
+            .collect();
+        assert_eq!(spans, [(1.0, 1.0), (3.0, 3.0)]);
+        assert_eq!(&**rows.actor_name(followed.named[1].actor), "c");
     }
 
     #[test]

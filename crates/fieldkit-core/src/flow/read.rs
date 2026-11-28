@@ -1,4 +1,4 @@
-//! Reading the tables `events` and `footprints` for the transfer scan.
+//! Reading the tables `events` and `footprints` for the transfer scan and the trace.
 //!
 //! The unit of work is one row group of one file. A first pass finds which runs each row
 //! group holds: from the statistics in the footer when they name one run, else from the
@@ -8,15 +8,15 @@
 //! With one file per run that is one run for each thread. With a file in which every row
 //! group holds rows of every run, it is every run of the file.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use arrow_array::Array;
 use rayon::prelude::*;
 
-use super::run::{Action, Footprint, RunRows, RunTransfers};
-use super::{Origin, ReadEffect, ScanOptions};
+use super::run::{Action, Footprint, RunRows};
+use super::{Origin, ReadEffect};
 use crate::error::Error;
 use crate::store::{self, Batch, TableFile};
 
@@ -37,6 +37,9 @@ const ORIGIN: &str = "origin";
 const DETAIL: &str = "detail";
 
 const EVENT_COLUMNS: [&str; 4] = [RUN_ID, EVENT_ID, TS, TS_ERROR_S];
+/// The columns of `events` for a request that names events: their actor and sequence
+/// number are then read as well.
+const NAMED_EVENT_COLUMNS: [&str; 6] = [RUN_ID, EVENT_ID, TS, TS_ERROR_S, SEQ, ACTOR_ID];
 const FOOTPRINT_COLUMNS: [&str; 10] = [
     RUN_ID,
     EVENT_ID,
@@ -63,10 +66,64 @@ enum Table {
     Events,
 }
 
-impl Table {
-    fn columns(self) -> &'static [&'static str] {
-        match self {
+/// Runs by id, each with the ids of the events that a pass looks up in the table `events`.
+/// A run gets the actor and the sequence number of each of these events that the table
+/// holds for it.
+pub(crate) type NamedRuns<'a> = HashMap<&'a str, HashSet<&'a str>>;
+
+/// What one pass over the store reads.
+pub(crate) struct Request<'a> {
+    read_origins: &'a [Origin],
+    write_origins: &'a [Origin],
+    /// The runs to follow. `None` is every run of the store.
+    runs: Option<&'a NamedRuns<'a>>,
+    /// The run of a request that names exactly one. A row of another run is then told
+    /// apart by a comparison, without a hash of its run id.
+    only_run: Option<&'a str>,
+}
+
+impl<'a> Request<'a> {
+    /// A pass that follows `runs`, or every run of the store when `runs` is `None`.
+    pub fn new(
+        read_origins: &'a [Origin],
+        write_origins: &'a [Origin],
+        runs: Option<&'a NamedRuns<'a>>,
+    ) -> Self {
+        let only_run = runs
+            .filter(|runs| runs.len() == 1)
+            .and_then(|runs| runs.keys().next().copied());
+        Self {
+            read_origins,
+            write_origins,
+            runs,
+            only_run,
+        }
+    }
+
+    /// Whether the pass follows a run.
+    fn selects(&self, run_id: &str) -> bool {
+        match (self.only_run, self.runs) {
+            (Some(only_run), _) => only_run == run_id,
+            (None, Some(runs)) => runs.contains_key(run_id),
+            (None, None) => true,
+        }
+    }
+
+    /// Whether the pass looks up an event of a run by id.
+    fn names(&self, run_id: &str, event_id: &str) -> bool {
+        (self.runs.and_then(|runs| runs.get(run_id)))
+            .is_some_and(|events| events.contains(event_id))
+    }
+
+    fn names_events(&self) -> bool {
+        self.runs
+            .is_some_and(|runs| runs.values().any(|events| !events.is_empty()))
+    }
+
+    fn columns(&self, table: Table) -> &'static [&'static str] {
+        match table {
             Table::Footprints => &FOOTPRINT_COLUMNS,
+            Table::Events if self.names_events() => &NAMED_EVENT_COLUMNS,
             Table::Events => &EVENT_COLUMNS,
         }
     }
@@ -88,12 +145,13 @@ struct RunInProgress {
 
 type Runs = HashMap<Arc<str>, Mutex<RunInProgress>>;
 
-/// Read the two tables and follow every run that the options select. The runs come back in
-/// no particular order.
-pub(super) fn scan_runs(
+/// Read the two tables and call `follow` with the rows of every run that the request
+/// selects. The results come back in no particular order.
+pub(crate) fn follow_runs<T: Send>(
     store_root: &Path,
-    options: &ScanOptions<'_>,
-) -> Result<Vec<(Arc<str>, RunTransfers)>, Error> {
+    request: &Request<'_>,
+    follow: impl Fn(&Arc<str>, &RunRows) -> Result<T, String> + Sync,
+) -> Result<Vec<(Arc<str>, T)>, Error> {
     store::check_root(store_root)?;
     let footprint_files = store::table_files(store_root, FOOTPRINTS)?;
     let event_files = store::table_files(store_root, EVENTS)?;
@@ -102,20 +160,17 @@ pub(super) fn scan_runs(
         .map(|file| (Table::Footprints, file))
         .chain(event_files.par_iter().map(|file| (Table::Events, file)));
     let mut row_groups: Vec<RowGroupOfRuns<'_>> = files
-        .map(|(table, file)| row_groups_of(table, file))
+        .map(|(table, file)| row_groups_of(table, file, request.columns(table)))
         .collect::<Result<Vec<_>, Error>>()?
         .into_iter()
         .flatten()
-        .filter(|row_group| match options.run_id {
-            Some(wanted) => row_group.runs.iter().any(|run| **run == *wanted),
-            None => !row_group.runs.is_empty(),
-        })
+        .filter(|row_group| row_group.runs.iter().any(|run| request.selects(run)))
         .collect();
 
     let mut runs: Runs = HashMap::new();
     for row_group in &row_groups {
         for run in &row_group.runs {
-            if options.run_id.is_none_or(|wanted| **run == *wanted) {
+            if request.selects(run) {
                 let progress = runs.entry(Arc::clone(run)).or_insert_with(|| {
                     Mutex::new(RunInProgress {
                         rows: RunRows::default(),
@@ -139,14 +194,18 @@ pub(super) fn scan_runs(
     });
     let finished = row_groups
         .par_iter()
-        .map(|row_group| read_and_follow(row_group, &runs, options))
+        .map(|row_group| read_and_follow(row_group, &runs, request, &follow))
         .collect::<Result<Vec<_>, Error>>()?;
     Ok(finished.into_iter().flatten().collect())
 }
 
-/// List the row groups of a file with the runs they hold.
-fn row_groups_of(table: Table, file: &TableFile) -> Result<Vec<RowGroupOfRuns<'_>>, Error> {
-    let open_file = file.open(table.columns())?;
+/// List the row groups of a file with the runs they hold. The file must have `columns`.
+fn row_groups_of<'a>(
+    table: Table,
+    file: &'a TableFile,
+    columns: &[&'static str],
+) -> Result<Vec<RowGroupOfRuns<'a>>, Error> {
+    let open_file = file.open(columns)?;
     (0..open_file.row_groups())
         .into_par_iter()
         .map(|row_group| {
@@ -178,14 +237,15 @@ fn row_groups_of(table: Table, file: &TableFile) -> Result<Vec<RowGroupOfRuns<'_
 }
 
 /// Read one row group into its runs, then follow the runs that are complete.
-fn read_and_follow(
+fn read_and_follow<T: Send>(
     row_group: &RowGroupOfRuns<'_>,
     runs: &Runs,
-    options: &ScanOptions<'_>,
-) -> Result<Vec<(Arc<str>, RunTransfers)>, Error> {
+    request: &Request<'_>,
+    follow: &(impl Fn(&Arc<str>, &RunRows) -> Result<T, String> + Sync),
+) -> Result<Vec<(Arc<str>, T)>, Error> {
     match row_group.table {
-        Table::Footprints => read_footprints(row_group, runs, options)?,
-        Table::Events => read_events(row_group, runs, options)?,
+        Table::Footprints => read_footprints(row_group, runs, request)?,
+        Table::Events => read_events(row_group, runs, request)?,
     }
     let mut complete = Vec::new();
     for run in &row_group.runs {
@@ -199,7 +259,7 @@ fn read_and_follow(
     }
     complete
         .into_par_iter()
-        .map(|(run_id, rows)| match rows.transfers(&run_id) {
+        .map(|(run_id, rows)| match follow(&run_id, &rows) {
             Ok(found) => Ok((run_id, found)),
             Err(problem) => Err(Error::Run {
                 run_id: run_id.to_string(),
@@ -212,10 +272,10 @@ fn read_and_follow(
 fn read_footprints(
     row_group: &RowGroupOfRuns<'_>,
     runs: &Runs,
-    options: &ScanOptions<'_>,
+    request: &Request<'_>,
 ) -> Result<(), Error> {
     let file = row_group.file.open(&FOOTPRINT_COLUMNS)?;
-    let mut cursor = RunCursor::new(row_group, runs, options.run_id);
+    let mut cursor = RunCursor::new(row_group, runs, request);
     for batch in file.row_group(row_group.row_group, &FOOTPRINT_COLUMNS)? {
         let batch = batch?;
         let run_ids = batch.text(RUN_ID)?;
@@ -238,7 +298,7 @@ fn read_footprints(
             let Some(origin) = Origin::from_name(origins.value(row)) else {
                 continue;
             };
-            if !effect.origins(options).contains(&origin) {
+            if !effect.origins(request).contains(&origin) {
                 continue;
             }
             let run_id = run_ids.value(row);
@@ -292,21 +352,38 @@ fn read_footprints(
 fn read_events(
     row_group: &RowGroupOfRuns<'_>,
     runs: &Runs,
-    options: &ScanOptions<'_>,
+    request: &Request<'_>,
 ) -> Result<(), Error> {
-    let file = row_group.file.open(&EVENT_COLUMNS)?;
-    let mut cursor = RunCursor::new(row_group, runs, options.run_id);
-    for batch in file.row_group(row_group.row_group, &EVENT_COLUMNS)? {
+    let columns = request.columns(Table::Events);
+    let file = row_group.file.open(columns)?;
+    let mut cursor = RunCursor::new(row_group, runs, request);
+    for batch in file.row_group(row_group.row_group, columns)? {
         let batch = batch?;
         let run_ids = batch.text(RUN_ID)?;
         let event_ids = batch.text(EVENT_ID)?;
         let times = batch.optional_microseconds(TS)?;
         let time_errors = batch.floats(TS_ERROR_S)?;
         let has_zone = times.timezone().is_some();
+        let named = if request.names_events() {
+            Some((batch.integers(SEQ)?, batch.text(ACTOR_ID)?))
+        } else {
+            None
+        };
         for row in 0..batch.len() {
-            let Some(rows) = cursor.rows(run_ids.value(row), &batch, row)? else {
+            let run_id = run_ids.value(row);
+            let Some(rows) = cursor.rows(run_id, &batch, row)? else {
                 continue;
             };
+            let event_id = event_ids.value(row);
+            if let Some((seqs, actor_ids)) = &named
+                && request.names(run_id, event_id)
+            {
+                rows.add_named_event(event_id, actor_ids.value(row), seqs.value(row))
+                    .map_err(|problem| Error::Run {
+                        run_id: run_id.to_string(),
+                        problem,
+                    })?;
+            }
             let time_error = time_errors.value(row);
             if time_error.is_nan() {
                 return Err(batch.value_error(TS_ERROR_S, row, "the value is not a number"));
@@ -315,7 +392,7 @@ fn read_events(
                 let seconds = epoch_seconds(times.value(row), has_zone);
                 (seconds - time_error, seconds + time_error)
             });
-            rows.add_event(event_ids.value(row), span);
+            rows.add_event(event_id, span);
         }
     }
     Ok(())
@@ -356,11 +433,11 @@ impl FileEffect {
         }
     }
 
-    /// The origins from which the scan follows a footprint with this effect.
-    fn origins<'a>(self, options: &ScanOptions<'a>) -> &'a [Origin] {
+    /// The origins from which a pass follows a footprint with this effect.
+    fn origins<'a>(self, request: &Request<'a>) -> &'a [Origin] {
         match self {
-            FileEffect::Read(_) => options.read_origins,
-            FileEffect::Write | FileEffect::Delete => options.write_origins,
+            FileEffect::Read(_) => request.read_origins,
+            FileEffect::Write | FileEffect::Delete => request.write_origins,
         }
     }
 }
@@ -372,31 +449,31 @@ impl FileEffect {
 struct RunCursor<'a> {
     row_group: &'a RowGroupOfRuns<'a>,
     runs: &'a Runs,
-    wanted: Option<&'a str>,
+    request: &'a Request<'a>,
     current: Option<(&'a str, MutexGuard<'a, RunInProgress>)>,
 }
 
 impl<'a> RunCursor<'a> {
-    fn new(row_group: &'a RowGroupOfRuns<'a>, runs: &'a Runs, wanted: Option<&'a str>) -> Self {
+    fn new(row_group: &'a RowGroupOfRuns<'a>, runs: &'a Runs, request: &'a Request<'a>) -> Self {
         Self {
             row_group,
             runs,
-            wanted,
+            request,
             current: None,
         }
     }
 
-    /// The rows of a run, or `None` when the scan does not follow the run.
+    /// The rows of a run, or `None` when the pass does not follow the run.
     fn rows(
         &mut self,
         run_id: &str,
         batch: &Batch<'_>,
         row: usize,
     ) -> Result<Option<&mut RunRows>, Error> {
-        if self.wanted.is_some_and(|wanted| wanted != run_id) {
-            return Ok(None);
-        }
         if !matches!(&self.current, Some((current, _)) if *current == run_id) {
+            if !self.request.selects(run_id) {
+                return Ok(None);
+            }
             // Release the previous run before the next one is locked.
             self.current = None;
             let listed = self

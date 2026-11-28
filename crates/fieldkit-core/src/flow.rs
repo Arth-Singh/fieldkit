@@ -45,9 +45,10 @@
 //! the Python package is a second implementation of the same rules; the test suite
 //! compares the two.
 
-mod read;
-mod run;
+pub(crate) mod read;
+pub(crate) mod run;
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -161,17 +162,35 @@ impl Default for ScanOptions<'_> {
     }
 }
 
+/// Fail when a call names no origin for the reads or for the writes: it would follow
+/// nothing.
+pub(crate) fn check_origins(
+    read_origins: &[Origin],
+    write_origins: &[Origin],
+) -> Result<(), Error> {
+    if read_origins.is_empty() || write_origins.is_empty() {
+        return Err(Error::Argument(
+            "read_origins and write_origins must each name at least one origin".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Follow the file footprints of every run of a store, or of one run, and return the
 /// transfers.
 ///
 /// The work is spread over the threads of the current Rayon pool.
 pub fn scan_transfers(store_root: &Path, options: &ScanOptions<'_>) -> Result<FlowScan, Error> {
-    if options.read_origins.is_empty() || options.write_origins.is_empty() {
-        return Err(Error::Argument(
-            "read_origins and write_origins must each name at least one origin".to_string(),
-        ));
-    }
-    let mut runs = read::scan_runs(store_root, options)?;
+    check_origins(options.read_origins, options.write_origins)?;
+    let one_run: Option<read::NamedRuns<'_>> = options
+        .run_id
+        .map(|run_id| HashMap::from([(run_id, HashSet::new())]));
+    let request = read::Request::new(
+        options.read_origins,
+        options.write_origins,
+        one_run.as_ref(),
+    );
+    let mut runs = read::follow_runs(store_root, &request, |run_id, rows| rows.transfers(run_id))?;
     runs.sort_by(|a, b| a.0.cmp(&b.0));
     let mut scan = FlowScan::default();
     for (_, found) in runs {
