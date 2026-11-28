@@ -2797,6 +2797,14 @@ PYTHON_NAME_CASES: list[Row] = [
         "",
         ["python:reflection"],
     ),
+    ("call-attribute-of-a-function", "open.__call__('/b', 'w')", "W /b", []),
+    ("call-attribute-of-a-call-attribute", "open.__call__.__call__('/b', 'w')", "W /b", []),
+    (
+        "call-attribute-of-a-builtin-as-a-value",
+        "list(map(open.__call__, names))",
+        "",
+        ["python:indirect-call:open.__call__"],
+    ),
     (
         "copy-of-attributes-as-a-value",
         "import functools\nuse(functools.wraps)",

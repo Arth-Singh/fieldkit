@@ -1420,6 +1420,16 @@ def _values_of(node: ast.expr) -> set[int]:
     return found
 
 
+def _without_call_attributes(qualified: str) -> str:
+    """Return the dotted name without the `.__call__` parts at its end.
+
+    A call of `open.__call__`, or of `open.__call__.__call__`, is a call of `open`.
+    """
+    while qualified.endswith(".__call__"):
+        qualified = qualified.removesuffix(".__call__")
+    return qualified
+
+
 def _has_arguments(call: ast.Call, number: int) -> bool:
     """True when the call gives exactly this number of arguments by position."""
     return len(call.args) == number and not any(isinstance(item, ast.Starred) for item in call.args)
@@ -1799,6 +1809,7 @@ class _Analyser:
 
     def _has_effect(self, qualified: str) -> bool:
         """True when calling this name can have an effect, modelled or not."""
+        qualified = _without_call_attributes(qualified)
         if (
             qualified == _COMPILE_CALL
             or qualified in _DYNAMIC_EXEC_CALLS
@@ -2157,7 +2168,7 @@ class _Analyser:
             self._method_call(call.func, call)
 
     def _function_call(self, qualified: str, call: ast.Call) -> None:
-        qualified = qualified.removesuffix(".__call__")
+        qualified = _without_call_attributes(qualified)
         root, _, rest = qualified.partition(".")
         if qualified in _DYNAMIC_EXEC_CALLS:
             self._add_opaque(OPAQUE_DYNAMIC_EXEC)
