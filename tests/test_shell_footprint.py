@@ -438,14 +438,65 @@ COMMAND_CASES: list[Row] = [
     ("rg", "rg -n TODO src", "R /work/src", []),
     ("rg-default-directory", "rg TODO", "R /work", []),
     ("sed", "sed -n '1,5p' a", "R /work/a", []),
-    ("sed-in-place", "sed -i 's/a/b/g' f.txt", "R /work/f.txt, W /work/f.txt", []),
+    (
+        "sed-in-place",
+        "sed -i 's/a/b/g' f.txt",
+        "R /work/f.txt, W /work/f.txt, W /work/sed??????, D /work/sed??????",
+        [],
+    ),
     (
         "sed-in-place-with-backup",
         "sed -i.bak -e 's/a/b/' f.txt",
-        "R /work/f.txt, W /work/f.txt, W /work/f.txt.bak",
+        "R /work/f.txt, W /work/f.txt, D /work/f.txt, W /work/f.txt.bak, W /work/sed??????, "
+        "D /work/sed??????",
         [],
     ),
-    ("sed-in-place-bsd", "sed -i '' 's/a/b/' f.txt", "R /work/f.txt, W /work/f.txt", []),
+    (
+        "sed-in-place-with-backup-by-long-option",
+        "sed --in-place=.orig 's/a/b/' /srv/f",
+        "R /srv/f, W /srv/f, D /srv/f, W /srv/f.orig, W /srv/sed??????, D /srv/sed??????",
+        [],
+    ),
+    (
+        "sed-in-place-bsd",
+        "sed -i '' 's/a/b/' f.txt",
+        "R /work/f.txt, W /work/f.txt, W /work/sed??????, D /work/sed??????",
+        [],
+    ),
+    (
+        "sed-in-place-in-the-folder-of-each-file",
+        "sed -i s/a/b/ src/m.py /n.py",
+        "R /work/src/m.py, W /work/src/m.py, W /work/src/sed??????, D /work/src/sed??????, "
+        "R /n.py, W /n.py, W /sed??????, D /sed??????",
+        [],
+    ),
+    (
+        "sed-in-place-of-a-pattern",
+        "sed -i s/a/b/ 'x[1]'/*.py",
+        "R /work/x[[]1]/*.py, W /work/x[[]1]/*.py, W /work/x[[]1]/sed??????, "
+        "D /work/x[[]1]/sed??????",
+        [],
+    ),
+    (
+        "sed-in-place-of-a-file-named-like-a-pattern",
+        "sed -i s/a/b/ 'odd/**'",
+        "R /work/odd/**, W /work/odd/**, W /work/odd/sed??????, D /work/odd/sed??????",
+        [],
+    ),
+    (
+        "sed-in-place-of-found-files",
+        "find src -exec sed -i s/a/b/ {} +",
+        "R /work/src, R /work/src/**, W /work/src/**, W /work/src/**/sed??????, "
+        "D /work/src/**/sed??????",
+        [],
+    ),
+    (
+        "sed-in-place-of-found-files-by-name",
+        "find src -name '*.py' -exec sed -i s/a/b/ {} +",
+        "R /work/src, R /work/src/**/*.py, W /work/src/**/*.py, W /work/src/**/sed??????, "
+        "D /work/src/**/sed??????",
+        [],
+    ),
     ("sed-write-flag", "sed 's/a/b/w out.txt' f.txt", "R /work/f.txt", ["sed:unmodelled-script"]),
     (
         "sed-script-file",
@@ -4420,7 +4471,7 @@ CHANGED_FILE_CASES: list[Row] = [
     (
         "edit-in-place",
         script("s.py", READS_A) + "sed -i s/a/b/ s.py\npython3 s.py",
-        S + ", R /work/s.py",
+        S + ", R /work/s.py, W /work/sed??????, D /work/sed??????",
         ["exec:/work/s.py"],
     ),
     (

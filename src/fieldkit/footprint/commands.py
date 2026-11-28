@@ -284,6 +284,19 @@ def _base_name(argument: Argument) -> Argument:
     return argument.derive(posixpath.basename(argument.value.rstrip("/")))
 
 
+def _folder_of(argument: Argument) -> Argument:
+    """Return the folder that holds the path, as a path or a pattern.
+
+    A pattern that ends in `**` stands for a directory and every path below it. The folder of
+    each such path is then one of the paths of the pattern itself.
+    """
+    if argument.value is None:
+        return argument
+    if argument.is_glob and posixpath.basename(argument.value) == "**":
+        return argument
+    return argument.derive(posixpath.dirname(argument.value))
+
+
 def _with_suffix(argument: Argument, suffix: str) -> Argument:
     if argument.value is None:
         return argument
@@ -959,6 +972,9 @@ _SED_OPTIONS = _options(
     "expression file line-length",
 )
 _SED_IN_PLACE_SHORT = re.compile(r"-([nErsuz]*)i(.*)", re.DOTALL)
+# GNU sed edits a file in place through a new file in the folder of the file: `mkostemp`
+# makes `sed` and six letters or digits, and sed renames it over the file at the end.
+_SED_TEMPORARY = Argument(value="sed??????", source="sed??????", is_glob=True)
 _SED_ARGUMENT_FREE_COMMANDS = frozenset("dDgGhHlnNpPqQxz=")
 _SED_SUBSTITUTE_FLAGS = frozenset("gpiImM0123456789 \t")
 
@@ -1095,6 +1111,13 @@ def _sed_script_is_plain(script: str) -> bool:
 
 
 def _sed(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    """Model `sed`. With `-i`, each file gets the effects of GNU sed.
+
+    Sed writes the new content to a file with a name that the command does not give (see
+    `_SED_TEMPORARY`), a pattern write and delete in the folder of the file. With a backup
+    suffix, sed first renames the file to the backup: a delete of the file and a write of
+    the backup. Then it renames the new file over the file: a write of the file.
+    """
     in_place = False
     backup_suffix = ""
     remaining: list[Argument] = []
@@ -1138,10 +1161,14 @@ def _sed(context: CommandContext, arguments: Sequence[Argument]) -> None:
             continue
         context.effect(operand, Effect.READ, "cmd.sed.file")
         if in_place:
-            context.effect(operand, Effect.WRITE, "cmd.sed.in-place")
+            temporary = _join(_folder_of(operand), _SED_TEMPORARY)
+            context.effect(temporary, Effect.WRITE, "cmd.sed.temporary")
             if backup_suffix:
                 backup = _with_suffix(operand, backup_suffix)
+                context.effect(operand, Effect.DELETE, "cmd.sed.backup")
                 context.effect(backup, Effect.WRITE, "cmd.sed.backup")
+            context.effect(temporary, Effect.DELETE, "cmd.sed.temporary")
+            context.effect(operand, Effect.WRITE, "cmd.sed.in-place")
 
 
 _AWK_OPTIONS = _options("", "Fvf", "posix traditional", "field-separator assign file")
