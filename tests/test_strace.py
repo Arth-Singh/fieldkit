@@ -643,8 +643,18 @@ def test_a_data_call_on_a_pipe_or_on_an_unknown_descriptor_is_counted_and_gives_
 
 
 def test_a_descriptor_of_a_deleted_file_names_the_file() -> None:
-    body = f"read({on(3, '/tmp/gone.txt (deleted)')}, {quoted('x')}, 4096) = 1"
-    assert facts(found((7, body))) == [("read", "/tmp/gone.txt", None)]
+    gone = on(3, "/tmp/gone.txt") + "(deleted)"
+    assert facts(
+        found(
+            (7, f"read({gone}, {quoted('x')}, 4096) = 1"),
+            (7, f"openat({cwd('/tmp')}, {quoted('.')}, O_RDWR|O_TMPFILE, 0600) = {gone}"),
+            (7, f"read({on(3, '/tmp/a (deleted)')}, {quoted('x')}, 4096) = 1"),
+        )
+    ) == [
+        ("read", "/tmp/gone.txt", None),
+        ("create", "/tmp/gone.txt", None),
+        ("read", "/tmp/a (deleted)", None),
+    ]
 
 
 def test_a_descriptor_of_a_device_names_its_path() -> None:

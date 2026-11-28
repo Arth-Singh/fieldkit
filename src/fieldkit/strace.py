@@ -15,7 +15,8 @@ before: `PID  SECONDS.MICROS (+  S.NNNNNNNNN) BODY`. A body is one of
 
 Every string is printed in hexadecimal (`"\\x2f\\x74\\x6d\\x70"`), paths too, so a string
 holds no quote and no bracket. A descriptor carries what it is open on: `3<PATH>` for a
-file, `3<UNIX-STREAM:[INODE->PEER,"PATH"]>` or `3<TCP:[LOCAL->REMOTE]>` for a socket, and a
+file (`3<PATH>(deleted)` when the file has no name any more),
+`3<UNIX-STREAM:[INODE->PEER,"PATH"]>` or `3<TCP:[LOCAL->REMOTE]>` for a socket, and a
 hexadecimal text such as `pipe:[INODE]` for anything else. `AT_FDCWD<PATH>` carries the
 working directory.
 
@@ -161,7 +162,8 @@ _CALL = re.compile(rb"([a-z_][a-z0-9_]*)\(")
 _RESUMED = re.compile(rb"<\.\.\. ([a-z_][a-z0-9_]*) resumed>")
 _UNFINISHED = b"<unfinished ...>"
 _RESULT = re.compile(
-    rb"(\?|-?\d+|0x[0-9a-f]+)(?:<(.*)>)?(?: ([A-Z][A-Z0-9_]*) \(.*\)| \(.*\))?", re.DOTALL
+    rb"(\?|-?\d+|0x[0-9a-f]+)(?:<(.*)>(?:\(deleted\))?)?(?: ([A-Z][A-Z0-9_]*) \(.*\)| \(.*\))?",
+    re.DOTALL,
 )
 # A path has at most 4,096 bytes, and each byte is printed with four characters. A longer
 # string in the start of a call is content.
@@ -182,7 +184,7 @@ _INET6_ADDRESS = re.compile(
 _SOCKET_OF_PAIR = re.compile(rb"<[A-Za-z0-9_-]+:\[(\d+)")
 _MESSAGE_NAME = re.compile(rb"msg_name=(\{[^}]*\})")
 _OPEN_HOW = re.compile(rb"flags=([A-Za-z0-9_|]+)")
-_DELETED = " (deleted)"
+_DELETED = b"(deleted)"
 _ESCAPE = b"\\"
 
 _FILE, _SOCKET_PLACE, _OTHER = 0, 1, 2
@@ -357,6 +359,8 @@ def _string(argument: bytes) -> str:
 
 def _annotation(argument: bytes) -> bytes | None:
     """What strace printed between `<` and `>` after a descriptor."""
+    if argument.endswith(_DELETED):
+        argument = argument[: -len(_DELETED)]
     opening = argument.find(b"<")
     if opening < 0 or not argument.endswith(b">"):
         return None
@@ -598,7 +602,7 @@ class _Parser:
             device = annotation.find(b"<")
             text = _text(annotation if device < 0 else annotation[:device])
             if text.startswith("/"):
-                return _FILE, text.removesuffix(_DELETED)
+                return _FILE, text
             if text.startswith("socket:["):
                 return _SOCKET_PLACE, self._socket_address(annotation, text)
             return _OTHER, text.partition(":")[0]
