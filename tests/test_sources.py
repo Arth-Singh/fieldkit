@@ -405,12 +405,21 @@ def test_a_listing_is_sent_again_after_a_server_error(tmp_path: Path) -> None:
     assert (fake_time.sleeps, service.requests) == ([2.0, 4.0], 3)
 
 
-def test_a_refused_request_is_not_sent_again(tmp_path: Path) -> None:
-    service = Unsteady([lambda: httpx.Response(403)])
+def test_a_fetch_is_sent_again_after_a_time_out_answer(tmp_path: Path) -> None:
+    service = Unsteady([lambda: httpx.Response(408), lambda: httpx.Response(408)])
+    fake_time = FakeTime()
+    with unsteady_bucket(tmp_path, service, fake_time) as bucket:
+        assert bucket.fetch("a/b").read_bytes() == b"content"
+    assert (fake_time.sleeps, service.requests) == ([2.0, 4.0], 3)
+
+
+@pytest.mark.parametrize("status", [400, 403, 409])
+def test_a_refused_request_is_not_sent_again(tmp_path: Path, status: int) -> None:
+    service = Unsteady([lambda: httpx.Response(status)])
     fake_time = FakeTime()
     with (
         unsteady_bucket(tmp_path, service, fake_time) as bucket,
-        pytest.raises(httpx.HTTPStatusError, match="403"),
+        pytest.raises(httpx.HTTPStatusError, match=str(status)),
     ):
         bucket.fetch("a/b")
     assert (fake_time.sleeps, service.requests) == ([], 1)

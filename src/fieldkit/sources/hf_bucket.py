@@ -4,8 +4,9 @@ The service limits the number of requests in a time window and answers 429 beyon
 with the seconds to the next window in its `ratelimit` header. The client then waits for
 that window and sends the request again.
 
-A pull of many thousand files meets lost connections and server errors. The client sends
-such a request again, a few times and with a growing wait, before it gives up.
+A pull of many thousand files meets lost connections, time-outs and server errors: the
+file servers answer 408 when a transfer is slow. The client sends such a request again, a
+few times and with a growing wait, before it gives up.
 """
 
 from __future__ import annotations
@@ -160,7 +161,8 @@ class HfBucket:
     def _repeated(self, request: Callable[[], _T]) -> _T:
         """Run a request, and run it again after a failure that can pass.
 
-        Such a failure is a lost connection, a time-out or an answer with a server error.
+        Such a failure is a lost connection, a time-out, or an answer of a time-out (408) or
+        of a server error.
         The last try gives its failure to the caller.
         """
         wait = FIRST_RETRY_WAIT_S
@@ -170,7 +172,7 @@ class HfBucket:
             except httpx.TransportError:
                 pass
             except httpx.HTTPStatusError as error:
-                if not error.response.is_server_error:
+                if not _can_pass(error.response):
                     raise
             self._sleep(wait)
             wait *= 2
@@ -200,6 +202,11 @@ class HfBucket:
         raise RuntimeError(
             f"{url}: the service still limits the rate after {RATE_LIMIT_WAITS} waits"
         )
+
+
+def _can_pass(response: httpx.Response) -> bool:
+    """Tell whether a failed answer can pass when the request is sent again."""
+    return response.is_server_error or response.status_code == httpx.codes.REQUEST_TIMEOUT
 
 
 def _seconds_to_next_window(response: httpx.Response) -> float:
