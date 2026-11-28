@@ -4,7 +4,14 @@ from typing import Any
 import pytest
 
 from fieldkit.model import Effect, ResourceKind
-from fieldkit.streams import StreamEffect, StreamTurn, shell_words, unwrap_shell_command
+from fieldkit.streams import (
+    StreamEffect,
+    StreamTurn,
+    claude_code,
+    codex_exec,
+    shell_words,
+    unwrap_shell_command,
+)
 from fieldkit.streams.claude_code import parse_claude_code
 from fieldkit.streams.codex_exec import agent_messages, command_outputs, parse_codex_exec
 
@@ -23,8 +30,15 @@ def host(name: str) -> StreamEffect:
 # Claude Code records
 
 
-def init(cwd: str | None = CWD, model: str = "model-x") -> dict[str, Any]:
-    record: dict[str, Any] = {"type": "system", "subtype": "init", "model": model}
+def init(
+    cwd: str | None = CWD, model: str = "model-x", session: str = "session-1"
+) -> dict[str, Any]:
+    record: dict[str, Any] = {
+        "type": "system",
+        "subtype": "init",
+        "model": model,
+        "session_id": session,
+    }
     if cwd is not None:
         record["cwd"] = cwd
     return record
@@ -101,7 +115,7 @@ def test_a_tool_use_is_paired_with_its_result_by_id() -> None:
         datetime(2026, 1, 5, 10, 0, 1, tzinfo=UTC),
         datetime(2026, 1, 5, 10, 0, 2, tzinfo=UTC),
     ]
-    assert turn.malformed == 0
+    assert turn.malformed == ()
 
 
 def test_a_result_without_is_error_is_a_success() -> None:
@@ -216,26 +230,87 @@ def test_malformed_claude_code_records_are_skipped_and_counted() -> None:
     ]
     records = [*malformed, *one_call("Bash", command="ls")]
     turn = parse_claude_code(records)
-    assert turn.malformed == len(malformed)
+    assert turn.malformed == tuple(range(len(malformed)))
+    assert turn.unknown == ()
     assert [call.command for call in turn.calls] == ["ls"]
 
 
-def test_records_that_are_not_tool_calls_are_not_malformed() -> None:
+def test_a_claude_code_record_of_an_unknown_type_is_unknown_and_not_malformed() -> None:
+    turn = parse_claude_code([init(), {"type": "hologram"}, *one_call("Bash", command="ls")])
+    assert (turn.unknown, turn.malformed, turn.ignored) == ((1,), (), {})
+    assert [call.command for call in turn.calls] == ["ls"]
+
+
+def test_records_that_are_not_tool_calls_are_ignored_and_counted_by_kind() -> None:
     turn = parse_claude_code(
         [
             init(),
             {"type": "rate_limit_event"},
             {"type": "system", "subtype": "thinking_tokens"},
+            {"type": "system", "subtype": "thinking_tokens"},
+            {"type": "system"},
             {"type": "user", "message": {"role": "user", "content": "plain prompt text"}},
             assistant({"type": "thinking", "thinking": "..."}, {"type": "text", "text": "done"}),
+            {"type": "stream_event", "event": {}},
+            {"type": "tool_progress"},
+            {"type": "auth_status"},
             {"type": "result", "subtype": "success"},
         ]
     )
-    assert turn == StreamTurn(cwd=CWD, model="model-x", calls=(), malformed=0)
+    assert turn == StreamTurn(
+        cwd=CWD,
+        model="model-x",
+        calls=(),
+        ignored={
+            "rate_limit_event": 1,
+            "system/thinking_tokens": 2,
+            "system": 1,
+            "stream_event": 1,
+            "tool_progress": 1,
+            "auth_status": 1,
+            "result": 1,
+        },
+        session="session-1",
+        last_logged=datetime(2026, 1, 5, 10, 0, 0, 250000, tzinfo=UTC),
+    )
+
+
+def test_the_session_and_model_are_those_of_the_first_init() -> None:
+    turn = parse_claude_code([init(session="s1"), init(model="model-y", session="s2")])
+    assert (turn.session, turn.model) == ("s1", "model-x")
+    assert parse_claude_code([assistant()]).session is None
+
+
+def test_the_last_logged_time_is_the_latest_record_time() -> None:
+    turn = parse_claude_code(
+        [
+            init(),
+            assistant(tool_use("a", "Bash", command="ls"), timestamp="2026-01-05T10:00:05Z"),
+            user(tool_result("a"), timestamp="2026-01-05T10:00:09Z"),
+            assistant(timestamp="2026-01-05T10:00:07Z"),
+            assistant(timestamp="yesterday"),
+        ]
+    )
+    assert turn.last_logged == datetime(2026, 1, 5, 10, 0, 9, tzinfo=UTC)
+    assert parse_claude_code([init()]).last_logged is None
+
+
+def test_a_claude_code_call_has_the_position_of_its_first_record() -> None:
+    use = assistant(tool_use("a", "Bash", command="ls"))
+    turn = parse_claude_code(
+        [
+            init(),
+            {"type": "rate_limit_event"},
+            use,
+            assistant(tool_use("b", "Read", file_path="/a"), tool_use("c", "Read", file_path="/b")),
+            use,
+        ]
+    )
+    assert [call.position for call in turn.calls] == [2, 3, 3]
 
 
 def test_an_empty_stream_is_an_empty_turn() -> None:
-    empty = StreamTurn(cwd=None, model=None, calls=(), malformed=0)
+    empty = StreamTurn(cwd=None, model=None, calls=())
     assert parse_claude_code([]) == empty
     assert parse_codex_exec([]) == empty
 
@@ -244,7 +319,8 @@ def test_an_empty_stream_is_an_empty_turn() -> None:
 def test_a_time_that_is_not_usable_gives_a_call_without_time(timestamp: Any) -> None:
     turn = parse_claude_code([assistant(tool_use("t1", "Bash", command="ls"), timestamp=timestamp)])
     assert turn.calls[0].ts is None
-    assert turn.malformed == 0
+    assert turn.last_logged is None
+    assert turn.malformed == ()
 
 
 def test_a_repeated_tool_use_id_is_one_call() -> None:
@@ -346,8 +422,11 @@ def test_a_codex_command_is_one_call_from_its_last_record() -> None:
     )
     assert turn.cwd is None
     assert turn.model is None
-    assert turn.malformed == 0
+    assert turn.session == "t"
+    assert turn.malformed == ()
+    assert turn.ignored == {"turn.completed": 1}
     (call,) = turn.calls
+    assert call.position == 2
     assert call.operation == "command_execution"
     assert call.arguments == {"command": "/bin/zsh -lc 'ls work'"}
     assert call.command == "ls work"
@@ -467,7 +546,8 @@ def test_codex_messages_are_not_calls_and_unknown_items_have_no_effects() -> Non
         ("hologram", None, ()),
     ]
     assert turn.calls[0].arguments == {"server": "s", "tool": "t"}
-    assert turn.malformed == 0
+    assert turn.malformed == ()
+    assert turn.ignored == {"item:agent_message": 1, "item:reasoning": 1}
 
 
 def test_malformed_codex_records_are_skipped_and_counted() -> None:
@@ -480,11 +560,100 @@ def test_malformed_codex_records_are_skipped_and_counted() -> None:
         {"type": "item.completed", "item": {"type": "command_execution", "command": "ls"}},
         {"type": "item.completed", "item": {"id": "item_0", "type": "command_execution"}},
         {"type": "item.started", "item": {"id": "item_0", "type": None}},
+        {"type": "thread.started"},
+        {"type": "thread.started", "thread_id": ""},
     ]
     done = command("completed", "item_9", "ls", exit_code=0, status="completed")
     turn = parse_codex_exec([*malformed, done])
-    assert turn.malformed == len(malformed)
+    assert turn.malformed == tuple(range(len(malformed)))
+    assert turn.session is None
     assert [call.command for call in turn.calls] == ["ls"]
+
+
+def test_codex_records_that_hold_no_call_are_ignored_and_counted_by_kind() -> None:
+    turn = parse_codex_exec(
+        [
+            {"type": "thread.started", "thread_id": "t1"},
+            {"type": "turn.started"},
+            item_record("started", "item_0", "todo_list", items=[]),
+            item_record("completed", "item_0", "todo_list", items=[]),
+            item_record("completed", "item_1", "error", message="m"),
+            {"type": "error", "message": "reconnecting"},
+            {"type": "turn.failed", "error": {"message": "m"}},
+            {"type": "thread.started", "thread_id": "t2"},
+            {"type": "turn.started"},
+            {"type": "turn.completed", "usage": {}},
+            {"type": "session.paused"},
+        ]
+    )
+    assert turn.ignored == {
+        "item:todo_list": 2,
+        "item:error": 1,
+        "error": 1,
+        "turn.failed": 1,
+        "turn.completed": 1,
+    }
+    assert (turn.session, turn.unknown, turn.malformed, turn.calls) == ("t1", (10,), (), ())
+
+
+def test_a_codex_call_has_the_position_of_its_first_record() -> None:
+    done = command("completed", "item_0", "ls", exit_code=0, status="completed")
+    turn = parse_codex_exec(
+        [
+            {"type": "turn.started"},
+            command("started", "item_0", "ls"),
+            command("started", "item_1", "pwd"),
+            done,
+            done,
+        ]
+    )
+    assert [(call.command, call.position) for call in turn.calls] == [
+        ("ls", 1),
+        ("pwd", 2),
+        ("ls", 4),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("kind", "held", "begins"),
+    [
+        ("system/init", set(), False),
+        ("system/init", {"assistant"}, False),
+        ("system/init", {"system/init", "result"}, True),
+        ("result", {"system/init"}, False),
+    ],
+)
+def test_a_claude_code_turn_begins_at_each_init(kind: str, held: set[str], begins: bool) -> None:
+    assert claude_code.FORMAT.begins_turn(kind, held) is begins
+
+
+@pytest.mark.parametrize(
+    ("kind", "held", "begins"),
+    [
+        ("thread.started", set(), False),
+        ("thread.started", {"item.completed"}, False),
+        ("thread.started", {"thread.started"}, True),
+        ("thread.started", {"turn.started"}, True),
+        ("turn.started", set(), False),
+        ("turn.started", {"thread.started"}, False),
+        ("turn.started", {"thread.started", "turn.started"}, True),
+        ("turn.started", {"turn.started"}, True),
+        ("turn.completed", {"turn.started"}, False),
+    ],
+)
+def test_a_codex_turn_begins_at_a_thread_or_at_a_second_turn_start(
+    kind: str, held: set[str], begins: bool
+) -> None:
+    assert codex_exec.FORMAT.begins_turn(kind, held) is begins
+
+
+def test_the_kind_of_a_record() -> None:
+    assert claude_code.record_kind({"type": "system", "subtype": "init"}) == "system/init"
+    assert claude_code.record_kind({"type": "system", "subtype": 3}) == "system"
+    assert claude_code.record_kind({"type": "result", "subtype": "success"}) == "result"
+    assert claude_code.record_kind({"subtype": "init"}) == ""
+    assert codex_exec.record_kind({"type": "turn.started"}) == "turn.started"
+    assert codex_exec.record_kind({"type": None}) == ""
 
 
 def test_values_of_the_wrong_type_inside_an_item_never_raise() -> None:

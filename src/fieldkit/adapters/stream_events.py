@@ -19,7 +19,7 @@ time, keep the order in which the adapter lists them.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -29,20 +29,20 @@ from fieldkit.resources import file_resource, network_resource, service_resource
 from fieldkit.streams import (
     StreamCall,
     StreamEffect,
+    StreamFormat,
     StreamTurn,
+    claude_code,
+    codex_exec,
     normalise_path,
     shell_words,
     unwrap_shell_command,
 )
-from fieldkit.streams.claude_code import parse_claude_code
-from fieldkit.streams.codex_exec import command_outputs, parse_codex_exec
 
-CLAUDE_CODE = "claude-code"
-CODEX = "codex"
-PARSERS: dict[str, Callable[[Iterable[Mapping[str, Any]]], StreamTurn]] = {
-    CLAUDE_CODE: parse_claude_code,
-    CODEX: parse_codex_exec,
+FORMATS: dict[str, StreamFormat] = {
+    stream_format.name: stream_format for stream_format in (claude_code.FORMAT, codex_exec.FORMAT)
 }
+CLAUDE_CODE = claude_code.FORMAT.name
+CODEX = codex_exec.FORMAT.name
 
 CWD_FROM_INIT = "claude-code init.cwd"
 CWD_FROM_PWD = "codex pwd output"
@@ -242,7 +242,7 @@ class CwdEvidence:
         if stream.cwd is not None:
             self.init.add(normalise_path(stream.cwd))
         if harness == CODEX:
-            for command, output in command_outputs(records):
+            for command, output in codex_exec.command_outputs(records):
                 directory = pwd_directory(command, output)
                 if directory is not None:
                     self.pwd.add(directory)

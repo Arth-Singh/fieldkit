@@ -84,7 +84,7 @@ import pyarrow.parquet as pq
 from fieldkit.adapters.stream_events import (
     CLAUDE_CODE,
     CODEX,
-    PARSERS,
+    FORMATS,
     CwdEvidence,
     Mark,
     PendingEvent,
@@ -372,15 +372,15 @@ def _read_transcripts(
                 "which turns.parquet does not list"
             )
         harness = _harness(turn.backend) or harnesses[agent]
-        parser = PARSERS.get(harness) if harness else None
-        if harness is None or parser is None:
+        stream_format = FORMATS.get(harness) if harness else None
+        if harness is None or stream_format is None:
             raise ValueError(
                 f"no log parser for turn {number} of agent {agent!r}: turns.parquet gives "
                 f"backend {turn.backend!r}, known backends are {', '.join(HARNESS_BY_BACKEND)}"
             )
         records, undecodable = _decode(lines)
-        stream = parser(records)
-        malformed += undecodable + stream.malformed
+        stream = stream_format.parse(records)
+        malformed += undecodable + len(stream.malformed)
         logs.append(_TurnLog(turn, harness, stream))
         evidence.add_turn(harness, stream, records)
         if harness == CODEX:

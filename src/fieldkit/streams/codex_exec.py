@@ -14,12 +14,21 @@ state. The item types the parser knows:
 
 An item of any other type is a call without effects. The records have no time and the log
 does not state the directory or the model of the turn.
+
+The other records: `thread.started` gives `thread_id`, the session of the turn, and
+`turn.started` marks where a turn begins. The parser ignores `turn.completed`,
+`turn.failed`, `error`, and the item records of the items that are not tool calls; the
+kind of such an item record is `item:<item type>`. A record of any other type is unknown.
+
+`FORMAT` begins a turn at `thread.started`, and at a `turn.started` that does not follow
+the `thread.started` of its own turn.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
+from itertools import starmap
 from typing import Any
 
 from fieldkit.model import Effect
@@ -27,6 +36,7 @@ from fieldkit.streams import (
     WEB_SEARCH,
     StreamCall,
     StreamEffect,
+    StreamFormat,
     StreamTurn,
     file_effect,
     network_effect,
@@ -36,6 +46,11 @@ from fieldkit.streams import (
 
 ITEM_RECORDS = frozenset({"item.started", "item.updated", "item.completed"})
 COMPLETED_RECORD = "item.completed"
+THREAD_STARTED = "thread.started"
+TURN_STARTED = "turn.started"
+RECORD_TYPES = frozenset(
+    {THREAD_STARTED, TURN_STARTED, "turn.completed", "turn.failed", "error", *ITEM_RECORDS}
+)
 COMMAND_EXECUTION = "command_execution"
 FILE_CHANGE = "file_change"
 AGENT_MESSAGE = "agent_message"
@@ -64,31 +79,63 @@ def parse_codex_exec(records: Iterable[Mapping[str, Any]]) -> StreamTurn:
     An item that started and never completed is a call with status None.
     """
     items: list[_Item] = []
-    open_positions: dict[str, int] = {}
-    malformed = 0
-    for record in records:
+    # The position of the first record of each item in `items`.
+    first_records: list[int] = []
+    open_items: dict[str, int] = {}
+    malformed: list[int] = []
+    unknown: list[int] = []
+    ignored: dict[str, int] = {}
+    session: str | None = None
+    for position, record in enumerate(records):
         if not isinstance(record, Mapping) or not isinstance(record.get("type"), str):
-            malformed += 1
+            malformed.append(position)
             continue
-        if record["type"] not in ITEM_RECORDS:
+        kind = record["type"]
+        if kind == THREAD_STARTED:
+            thread = record.get("thread_id")
+            if not isinstance(thread, str) or not thread:
+                malformed.append(position)
+            elif session is None:
+                session = thread
+            continue
+        if kind not in ITEM_RECORDS:
+            if kind not in RECORD_TYPES:
+                unknown.append(position)
+            elif kind != TURN_STARTED:
+                ignored[kind] = ignored.get(kind, 0) + 1
             continue
         item = _item(record.get("item"))
         if item is None:
-            malformed += 1
+            malformed.append(position)
             continue
         if item.kind in NOT_CALLS:
+            label = f"item:{item.kind}"
+            ignored[label] = ignored.get(label, 0) + 1
             continue
-        position = open_positions.get(item.item_id)
-        if position is None:
-            open_positions[item.item_id] = len(items)
+        index = open_items.get(item.item_id)
+        if index is None:
+            open_items[item.item_id] = len(items)
             items.append(item)
+            first_records.append(position)
         else:
-            items[position] = item
-        if record["type"] == COMPLETED_RECORD:
-            del open_positions[item.item_id]
+            items[index] = item
+        if kind == COMPLETED_RECORD:
+            del open_items[item.item_id]
     return StreamTurn(
-        cwd=None, model=None, calls=tuple(_call(item) for item in items), malformed=malformed
+        cwd=None,
+        model=None,
+        calls=tuple(starmap(_call, zip(items, first_records, strict=True))),
+        malformed=tuple(malformed),
+        unknown=tuple(unknown),
+        ignored=ignored,
+        session=session,
     )
+
+
+def record_kind(record: Mapping[str, Any]) -> str:
+    """Name the kind of a record: its `type`. A record without a type has the empty kind."""
+    kind = record.get("type")
+    return kind if isinstance(kind, str) else ""
 
 
 def command_outputs(records: Iterable[Mapping[str, Any]]) -> Iterator[tuple[str, str]]:
@@ -127,7 +174,7 @@ def _item(fields: object) -> _Item | None:
     return _Item(item_id, kind, fields)
 
 
-def _call(item: _Item) -> StreamCall:
+def _call(item: _Item, position: int) -> StreamCall:
     status = _status(item.fields)
     return StreamCall(
         operation=item.kind,
@@ -143,6 +190,7 @@ def _call(item: _Item) -> StreamCall:
         ts=None,
         ended=None,
         effects=_effects(item) if status in (0, None) else (),
+        position=position,
     )
 
 
@@ -178,3 +226,11 @@ def _change_effect(change: object) -> StreamEffect | None:
     kind = change.get("kind")
     effect = CHANGE_EFFECTS.get(kind) if isinstance(kind, str) else None
     return None if effect is None else file_effect(change.get("path"), effect, None)
+
+
+FORMAT = StreamFormat(
+    name="codex",
+    parse=parse_codex_exec,
+    kind=record_kind,
+    starts=(THREAD_STARTED, TURN_STARTED),
+)

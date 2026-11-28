@@ -7,13 +7,18 @@ Claude Code `stream-json` output and `fieldkit.streams.codex_exec` reads Codex
 A call carries the effects that the log states directly through a structured tool call,
 such as the file that a `Write` call names. The log does not state the effects of a shell
 command. Those come from static analysis of `StreamCall.command`.
+
+The parsers are lenient: a record they cannot read does not stop them. `StreamTurn` says
+which records those were, so a caller can choose to stop. Each module also gives a
+`StreamFormat`, which says how a file of many turns divides into turns.
 """
 
 from __future__ import annotations
 
 import posixpath
 import shlex
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 from urllib.parse import urlsplit
@@ -54,6 +59,9 @@ class StreamCall:
 
     `effects` is empty when the log reports that the call failed. A call without a logged
     result keeps its effects, because the log does not say that it failed.
+
+    `position` is the index, among the records of the turn, of the first record that
+    holds the call.
     """
 
     operation: str
@@ -63,20 +71,55 @@ class StreamCall:
     ts: datetime | None
     ended: datetime | None
     effects: tuple[StreamEffect, ...]
+    position: int
 
 
 @dataclass(frozen=True)
 class StreamTurn:
     """The tool calls of one turn in log order.
 
-    `cwd` is the directory in which the turn started. `malformed` counts the records that
-    were skipped because a key was missing or had the wrong type.
+    `cwd` is the directory in which the turn started, `model` the model it started with and
+    `session` the id of the session or thread that the log names. `last_logged` is the
+    latest time that a record of the turn holds, when the format times its records.
+
+    Each record of the turn is read, ignored or skipped. The parser ignores a record of a
+    kind that the format has and that holds no tool call: `ignored` counts those records
+    by kind. It skips the others. `malformed` holds the positions of the records of a
+    known kind that lack a key or have a value of the wrong type. `unknown` holds the
+    positions of the records of a kind that the parser does not know.
     """
 
     cwd: str | None
     model: str | None
     calls: tuple[StreamCall, ...]
-    malformed: int = 0
+    malformed: tuple[int, ...] = ()
+    unknown: tuple[int, ...] = ()
+    ignored: dict[str, int] = field(default_factory=dict)
+    session: str | None = None
+    last_logged: datetime | None = None
+
+
+@dataclass(frozen=True)
+class StreamFormat:
+    """One log format: its name, its parser, and the records at which a turn begins.
+
+    `kind` names the kind of a record. `starts` lists the kinds of record that begin a
+    turn, from the outermost to the innermost. A record of one of these kinds begins a new
+    turn when the current turn already holds a record of that kind or of an inner kind.
+    So a Codex `turn.started` right after its `thread.started` stays in the same turn.
+    """
+
+    name: str
+    parse: Callable[[Iterable[Mapping[str, Any]]], StreamTurn]
+    kind: Callable[[Mapping[str, Any]], str]
+    starts: tuple[str, ...]
+
+    def begins_turn(self, kind: str, held: set[str]) -> bool:
+        """Return whether a record of `kind` begins a new turn. `held` holds the kinds of
+        the records of the current turn."""
+        if kind not in self.starts:
+            return False
+        return any(start in held for start in self.starts[self.starts.index(kind) :])
 
 
 def shell_words(command: str) -> list[str] | None:
