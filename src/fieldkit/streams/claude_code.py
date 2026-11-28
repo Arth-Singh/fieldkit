@@ -13,8 +13,10 @@ The records the parser reads:
 The parser ignores the records of the other kinds that the format has: `result`,
 `stream_event`, `rate_limit_event`, `tool_progress`, `auth_status`, and `system` records of
 any subtype but `init`. The kind of a `system` record is `system/<subtype>`. A record of any
-other type is unknown. The tool calls of a subagent are in the same stream, in records with
-a `parent_tool_use_id`. They are calls of the turn like the others.
+other type is unknown. A `tool_result` block whose call the turn does not hold is counted
+among the ignored as `tool_result without its call`. The tool calls of a subagent are in the
+same stream, in records with a `parent_tool_use_id`. They are calls of the turn like the
+others.
 
 `FORMAT` begins a turn at each `init` record. Claude Code prints one when a run starts,
 and again when the same session takes up a new query, such as after a background task.
@@ -49,6 +51,7 @@ PATH_KEYS = ("file_path", "notebook_path")
 ERROR_STATUS = 1
 SYSTEM = "system"
 INIT = "system/init"
+UNPAIRED_RESULT = "tool_result without its call"
 MESSAGE_TYPES = frozenset({"assistant", "user"})
 KNOWN_TYPES = frozenset(
     {
@@ -111,6 +114,9 @@ def parse_claude_code(records: Iterable[Mapping[str, Any]]) -> StreamTurn:
         elif taken is _Taken.IGNORED:
             kind = record_kind(record)
             ignored[kind] = ignored.get(kind, 0) + 1
+    unpaired = sum(1 for use_id in state.failed if use_id not in state.uses)
+    if unpaired:
+        ignored[UNPAIRED_RESULT] = unpaired
     return StreamTurn(
         cwd=state.turn_cwd,
         model=state.model,

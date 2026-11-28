@@ -84,7 +84,8 @@ class StreamTurn:
 
     Each record of the turn is read, ignored or skipped. The parser ignores a record of a
     kind that the format has and that holds no tool call: `ignored` counts those records
-    by kind. It skips the others. `malformed` holds the positions of the records of a
+    by kind, and a parser can count there other parts of the log that it leaves out. It
+    skips the others. `malformed` holds the positions of the records of a
     known kind that lack a key or have a value of the wrong type. `unknown` holds the
     positions of the records of a kind that the parser does not know.
     """

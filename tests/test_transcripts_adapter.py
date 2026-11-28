@@ -217,6 +217,13 @@ def test_a_call_without_a_result_can_have_run_to_the_last_time_of_its_turn(
     assert [row[1] for row in footprints(bundle)] == ["file://shared/lab/run/half.txt"]
 
 
+def test_a_result_in_a_later_turn_than_its_call_is_counted(tmp_path: Path) -> None:
+    write(tmp_path / "Ada.jsonl", [init(), bash("a", 1, "ls"), init("s2"), result("a", 2)])
+    bundle = claude(tmp_path)
+    assert calls(bundle) == [("call/Ada/1/0", "ls", None)]
+    assert ignored(bundle) == {"Ada": {"tool_result without its call": 1}}
+
+
 def test_a_failed_call_has_no_footprint(tmp_path: Path) -> None:
     write(
         tmp_path / "Ada.jsonl",
@@ -309,6 +316,12 @@ def test_a_run_of_several_agents_with_an_untimed_call_is_refused(tmp_path: Path)
     write(tmp_path / "Bob.jsonl", [init(), bash("a", None, "ls")])
     with pytest.raises(ValueError, match="1 of 2 calls of this run of 2 agents have no time"):
         claude(tmp_path)
+
+
+def test_an_agent_whose_turns_name_two_models_has_no_model(tmp_path: Path) -> None:
+    write(tmp_path / "Ada.jsonl", [init(model="model-x"), init(model="model-y"), init()])
+    (actor,) = claude(tmp_path).actors
+    assert (actor.model, actor.attributes["models"]) == (None, ["model-x", "model-y"])
 
 
 def test_directories_that_disagree_give_no_shell_cwd(tmp_path: Path) -> None:
@@ -438,6 +451,7 @@ def test_a_codex_run_of_two_agents_without_calls_is_accepted(tmp_path: Path) -> 
         ({"Ada/.keep": ""}, "Ada holds no log files"),
         ({"Ada/notes.txt": ""}, "notes.txt is not a log file"),
         ({"Ada/sub/1.jsonl": ""}, "sub is not a log file"),
+        ({"Ada/2.jsonl/1.jsonl": ""}, "2.jsonl is not a log file"),
     ],
 )
 def test_a_run_directory_that_does_not_follow_the_layout_is_refused(

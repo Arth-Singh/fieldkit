@@ -323,6 +323,14 @@ def test_a_time_that_is_not_usable_gives_a_call_without_time(timestamp: Any) -> 
     assert turn.malformed == ()
 
 
+def test_a_result_whose_call_is_not_in_the_turn_is_counted_as_ignored() -> None:
+    turn = parse_claude_code(
+        [init(), user(tool_result("gone")), user(tool_result("gone")), *one_call("Bash")]
+    )
+    assert turn.ignored == {"tool_result without its call": 1}
+    assert [call.status for call in turn.calls] == [0]
+
+
 def test_a_repeated_tool_use_id_is_one_call() -> None:
     use = assistant(tool_use("t1", "Bash", command="ls"))
     assert len(parse_claude_code([use, use, user(tool_result("t1"))]).calls) == 1
