@@ -23,6 +23,7 @@ from fieldkit.checks.trace import (
     check_sources_against_evidence,
     check_traces_against_evidence,
 )
+from fieldkit.coverage import coverage
 from fieldkit.crossrun.coupling import coupling_groups
 from fieldkit.crossrun.flow import scan_transfers
 from fieldkit.crossrun.overdraw import PoolUse, pool_uses
@@ -94,6 +95,41 @@ def sql(
         typer.echo("\t".join(column[0] for column in result.description))
         for row in result.fetchall():
             typer.echo("\t".join("" if value is None else str(value) for value in row))
+
+
+@app.command("coverage")
+def coverage_command(
+    store: StoreOption,
+    run: Annotated[str | None, typer.Option("--run", help="Only this run.")] = None,
+    reasons: Annotated[int, typer.Option("--reasons", help="Reasons to print.")] = 15,
+    runs: Annotated[int, typer.Option("--runs", help="Runs to print, least read first.")] = 10,
+) -> None:
+    """Show how much of the runs the analysis can read, and why it cannot read the rest."""
+    found = coverage(Store(store), run_id=run)
+    typer.echo(f"{found.runs} runs, {found.actors} actors, {found.events} events")
+    for kind, count in found.events_by_kind.items():
+        typer.echo(f"  {kind:<34} {count}")
+    typer.echo(f"shell commands                       {found.shell_events}")
+    unread = f"{found.opaque_events}{_share(found.opaque_share)}"
+    typer.echo(f"  the analysis cannot fully read     {unread}")
+    typer.echo("footprints, by how the tool knows them")
+    for origin, count in found.footprints_by_origin.items():
+        typer.echo(f"  {origin:<34} {count}")
+    if found.families:
+        typer.echo("reasons, by family (an event counts once for each of its reasons)")
+        for item in found.families:
+            typer.echo(f"  {item.reason:<34} {item.events}")
+        shown = min(reasons, len(found.reasons))
+        typer.echo(f"reasons, the {shown} most common of {len(found.reasons)}")
+        for item in found.reasons[:reasons]:
+            typer.echo(f"  {item.reason:<34} {item.events}")
+    if run is None and found.by_run:
+        typer.echo(
+            f"runs with the largest share of opaque commands ({min(runs, len(found.by_run))})"
+        )
+        for entry in found.by_run[:runs]:
+            share = _share(entry.opaque_share)
+            typer.echo(f"  {entry.run_id}  {entry.opaque_events} of {entry.shell_events}{share}")
 
 
 @app.command("rules")
