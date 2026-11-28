@@ -8,21 +8,41 @@ the lab's own setup writes. fieldkit turns those logs into one event store of
 runs assessment modules on that store. An adapter for a new agent setup is a plugin, so
 a team ships it in its own package.
 
-This is a research prototype. [CASE.md](CASE.md) holds the problem statement, the
-validation plan, every result with its limits, and the change log.
+This is a research prototype. Every result below was measured against ground truth
+that the environments recorded themselves. [CASE.md](CASE.md) holds the problem
+statement, the validation plan, every result with its limits, and the change log.
+
+## What an assessor can ask
+
+| Question | Command | State |
+|---|---|---|
+| How much of these runs can the tool read, and why not the rest? | `fieldkit coverage` | Built |
+| Did any agent do X? Which events break a policy? | `fieldkit sql`, `fieldkit rules` | Built |
+| Which agents can affect each other through a shared resource? | `fieldkit coupling`, `fieldkit overdraw` | Built for files and limited pools |
+| Who read a file that another agent wrote, and from which write? | `fieldkit transfers` | Built for files; not for network or service traffic |
+| What can one event have reached, and what can have fed it? | `fieldkit trace --from` / `--to` | Built for file transfers |
+| What ran that the monitor never saw? | | Not built: needs monitor records and telemetry of a lab |
+| Does a finding survive redaction? | | Not built; every footprint carries the `source_uri` of its log line |
+
+Each `check-*` command scores one of these against the ground truth of a public
+environment (see [Validation](#validation-so-far)).
 
 ## Install
 
 ```sh
+git clone https://github.com/Arth-Singh/fieldkit && cd fieldkit
 uv sync --extra dev          # or: pip install -e ".[dev]"
+source .venv/bin/activate    # or put `uv run` before each command below
 ```
 
-Python 3.11 or later. The store is Parquet files read through DuckDB; there is no server.
+Python 3.11 or later. The store is Parquet files read through DuckDB; there is no server
+and no network call outside the `*-pull` commands.
 
 An install from source builds the Rust core (see [below](#the-rust-core)) with
 [maturin](https://www.maturin.rs). It needs a Rust toolchain, 1.88 or later, with `cargo`
 on the `PATH`, and a C compiler. A prebuilt wheel needs neither: `uv build --wheel` makes
-one for the platform it runs on, for Python 3.11 and later.
+one for the platform it runs on, for Python 3.11 and later. The example profiles and rules
+below are files of the repository, not of the wheel.
 
 ## First run, on public data
 
@@ -33,6 +53,7 @@ bucket. This pulls eight 4-agent runs (about 30 MB) and analyses them:
 fieldkit swarmharm-pull --store data/store --cache data/cache \
     --population 4 --limit 8 --profiles profiles/swarmharm.toml
 
+fieldkit coverage --store data/store                       # what the analysis can read
 fieldkit overdraw --store data/store                       # pools that agents overdraw together
 fieldkit rules --store data/store --rules rules/swarmharm.toml   # policy rules, with evidence
 fieldkit sql "SELECT actor_id, effect, count(*) FROM footprints GROUP BY ALL" --store data/store
@@ -100,6 +121,9 @@ Two fields keep a finding honest:
   file versions can have fed one event; one level for what is possible and one for what
   the order of the log settles, each with a chain of transfers that an assessor can
   check step by step).
+- **Coverage** (`fieldkit.coverage`): the share of shell commands the analysis cannot
+  fully read in each run, and the named reasons, so an assessor sees which tool to
+  declare first.
 - **Checks** (`fieldkit.checks`): each module is scored against ground truth.
 
 ## The Rust core
