@@ -6,7 +6,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
 
-use super::{CarryingVersion, Reach, ReachedActor, Step, Trace};
+use super::{CarryingVersion, Reach, ReachedActor, Step, Trace, events_of, step};
 use crate::flow::run::{Followed, Link, Occurrence, RunRows, compare_times};
 
 /// An event that may hold the seed: from when, and after how many steps at that moment.
@@ -97,25 +97,7 @@ impl<'a> Graph<'a> {
         followed: &'a Followed,
         seeds: &[Occurrence],
     ) -> Result<Self, String> {
-        let mut events: HashMap<u32, Occurrence> = HashMap::new();
-        let occurrences = (followed.links.iter())
-            .flat_map(|link| [link.read, link.write])
-            .chain(followed.writes.iter().map(|write| write.at))
-            .chain(seeds.iter().copied());
-        for occurrence in occurrences {
-            let name = rows.event_name(occurrence.event);
-            if occurrence.end < occurrence.start {
-                return Err(format!(
-                    "event '{name}' ends before it begins: its ts_error_s is negative"
-                ));
-            }
-            let known = events.entry(occurrence.event).or_insert(occurrence);
-            if *known != occurrence {
-                return Err(format!(
-                    "the rows of event '{name}' do not agree on its actor or its sequence number"
-                ));
-            }
-        }
+        let events = events_of(rows, followed, seeds)?;
 
         let mut by_rank: Vec<u32> = events.keys().copied().collect();
         by_rank.sort_by(|a, b| {
@@ -383,7 +365,7 @@ impl<'a> Graph<'a> {
     fn possible_chain(&self, possible: &Possible, mut event: u32) -> (u32, Vec<Step>) {
         let mut steps = Vec::new();
         while let Some(index) = possible.labels[&event].via {
-            steps.push(self.step(index));
+            steps.push(step(self.rows, &self.links[index]));
             event = possible.first[&self.links[index].write.actor];
         }
         steps.reverse();
@@ -396,7 +378,7 @@ impl<'a> Graph<'a> {
         let mut steps = Vec::new();
         while !self.seeds.contains(&event) {
             let index = certain.via[&event];
-            steps.push(self.step(index));
+            steps.push(step(self.rows, &self.links[index]));
             let write = self.links[index].write;
             event = if self.seeds.contains(&write.event) {
                 write.event
@@ -406,17 +388,6 @@ impl<'a> Graph<'a> {
         }
         steps.reverse();
         (event, steps)
-    }
-
-    fn step(&self, index: usize) -> Step {
-        let link = &self.links[index];
-        Step {
-            writer: Arc::clone(self.rows.actor_name(link.write.actor)),
-            write_event: Arc::clone(self.rows.event_name(link.write.event)),
-            resource: Arc::clone(self.rows.resource_name(link.resource)),
-            reader: Arc::clone(self.rows.actor_name(link.read.actor)),
-            read_event: Arc::clone(self.rows.event_name(link.read.event)),
-        }
     }
 }
 

@@ -11,7 +11,10 @@ use arrow_array::{
     ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
 };
 use fieldkit_core::Error;
-use fieldkit_core::trace::{Reach, RunEvents, Trace, TraceOptions, sources_of, trace_forward};
+use fieldkit_core::trace::{
+    BackwardTrace, Feed, Reach, RunEvents, Trace, TraceOptions, sources_of, trace_backward,
+    trace_forward,
+};
 use parquet::arrow::ArrowWriter;
 use tempfile::TempDir;
 
@@ -503,5 +506,299 @@ fn rows_of_one_event_that_name_two_actors_are_an_error() {
     assert_eq!(
         error.to_string(),
         "run 'r': the rows of event '1' do not agree on its actor or its sequence number"
+    );
+}
+
+/// The trace backward from one event of the run `RUN`.
+fn trace_to(events: &[Event], event_id: &str) -> BackwardTrace {
+    let store = store_of(events);
+    let mut found = trace_backward(store.path(), &options(), &[events_of(RUN, &[event_id])])
+        .expect("the store is valid");
+    found
+        .pop()
+        .and_then(|mut traces| traces.pop())
+        .expect("one event was named")
+}
+
+/// A feed as (moment, steps as (write event, read event)).
+type FeedFacts = (f64, Vec<(String, String)>);
+
+fn feed_facts(feed: &Feed) -> FeedFacts {
+    let steps = feed
+        .steps
+        .iter()
+        .map(|step| (step.write_event.to_string(), step.read_event.to_string()))
+        .collect();
+    (feed.moment, steps)
+}
+
+fn feed(moment: f64, steps: &[(&str, &str)]) -> FeedFacts {
+    let steps = steps
+        .iter()
+        .map(|(write, read)| (write.to_string(), read.to_string()))
+        .collect();
+    (moment, steps)
+}
+
+/// The source actors as (actor, possible feed, certain feed).
+fn source_actors(found: &BackwardTrace) -> Vec<(&str, FeedFacts, Option<FeedFacts>)> {
+    found
+        .actors
+        .iter()
+        .map(|actor| {
+            (
+                &*actor.actor,
+                feed_facts(&actor.possible),
+                actor.certain.as_ref().map(feed_facts),
+            )
+        })
+        .collect()
+}
+
+/// The versions as (write event, file, certain).
+fn version_facts(found: &BackwardTrace) -> Vec<(&str, &str, bool)> {
+    found
+        .versions
+        .iter()
+        .map(|version| (&*version.write_event, &*version.resource, version.certain))
+        .collect()
+}
+
+/// The relay, and a later event of c without footprints.
+fn relay_and_after(spans: [Option<(f64, f64)>; 5]) -> Vec<Event> {
+    let mut events = relay([spans[0], spans[1], spans[2], spans[3]]);
+    events.push(event(5, "c", spans[4], &[]));
+    events
+}
+
+#[test]
+fn the_trace_backward_finds_the_actors_and_versions_behind_an_event() {
+    let spans = [(0.0, 1.0), (2.0, 3.0), (4.0, 5.0), (6.0, 7.0), (8.0, 9.0)].map(Some);
+    let found = trace_to(&relay_and_after(spans), "5");
+    assert!(found.timed);
+    assert_eq!(
+        source_actors(&found),
+        [
+            (
+                "b",
+                feed(5.0, &[("3", "4")]),
+                Some(feed(4.0, &[("3", "4")]))
+            ),
+            (
+                "a",
+                feed(1.0, &[("1", "2"), ("3", "4")]),
+                Some(feed(0.0, &[("1", "2"), ("3", "4")]))
+            ),
+        ]
+    );
+    assert_eq!(version_facts(&found), [("1", F, true), ("3", G, true)]);
+}
+
+#[test]
+fn the_reads_of_the_event_itself_feed_it_possibly_and_not_certainly() {
+    let spans = [(0.0, 1.0), (2.0, 3.0), (4.0, 5.0), (6.0, 7.0), (8.0, 9.0)].map(Some);
+    let found = trace_to(&relay_and_after(spans), "4");
+    assert_eq!(
+        source_actors(&found),
+        [
+            ("b", feed(5.0, &[("3", "4")]), None),
+            ("a", feed(1.0, &[("1", "2"), ("3", "4")]), None),
+        ]
+    );
+    assert_eq!(version_facts(&found), [("1", F, false), ("3", G, false)]);
+}
+
+#[test]
+fn a_run_without_times_is_traced_backward_on_the_sequence_numbers() {
+    let found = trace_to(&relay_and_after([None; 5]), "5");
+    assert!(!found.timed);
+    assert_eq!(
+        source_actors(&found),
+        [
+            (
+                "b",
+                feed(3.0, &[("3", "4")]),
+                Some(feed(3.0, &[("3", "4")]))
+            ),
+            (
+                "a",
+                feed(1.0, &[("1", "2"), ("3", "4")]),
+                Some(feed(1.0, &[("1", "2"), ("3", "4")]))
+            ),
+        ]
+    );
+}
+
+#[test]
+fn an_event_that_reads_and_writes_passes_on_possibly_and_not_certainly_backward() {
+    let events = [
+        event(1, "a", None, &[("write", F)]),
+        event(2, "b", None, &[("read", F), ("write", G)]),
+        event(3, "c", None, &[("read", G)]),
+        event(4, "c", None, &[]),
+    ];
+    let found = trace_to(&events, "4");
+    assert_eq!(
+        source_actors(&found),
+        [
+            (
+                "b",
+                feed(2.0, &[("2", "3")]),
+                Some(feed(2.0, &[("2", "3")]))
+            ),
+            ("a", feed(1.0, &[("1", "2"), ("2", "3")]), None),
+        ]
+    );
+    assert_eq!(version_facts(&found), [("1", F, false), ("2", G, true)]);
+}
+
+#[test]
+fn a_write_of_another_actor_during_the_read_feeds_possibly_and_not_certainly() {
+    let events = [
+        event(1, "a", Some((0.0, 1.0)), &[("write", F)]),
+        event(2, "c", Some((4.0, 6.0)), &[("write", F)]),
+        event(3, "b", Some((5.0, 9.0)), &[("read", F)]),
+        event(4, "b", Some((10.0, 11.0)), &[]),
+    ];
+    let found = trace_to(&events, "4");
+    assert_eq!(
+        source_actors(&found),
+        [
+            ("c", feed(6.0, &[("2", "3")]), None),
+            ("a", feed(1.0, &[("1", "3")]), None),
+        ]
+    );
+}
+
+#[test]
+fn what_the_actor_of_the_event_wrote_is_no_origin_and_no_version() {
+    let events = [
+        event(1, "c", None, &[("write", F)]),
+        event(2, "b", None, &[("read", F)]),
+        event(3, "b", None, &[("write", G)]),
+        event(4, "c", None, &[("read", G)]),
+        event(5, "c", None, &[]),
+    ];
+    let found = trace_to(&events, "5");
+    assert_eq!(
+        source_actors(&found),
+        [(
+            "b",
+            feed(3.0, &[("3", "4")]),
+            Some(feed(3.0, &[("3", "4")]))
+        )]
+    );
+    assert_eq!(version_facts(&found), [("3", G, true)]);
+}
+
+#[test]
+fn a_transfer_feeds_possibly_up_to_the_instant_the_event_ends_and_certainly_before_it_begins() {
+    let run = |event_span: (f64, f64)| {
+        [
+            event(1, "a", Some((0.0, 1.0)), &[("write", F)]),
+            event(2, "b", Some((2.0, 3.0)), &[("read", F)]),
+            event(3, "b", Some(event_span), &[]),
+        ]
+    };
+    // The read begins at the instant the event ends.
+    let met = trace_to(&run((1.5, 2.0)), "3");
+    assert_eq!(source_actors(&met), [("a", feed(1.0, &[("1", "2")]), None)]);
+    // The read begins after the event ended.
+    assert_eq!(source_actors(&trace_to(&run((1.5, 1.9)), "3")), []);
+    // The read ends at the instant the event begins.
+    let touching = trace_to(&run((3.0, 4.0)), "3");
+    assert_eq!(
+        source_actors(&touching),
+        [("a", feed(1.0, &[("1", "2")]), None)]
+    );
+    // The read ended before the event began.
+    let before = trace_to(&run((3.5, 4.0)), "3");
+    assert_eq!(
+        source_actors(&before),
+        [(
+            "a",
+            feed(1.0, &[("1", "2")]),
+            Some(feed(0.0, &[("1", "2")]))
+        )]
+    );
+}
+
+#[test]
+fn a_write_that_began_after_the_event_ended_is_no_origin_also_when_its_read_began_before() {
+    let events = [
+        event(1, "a", Some((5.0, 8.0)), &[("write", F)]),
+        event(2, "b", Some((2.0, 9.0)), &[("read", F)]),
+        event(3, "b", Some((3.0, 4.0)), &[]),
+    ];
+    assert_eq!(source_actors(&trace_to(&events, "3")), []);
+    assert_eq!(version_facts(&trace_to(&events, "3")), []);
+}
+
+#[test]
+fn the_witness_is_the_chain_that_leaves_the_actor_last() {
+    let events = [
+        event(1, "a", Some((0.0, 1.0)), &[("write", F)]),
+        event(2, "a", Some((4.0, 5.0)), &[("write", G)]),
+        event(3, "b", Some((6.0, 7.0)), &[("read", F), ("read", G)]),
+        event(4, "b", Some((8.0, 9.0)), &[]),
+    ];
+    let found = trace_to(&events, "4");
+    assert_eq!(
+        source_actors(&found),
+        [(
+            "a",
+            feed(5.0, &[("2", "3")]),
+            Some(feed(4.0, &[("2", "3")]))
+        )]
+    );
+    assert_eq!(version_facts(&found), [("1", F, true), ("2", G, true)]);
+}
+
+#[test]
+fn the_traces_backward_from_events_of_several_runs_come_from_one_call() {
+    let store = TempDir::new().expect("a temporary directory can be made");
+    write_run(&store, "r", &relay_and_after([None; 5]));
+    write_run(
+        &store,
+        "s",
+        &[
+            event(1, "x", None, &[("write", F)]),
+            event(2, "y", None, &[("read", F)]),
+        ],
+    );
+    let events = [events_of("s", &["2", "1"]), events_of("r", &["5"])];
+    let found = trace_backward(store.path(), &options(), &events).expect("the store is valid");
+    let actors: Vec<Vec<Vec<&str>>> = found
+        .iter()
+        .map(|run| {
+            run.iter()
+                .map(|trace| trace.actors.iter().map(|actor| &*actor.actor).collect())
+                .collect()
+        })
+        .collect();
+    assert_eq!(actors, [vec![vec!["x"], vec![]], vec![vec!["b", "a"]]]);
+}
+
+#[test]
+fn a_trace_backward_from_an_event_that_the_run_does_not_hold_is_an_error_that_names_it() {
+    let store = store_of(&relay([None; 4]));
+    let error = trace_backward(store.path(), &options(), &[events_of(RUN, &["9"])])
+        .expect_err("the event is not in the run");
+    assert!(matches!(error, Error::Run { .. }), "{error:?}");
+    assert!(error.to_string().contains("no event '9'"), "{error}");
+}
+
+#[test]
+fn a_trace_backward_refuses_an_event_that_ends_before_it_begins() {
+    let events = [
+        event(1, "a", Some((0.0, 1.0)), &[("write", F)]),
+        event(2, "b", Some((3.0, 2.0)), &[("read", F)]),
+    ];
+    let store = store_of(&events);
+    let error = trace_backward(store.path(), &options(), &[events_of(RUN, &["2"])])
+        .expect_err("the span is not valid");
+    assert!(
+        error.to_string().contains("ends before it begins"),
+        "{error}"
     );
 }

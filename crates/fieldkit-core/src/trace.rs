@@ -79,18 +79,61 @@
 //! label; among equal ones, through the transfer that comes first in the scan result. It
 //! continues at the first event of the writer. A seed event has the empty chain.
 //!
+//! # The trace backward
+//!
+//! An incident starts at the other end: an event is bad, and the question is which
+//! earlier events of other actors can have fed it. [`trace_backward`] answers with the
+//! same rules, read the other way. A write event `S` of another actor is an origin of an
+//! event `E`
+//!
+//! - possibly, when the trace forward from `S` lets the actor of `E` hold the seed from a
+//!   moment that is not after `E` (`possible_from <= E.end`);
+//! - certainly, when it lets the actor of `E` hold the seed certainly before `E` begins
+//!   (`certain_from < E.start`).
+//!
+//! The result does not list the origins: an actor can have many, also write events whose
+//! files nobody read, because the actor wrote something else later. It gives, for each
+//! actor with an origin, one moment for each level, and the file versions that lie on a
+//! chain of transfers into `E`. They state the same relation:
+//!
+//! - a write event of the actor is a possible origin when it began at the moment of the
+//!   possible level, or earlier;
+//! - a write event of the actor is a certain origin when it ended before the moment of the
+//!   certain level, or when it wrote a version that is marked certain.
+//!
+//! The witness of an actor at a level is one chain of transfers from a write event of the
+//! actor to a read of the actor of `E`. It is the chain that leaves the actor last: at the
+//! possible level through the transfer that gives the latest moment, then the fewest
+//! steps at that moment, then the transfer that comes first in the scan result; at the
+//! certain level through the transfer whose write began last, then the first in the scan
+//! result. The trace forward from the first write event of the chain holds step by step.
+//!
+//! Writes of the actor of `E` are no origins and no versions of the result: what that
+//! actor wrote and read again, it held before.
+//!
 //! # How it is computed
 //!
-//! The possible level is a shortest-path search (Dijkstra) over the events. It is exact
-//! because a step never gives a smaller label than it starts from, and a smaller start
-//! never gives a larger result. The certain level is one pass over the transfers in the
-//! order of the end of their read: a certain transfer ends after everything it depends
-//! on. Both need spans that do not end before they begin, so a trace refuses a negative
-//! `ts_error_s`.
+//! The possible level of the trace forward is a shortest-path search (Dijkstra) over the
+//! events. It is exact because a step never gives a smaller label than it starts from,
+//! and a smaller start never gives a larger result. The certain level is one pass over
+//! the transfers in the order of the end of their read: a certain transfer ends after
+//! everything it depends on.
 //!
-//! `tests/reference_trace.py` in the Python package computes the same by repeating the
-//! rules until nothing changes; the test suite compares the two.
+//! The trace backward is one search over the actors for each level, from the actor of
+//! `E`. An actor has a deadline: the latest moment at which it can get something that may
+//! still reach `E`. A transfer hands a deadline from its reader to its writer, and never
+//! a later one, so the actors are settled in the order of their deadlines. The trace
+//! backward is not computed by traces forward: that takes one trace for each write event.
+//!
+//! All of this needs spans that do not end before they begin, so a trace refuses a
+//! negative `ts_error_s`.
+//!
+//! `tests/reference_trace.py` in the Python package computes the trace forward by
+//! repeating the rules until nothing changes, and `tests/reference_backward.py` computes
+//! the trace backward from its definition, by a trace forward from every write event. The
+//! test suite compares each with the core.
 
+mod backward;
 mod forward;
 
 use std::collections::{HashMap, HashSet};
@@ -182,6 +225,41 @@ pub struct CarryingVersion {
     pub certain: bool,
 }
 
+/// What may have fed one event of a run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BackwardTrace {
+    /// Whether the moments are seconds since the epoch. If not, they are sequence numbers.
+    pub timed: bool,
+    /// The actors with a write event that is an origin of the event. They are ordered by
+    /// the moment of the possible level, the latest first, then by name.
+    pub actors: Vec<SourceActor>,
+    /// The file versions that lie on a chain of transfers into the event, ordered by the
+    /// sequence number of the write, then by file. `certain` says whether the version lies
+    /// on a chain that the order of the log settles.
+    pub versions: Vec<CarryingVersion>,
+}
+
+/// An actor that the event may have its content from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SourceActor {
+    pub actor: Arc<str>,
+    /// How the actor may have fed the event.
+    pub possible: Feed,
+    /// How the actor fed the actor of the event by the order of the log, if it did.
+    pub certain: Option<Feed>,
+}
+
+/// How an actor can have fed an event at one level, and the witness.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Feed {
+    /// At the possible level: a write event of the actor that began at this moment or
+    /// earlier is a possible origin. At the certain level: a write event of the actor that
+    /// ended before this moment is a certain origin.
+    pub moment: f64,
+    /// The transfers from a write event of the actor to a read of the actor of the event.
+    pub steps: Vec<Step>,
+}
+
 /// A transfer into the actor of an event, read before the event or possibly before it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Source {
@@ -214,6 +292,24 @@ pub fn trace_forward(
     })?;
     // One run was named, so there is one result.
     traces.pop().ok_or_else(|| no_row_of(run_id))
+}
+
+/// Follow the file transfers of a run backward from an event: which actors and file
+/// versions can the event have its content from?
+///
+/// The module documentation states the definition. `events` names events of any number of
+/// runs, and the store is read once for all of them. The result has one list for each
+/// run, in the order of `events`, with one trace for each event of the run, in the order
+/// of its `event_ids`.
+pub fn trace_backward(
+    store_root: &Path,
+    options: &TraceOptions<'_>,
+    events: &[RunEvents<'_>],
+) -> Result<Vec<Vec<BackwardTrace>>, Error> {
+    follow_named(store_root, options, events, |_, rows, followed, events| {
+        let graph = backward::Graph::new(rows, followed, events)?;
+        Ok(events.iter().map(|event| graph.trace(event)).collect())
+    })
 }
 
 /// The transfers one step back from events: what the actor of an event read before the
@@ -320,4 +416,47 @@ fn named_events(
                 .ok_or_else(|| format!("the table 'events' holds no event '{event_id}'"))
         })
         .collect()
+}
+
+/// What the rows say about each event that takes part in a trace: the events of the
+/// transfers, of the followed writes and of `named`.
+///
+/// Fails when an event ends before it begins, or when its rows do not agree: the searches
+/// rely on both.
+fn events_of(
+    rows: &RunRows,
+    followed: &Followed,
+    named: &[Occurrence],
+) -> Result<HashMap<u32, Occurrence>, String> {
+    let mut events: HashMap<u32, Occurrence> = HashMap::new();
+    let occurrences = (followed.links.iter())
+        .flat_map(|link| [link.read, link.write])
+        .chain(followed.writes.iter().map(|write| write.at))
+        .chain(named.iter().copied());
+    for occurrence in occurrences {
+        let name = rows.event_name(occurrence.event);
+        if occurrence.end < occurrence.start {
+            return Err(format!(
+                "event '{name}' ends before it begins: its ts_error_s is negative"
+            ));
+        }
+        let known = events.entry(occurrence.event).or_insert(occurrence);
+        if *known != occurrence {
+            return Err(format!(
+                "the rows of event '{name}' do not agree on its actor or its sequence number"
+            ));
+        }
+    }
+    Ok(events)
+}
+
+/// A transfer as a step of a witness chain.
+fn step(rows: &RunRows, link: &Link) -> Step {
+    Step {
+        writer: Arc::clone(rows.actor_name(link.write.actor)),
+        write_event: Arc::clone(rows.event_name(link.write.event)),
+        resource: Arc::clone(rows.resource_name(link.resource)),
+        reader: Arc::clone(rows.actor_name(link.read.actor)),
+        read_event: Arc::clone(rows.event_name(link.read.event)),
+    }
 }
