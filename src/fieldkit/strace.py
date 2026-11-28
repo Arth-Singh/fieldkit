@@ -401,6 +401,9 @@ class _Parser:
         self.sockets: dict[int, str] = {}
         # The addresses that a process of this log connected to.
         self.connected: set[str] = set()
+        # The processes that ended while a process was inside a call that makes one. The
+        # call of their parent can still return their number.
+        self.ended_early: set[int] = set()
         self.last_us = 0
         self.rules: dict[bytes, _Rule | None] = dict.fromkeys(_SILENT)
         for names, rule in (
@@ -538,6 +541,10 @@ class _Parser:
         """The process ended, or the log did. Its call in flight never returned."""
         process = self.processes.pop(pid, None)
         self.cloning.pop(pid, None)
+        if process is not None and self.cloning:
+            self.ended_early.add(pid)
+        elif not self.cloning:
+            self.ended_early.clear()
         if process is None or process.waiting is None:
             return ()
         waiting = process.waiting
@@ -993,6 +1000,9 @@ class _Parser:
 
     def _clone(self, call: _Call) -> Sequence[Operation]:
         if call.value is None or call.value <= 0:
+            return ()
+        if call.value in self.ended_early:
+            self.ended_early.discard(call.value)
             return ()
         parent = call.process.directory
         shares = call.has(b"CLONE_FS")

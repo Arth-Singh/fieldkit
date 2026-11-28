@@ -679,6 +679,22 @@ def test_a_process_number_that_comes_back_is_a_new_process() -> None:
     ) == ["/workspace/a"]
 
 
+def test_a_child_that_ended_before_its_parent_returned_leaves_nothing_behind() -> None:
+    # The second child has the number of the first. It must not start where the first one was.
+    assert made(
+        found(
+            (7, f"chdir({quoted('/tmp')}) = 0"),
+            (7, "vfork( <unfinished ...>"),
+            (8, f"chdir({quoted('/srv')}) = 0"),
+            (8, "+++ exited with 0 +++"),
+            (7, "<... vfork resumed>) = 8"),
+            (7, f"chdir({quoted('/var')}) = 0"),
+            (7, "vfork( <unfinished ...>"),
+            (8, make("a")),
+        )
+    ) == ["/var/a"]
+
+
 def test_a_data_call_on_a_pipe_or_on_an_unknown_descriptor_is_counted_and_gives_nothing() -> None:
     found_here, stats = counted(
         (7, f"read({on(0, 'pipe:[123]')}, {quoted('ab')}, 4096) = 2"),
