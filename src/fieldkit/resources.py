@@ -51,6 +51,16 @@ def file_namespace(resource: str) -> str:
     return resource[: len(resource) - len(file_path(resource))]
 
 
+def directories_above(path: str) -> list[str]:
+    """Return each directory that the text of a path names above it, from the top down.
+
+    `a/b/c` names `a` and `a/b`, `/tmp/a` names `/` and `/tmp`, and `../a/./b` names `..`,
+    `../a` and `../a/.`. A slash at the end names no further directory.
+    """
+    parts = path.rstrip("/").split("/")
+    return ["/".join(parts[:end]) or "/" for end in range(1, len(parts))]
+
+
 def path_matches(pattern: str, path: str) -> bool:
     """Match a path against a pattern, segment by segment.
 

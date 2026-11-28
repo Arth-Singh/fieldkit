@@ -30,6 +30,7 @@ from enum import Enum
 from typing import Protocol
 
 from fieldkit.model import Effect
+from fieldkit.resources import directories_above
 
 RULE_UNKNOWN_COMMAND_ARGUMENT = "arg.unknown-command"
 RULE_PROGRAM_ARGUMENT = "arg.exec"
@@ -310,17 +311,15 @@ _ESCAPED_GLOB_CHARACTER = re.compile(r"\[([*?\[])\]")
 
 
 def _parents(argument: Argument) -> list[Argument]:
-    """Return each directory above the path that its text names, from the top down.
+    """Return each directory above the path that its text names (see `directories_above`).
 
-    `a/b/c` names `a` and `a/b`, `/tmp/a` names `/` and `/tmp`, and `../a/./b` names `..`,
-    `../a` and `../a/.`. A directory above a pattern that has no wildcard is one path.
+    A directory above a pattern that has no wildcard is one path.
     """
     if argument.value is None:
         return []
-    parts = argument.value.rstrip("/").split("/")
     parents = []
-    for end in range(1, len(parts)):
-        parent = argument.derive("/".join(parts[:end]) or "/")
+    for directory in directories_above(argument.value):
+        parent = argument.derive(directory)
         if parent.is_glob and parent.value is not None:
             plain = _ESCAPED_GLOB_CHARACTER.sub("", parent.value)
             if not any(character in plain for character in _GLOB_CHARACTERS):

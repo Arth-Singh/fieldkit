@@ -5,7 +5,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from fieldkit import _core
-from fieldkit.resources import file_namespace, has_pattern, path_matches
+from fieldkit.resources import directories_above, file_namespace, has_pattern, path_matches
 
 
 @pytest.mark.parametrize(
@@ -77,3 +77,20 @@ def test_the_namespace_of_a_file_resource_says_whose_file_it_is() -> None:
 def test_a_plain_path_has_no_pattern() -> None:
     assert not has_pattern("/workspace/x.txt")
     assert has_pattern("/workspace/*.txt")
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("a/b/c", ["a", "a/b"]),
+        ("/tmp/a/", ["/", "/tmp"]),
+        ("../a/./b", ["..", "../a", "../a/."]),
+        ("a", []),
+        ("/", []),
+        ("", []),
+    ],
+)
+def test_the_directories_above_a_path_are_those_that_its_text_names(
+    path: str, expected: list[str]
+) -> None:
+    assert directories_above(path) == expected

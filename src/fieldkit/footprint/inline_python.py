@@ -169,6 +169,7 @@ from types import ModuleType
 from urllib.parse import urlsplit
 
 from fieldkit.model import Effect
+from fieldkit.resources import directories_above
 
 OPAQUE_SYNTAX_ERROR = "python:syntax-error"
 OPAQUE_DYNAMIC_PATH = "python:dynamic-path"
@@ -873,6 +874,8 @@ _ONE_PATH_CALLS: dict[str, tuple[Effect, str]] = {
     "shutil.chown": (Effect.WRITE, "python.shutil.chown"),
 }
 _DEFAULT_CURRENT_DIRECTORY = frozenset({"os.listdir", "os.scandir"})
+# Calls that also make each directory above the path, as `Path.mkdir(parents=True)` does.
+_PARENT_MAKING_CALLS = frozenset({"os.makedirs"})
 
 # qualified name -> effect on the first path, effect on the second path, rule prefix.
 _TWO_PATH_CALLS: dict[str, tuple[Effect | None, Effect, str]] = {
@@ -2324,8 +2327,12 @@ class _Analyser:
             self._add_effect(".", effect, rule)
             return
         path = self._path(target)
-        if path is not None:
-            self._add_effect(path, effect, rule)
+        if path is None:
+            return
+        if qualified in _PARENT_MAKING_CALLS:
+            for parent in directories_above(path):
+                self._add_effect(parent, effect, rule)
+        self._add_effect(path, effect, rule)
 
     def _two_path_call(self, qualified: str, call: ast.Call) -> None:
         first_effect, second_effect, rule = _TWO_PATH_CALLS[qualified]
@@ -2486,7 +2493,9 @@ class _Analyser:
             self._add_opaque(f"python:unmodelled-call:{made.name}.{method}")
 
     def _path_method(self, path: str, method: str, call: ast.Call) -> None:
-        if method in _PATH_METHODS:
+        if method == "mkdir":
+            self._path_mkdir(path, call)
+        elif method in _PATH_METHODS:
             effect, rule = _PATH_METHODS[method]
             self._add_effect(path, effect, rule)
         elif method == "open":
@@ -2503,6 +2512,20 @@ class _Analyser:
                 self._write(target, f"python.path.{method}.dest")
         elif method not in _PATH_PURE_METHODS:
             self._add_opaque(f"python:unmodelled-call:Path.{method}")
+
+    def _path_mkdir(self, path: str, call: ast.Call) -> None:
+        """Record `Path.mkdir`, which with `parents` true makes each directory above as well.
+
+        A `parents` that is not a constant leaves the directories that the call makes unknown.
+        """
+        effect, rule = _PATH_METHODS["mkdir"]
+        parents = None if _has_dynamic_arguments(call) else _flag(_argument(call, 1, "parents"))
+        if parents is None:
+            self._add_opaque(OPAQUE_DYNAMIC_PATH)
+        elif parents:
+            for parent in directories_above(path):
+                self._add_effect(parent, effect, rule)
+        self._add_effect(path, effect, rule)
 
 
 def _anchor(path: _PathObject) -> str:

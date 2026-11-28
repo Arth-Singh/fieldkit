@@ -151,7 +151,7 @@ def test_the_footprint_of_two_rules_on_one_path_keeps_the_first_that_can_change_
 
 
 def test_a_write_that_only_makes_a_directory_says_so_in_its_detail() -> None:
-    code = "import os, pathlib; os.makedirs('a'); os.mkdir('m'); pathlib.Path('p').mkdir()"
+    code = "import os, pathlib; os.makedirs('a/b'); os.mkdir('m'); pathlib.Path('p').mkdir()"
     command = (
         f'mkdir -p out/sub && python3 -c "{code}" && touch out/f && mkdir new && cp -r src new'
     )
@@ -165,6 +165,7 @@ def test_a_write_that_only_makes_a_directory_says_so_in_its_detail() -> None:
         "out": True,
         "out/sub": True,
         "a": True,
+        "a/b": True,
         "m": True,
         "p": True,
         "out/f": None,

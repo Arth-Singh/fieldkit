@@ -208,6 +208,7 @@ def predictions_of(command: str) -> list[Footprint]:
         "chmod 755 out",
         "chown user out",
         "python3 -c 'import os; os.makedirs(\"out\")'",
+        "python3 -c 'import os; os.makedirs(\"out/sub\")'",
         "python3 -c 'import pathlib; pathlib.Path(\"out\").mkdir()'",
     ],
 )

@@ -770,8 +770,35 @@ PYTHON_CASES: list[Row] = [
     (
         "os-remove-unlink-makedirs",
         "import os\nos.remove('/a')\nos.unlink('/b')\nos.makedirs('/c/d', exist_ok=True)",
-        "D /a, D /b, W /c/d",
+        "D /a, D /b, W /c, W /c/d",
         [],
+    ),
+    ("os-mkdir-without-parents", "import os\nos.mkdir('/q/r')", "W /q/r", []),
+    (
+        "os-makedirs-of-relative-paths",
+        "import os\nos.makedirs('a/b/c')\nos.makedirs('./d/e')",
+        "W /work/a, W /work/a/b, W /work/a/b/c, W /work/d, W /work/d/e",
+        [],
+    ),
+    (
+        "path-mkdir-parents",
+        "from pathlib import Path\nPath('/x/y/z').mkdir(parents=True, exist_ok=True)\n"
+        "Path('/p/q').mkdir(0o755, True)\nPath('/m/n').mkdir()\nPath('/k/l').mkdir(parents=False)",
+        "W /x, W /x/y, W /x/y/z, W /p, W /p/q, W /m/n, W /k/l",
+        [],
+    ),
+    (
+        "path-mkdir-parents-not-constant",
+        "from pathlib import Path\ndef make(flag):\n"
+        "    Path('/x/y').mkdir(parents=flag)\nmake(True)",
+        "W /x/y",
+        ["python:dynamic-path"],
+    ),
+    (
+        "path-mkdir-with-unknown-keywords",
+        "from pathlib import Path\nopts = {}\nPath('/x/y').mkdir(**opts)",
+        "W /x/y",
+        ["python:dynamic-path"],
     ),
     (
         "os-rename-replace",
@@ -3531,6 +3558,19 @@ def test_directories_above_are_made_from_the_top_and_removed_from_the_bottom() -
         ("/work/a/b/c", "cmd.rmdir.path"),
         ("/work/a/b", "cmd.rmdir.parent"),
         ("/work/a", "cmd.rmdir.parent"),
+    ]
+
+
+def test_python_makes_the_directories_above_from_the_top() -> None:
+    code = "import os, pathlib\nos.makedirs('a/b/c')\npathlib.Path('/x/y/z').mkdir(parents=True)"
+    result = run(python_heredoc(code))
+    assert [effect.path for effect in result.effects] == [
+        "/work/a",
+        "/work/a/b",
+        "/work/a/b/c",
+        "/x",
+        "/x/y",
+        "/x/y/z",
     ]
 
 
