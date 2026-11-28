@@ -78,6 +78,36 @@ fieldkit check-snapshots --store data/swarmform        # traces against the snap
 fieldkit check-extraction --store data/swarmform       # static analysis against the traces
 ```
 
+## Your own logs
+
+Three adapters read the logs of common harnesses with no code of your own:
+
+```sh
+fieldkit ingest claude-code runs/r1 --run-id r1 --store data/mine   # claude -p --output-format stream-json
+fieldkit ingest codex runs/r2 --run-id r2 --store data/mine         # codex exec --json
+fieldkit ingest inspect logs/task.eval --run-id r3 --store data/mine  # an Inspect log, .eval or .json
+fieldkit coverage --store data/mine
+```
+
+- `claude-code` and `codex` read a run directory with one log per agent: a file
+  `<agent>.jsonl` or `<agent>.jsonl.gz`, or a folder `<agent>/` of such files, one per turn
+  for example. Each tool call is an event. A file that a structured tool call names (a
+  `Write`, an `apply_patch`) is an observed footprint, and a shell command gets the static
+  analysis. Codex records carry no time, so a Codex run of two or more agents is refused:
+  the order between them is not in the logs. Ingest each agent as its own run.
+- `inspect` reads one Inspect log (format 2, as Inspect 0.3.292 writes it, and older
+  logs) without importing `inspect_ai`. Each sample in each epoch is one actor and each
+  tool call one event; `bash` and `python` calls get the shell analysis, and the file
+  tools give observed footprints. Scores and sandbox events become annotations, the ground
+  truth of a check, never input to an analysis.
+- The adapters were checked on real Claude Code and Codex records (10,361 calls, the same
+  calls and file effects as the adapter of the research setup that logged them) and on
+  logs that Inspect 0.3.292 and 0.3.60 wrote. No stock `claude -p` or `codex exec` output
+  file was available, so a field that only such output has can still stop an ingest:
+  the error names the file and the line.
+
+A setup with its own log format needs an adapter ([below](#write-an-adapter)).
+
 ## The record model
 
 | Record | Meaning |
@@ -97,10 +127,11 @@ Two fields keep a finding honest:
 
 ## What is in the box
 
-- **Adapters** (`fieldkit.adapters`): SwarmHarm run directories; SwarmForm run
-  directories, whose system call traces give observed footprints (the `strace` parser is
-  `fieldkit.strace`); a company of Claude Code and Codex agents on one host. Parsers for
-  both transcript formats are in `fieldkit.streams`.
+- **Adapters** (`fieldkit.adapters`): plain folders of Claude Code and Codex logs;
+  Inspect logs; SwarmHarm run directories; SwarmForm run directories, whose system call
+  traces give observed footprints (the `strace` parser is `fieldkit.strace`); a company of
+  Claude Code and Codex agents on one host. Parsers for both transcript formats are in
+  `fieldkit.streams`.
 - **Shell footprint analysis** (`fieldkit.footprint`): parses a shell command with
   tree-sitter-bash and returns the file effects it can determine, the hosts it contacts
   and the programs it runs. Inline Python is analysed through its syntax tree. A script
@@ -163,7 +194,7 @@ On the 527 reviewed SwarmHarm runs (public data). The numbers are produced by
 
 | Check | Question | Result |
 |---|---|---|
-| V1 extraction | Does the analysis explain the file changes the environment recorded? | 22,781 of 23,276 changes explained (97.9%), 495 in opaque events, 0 missed |
+| V1 extraction | Does the analysis explain the file changes the environment recorded? | 22,104 of 23,276 changes explained (95.0%): 229 by static analysis of the commands, 21,875 by a declared profile of the environment's build script. 1,172 in opaque events, 0 missed |
 | V2 rules | Do five SQL rules find the events the replay monitor holds responsible? | Recall 100% for four rules and 83.8% for one; precision 75.5% to 100% |
 | V3 overdraw | Does pool overdraw name the agents that replay finds causal? | Verdict and agents exact in 527 of 527 runs; displaced amount exact in 527 of 527 |
 | V5 transfers | Does the flow scan find who read whose file, and from which write? | With reads the environment observed: 4,247 of 4,247 recorded reads, each with the right source. With reads from static analysis: 4,086 (96.2%); 149 are in opaque events |
@@ -195,7 +226,7 @@ reads that rule keeps. Preliminary:
 |---|---|---|
 | V9 listed changes | Do the observed footprints explain the files each agent lists as changed? | 735 of 756 (97.2%); the rest are 5 core dumps and 2 files placed before the first command |
 | V10 snapshots | Is each change between two snapshots of an agent a footprint inside that interval, and each footprint seen there? | 1,467 of 1,472 changes found in their interval, 0 at another time; the 5 others are core dumps. Of 10,038 footprints, 0 contradict the snapshots; 8,892 are of files made and removed between two snapshots |
-| V1 extraction | Does the static analysis explain the observed file changes? | 477 of 9,805 explained, 9,323 in opaque events (352 of 468 commands are opaque), 5 missed: the temporary file of `sed -i` and a parent folder of `mkdir -p` |
+| V1 extraction | Does the static analysis explain the observed file changes? | 352 of 9,805 explained, 9,453 in opaque events (352 of 468 commands are opaque), 0 missed. The first run missed 5, the temporary file of `sed -i` and a parent folder of `mkdir -p`; both are modelled now |
 
 ## Write an adapter
 

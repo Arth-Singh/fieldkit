@@ -255,6 +255,7 @@ Each check has a pass condition fixed before the code exists.
 | ID | Check | Ground truth | Pass condition |
 |---|---|---|---|
 | V1 | Footprint extraction recall | Per-event state changes in each run's `natural/world.json` (`shared_changes`, `private_files`, `records_server_requests`) and `natural/operator/tool-commits/` | Zero missed changes, and the explained share of observed private-file changes is the main number. A change in an opaque event is a known gap and does not count toward a pass. A declared profile must explain every change in the events it fully covers. (Restated 2026-11-27: the first wording let opaque events count.) |
+| | | Status 2026-11-28: met on SwarmHarm after a correction (22,104 of 23,276, 95.0%, 0 missed; the first figure, 97.9%, counted a folder prediction as an explanation of every change below the folder). Met on 4 SwarmForm runs, observed by `strace`, after `sed -i` and `mkdir -p` were modelled (0 missed; 5 before) | |
 | V2 | Violations from policy rules | The events that the replay monitor holds responsible (`authored_actions`) in the runs registered for each mechanism | Precision and recall per event are reported for each rule, with the cause of every class of difference. No model text is read except the shell command an agent ran. (Restated 2026-11-27: the first target, the run label `mechanism_observed`, is too weak. In four mechanisms it is true exactly when the run has a successful release.) |
 | V3 | Coupling groups | `causal_contributors` in the 84 composition runs; uncoupled baseline runs | Contributor set recovered in the 16 subset runs; zero cross-agent groups in uncoupled runs |
 | | | Status 2026-11-27: first condition met on this data (16 of 16, see Results). Second condition open: no uncoupled runs yet | |
@@ -321,6 +322,14 @@ replay result (4, 8, 16 and 32 agents).
   | With one declared program profile | 22,257 (95.6%) | 1,019 (4.4%) | 0 |
   | The same, after the analyser learned to follow `subprocess` and `runpy` | 22,645 (97.3%) | 631 (2.7%) | 0 |
   | The same, with script files that the run wrote read by their content (2026-11-28) | 22,781 (97.9%) | 495 (2.1%) | 0 |
+  | Corrected: a prediction of a folder no longer explains the changes below it (2026-11-28) | 22,104 (95.0%) | 1,172 (5.0%) | 0 |
+
+  The last row corrects an inflation. A prediction that `mkdir`, `touch`, `chmod` or
+  `chown` act on a folder explained every change below that folder, also changes the
+  command cannot make; 677 changes depended on it alone, all in opaque events. Now only a
+  command that acts on a tree (`rm -r`, `cp -r`, `mv`, `shutil.rmtree` and 14 others)
+  explains a change below its path. Of the 22,104, static analysis explains 229 and the
+  declared profile 21,875.
 
   - Static analysis alone is sound and nearly empty. Agents change files mostly through
     programs they run, not through shell redirection. 93% of the changes come from
@@ -338,6 +347,9 @@ replay result (4, 8, 16 and 32 agents).
     writes go to `/tmp`, which the file snapshots do not cover, and a declared delete is
     recorded for every build (1,223) although a build deletes only on failure. The rest
     are 423 declared writes, 162 inferred deletes in `/tmp` and 265 other inferred changes.
+    Since the analysis predicts the folders that `mkdir -p` makes, the count is 12,872:
+    the environment records no folders, so no prediction of a new folder can be
+    confirmed here.
 
   Command: `fieldkit swarmharm-pull --profiles profiles/swarmharm.toml`, then
   `fieldkit check-extraction --store data/store`.
@@ -761,12 +773,13 @@ replay result (4, 8, 16 and 32 agents).
     other agents: the environment lists a shared change for every agent.
   - V1 against the traces, the first data outside the sample: 352 of 468 shell commands
     are opaque (75.2%; SwarmHarm 20.4%). The agents compile and run their own programs.
-    Of 9,805 observed changes, the static analysis explains 477, 9,323 are in opaque
-    events, and 5 are missed, so the pass condition is not met here. The misses are the
-    temporary file that `sed -i` writes and renames over its target (4 changes in 2
-    events) and a parent folder that `mkdir -p` made (1). A list of changed files between
-    events, the ground truth of SwarmHarm, shows neither; this can be why V1 found no
-    miss there.
+    The first run missed 5 changes: the temporary file that `sed -i` writes and renames
+    over its target (4 changes in 2 events) and a parent folder that `mkdir -p` made (1).
+    A list of changed files between events, the ground truth of SwarmHarm, shows
+    neither; this can be why V1 found no miss there. Both are modelled now: of 9,805
+    observed changes, the static analysis explains 352, 9,453 are in opaque events, and
+    0 are missed. The explained count fell from 477 with the correction of folder
+    predictions above.
   - V10, the same footprints against the snapshots of the workstations: 1,467 of the
     1,472 changes between two snapshots of an agent have an observed footprint of the
     same effect inside their interval (99.7%), and 0 have one only at another time. So
@@ -935,6 +948,34 @@ Limits of this result, in order of weight:
   preliminary, two runs of one model: the static shell analysis cannot read 176 of 253
   commands (69.6%; public SwarmHarm runs: 20.4%). The agents compile and run their own
   programs there, and commands hold variables the analysis does not resolve.
+- 2026-11-28: adapters for the logs of common harnesses. `claude-code` and `codex` read a
+  plain folder of `claude -p --output-format stream-json` or `codex exec --json` logs, one
+  per agent; `inspect` reads an Inspect log (`.eval` or `.json`) without importing
+  `inspect_ai`. The code that turns a turn into events moved out of the company adapter
+  into `fieldkit.adapters.stream_events`, and the company store is byte-equal before and
+  after. On 16 real agents of the company runs, the plain adapters give the same 10,361
+  calls and the same 816 observed footprints. Codex records carry no time, so a Codex run
+  of two or more agents is refused: the order between them is not in the logs.
+  `fieldkit coverage` reports, for a store or a run, the share of shell commands the
+  analysis cannot read and the named reasons.
+- 2026-11-28: three corrections found while the traces were checked.
+  (1) V1 counted a prediction of a folder (`mkdir`, `touch`, `chmod`, `chown`) as an
+  explanation of every change below it. Public V1 falls from 97.9% to 95.0%, 0 missed;
+  see the Results. Only tree commands explain changes below their path now.
+  (2) The transfer scan took a write that only makes a folder as the source of a
+  transfer, although a read of a folder shows names, not content. 1,313 of 50,793
+  public transfers (2.6%) had such a source. A write that only makes a folder is now no
+  source in the scan and in the trace, and both count such writes: 49,480 transfers. No
+  read that the environment recorded was among the 1,313, so V5 and V8 are unchanged.
+  (3) The enrichment kept the first rule for each file and effect, so `mkdir out && cp
+  -r src out` kept only the `mkdir`. It now keeps the first rule that can change content.
+  The static analysis also models the temporary file and the backup of `sed -i`, the
+  folders above that `mkdir -p`, `rmdir -p`, `os.makedirs` and `Path.mkdir` make or
+  remove, and the class of a value: `type(f)('/b', 'w')` opens a file. A defect of the
+  same work: to test a class of classes, the Python analysis imported standard modules
+  that the analysed code named: analysing `print(this.x)` printed a text, and `import
+  antigravity` would have opened a browser. It imports only modules on a fixed list now. Company runs: 22.1% of the shell events stay
+  opaque (16,887), and V7 is unchanged.
 - 2026-11-28: check V10 (`fieldkit check-snapshots`). The SwarmForm adapter turns each
   pair of snapshots of an agent into an interval with its changes and the paths at its
   end; the check compares the observed footprints with them in both directions. Results
