@@ -26,16 +26,22 @@ of the processes that live, and one address for each socket.
 
 What an operation states, and what it does not:
 
-- A read or a write is a data call. Opening a file, asking for its size or testing that it
-  is there gives no operation. `size` is what the call returned, so a read at the end of a
-  file is a read of 0 bytes.
+- A read or a write is a data call. `size` is what the call returned, so a read at the end
+  of a file is a read of 0 bytes.
+- A `probe` tells the process whether a path is there, and reads no content of a file: a
+  call of the `stat`, `access` and `readlink` families, and an open without `O_CREAT`,
+  `O_TMPFILE` and `O_TRUNC`. A probe that failed has its `error`. So a successful
+  read-only open is a probe, and the reads after it are reads. A process that tests a
+  file that another process makes sees it without a read. A call on a descriptor that is
+  open already (`fstat`, or a call of the `stat` family with an empty path) is no probe.
 - The log does not say whether an open with `O_CREAT` made the file. `create` means that
   the open asked for it and succeeded; it is certain only with `O_EXCL` in `flags`.
   `truncate` means that the file is empty after the open, whether it was there or not.
 - A path that the kernel printed (a descriptor, or the result of an open) is the real
-  path. A path that only the call names (`rename`, `unlink`, `mkdir`, `execve`, `chmod`)
-  is made absolute with the working directory that the process had when the call
-  started, and normalized by its text, so symbolic links are not followed there.
+  path. A path that only the call names (`stat`, `rename`, `unlink`, `mkdir`, `execve`,
+  `chmod`, an open that failed) is made absolute with the working directory that the
+  process had when the call started, and normalized by its text, so symbolic links are
+  not followed there.
 - A mapping is reported when it is made. A later `mprotect` has no descriptor and is not
   seen.
 """
@@ -55,6 +61,7 @@ __all__ = ["Kind", "Operation", "Stats", "operations"]
 class Kind(StrEnum):
     READ = "read"
     WRITE = "write"
+    PROBE = "probe"
     CREATE = "create"
     TRUNCATE = "truncate"
     DELETE = "delete"
@@ -195,12 +202,15 @@ _CLONES = frozenset((b"clone", b"clone3", b"fork", b"vfork"))
 # These calls end their process. They never return, and that says nothing.
 _ENDS_THE_PROCESS = frozenset((b"exit", b"exit_group"))
 _NO_RESULT = b") = ?"
+# The probes whose first argument is the directory that a relative path starts from.
+_PROBES_IN_A_DIRECTORY = frozenset(
+    ("newfstatat", "fstatat", "statx", "faccessat", "faccessat2", "readlinkat")
+)
 # Calls of the traced classes that touch no content of a file and no socket address.
 _SILENT = frozenset(
     b"""
     close close_range dup dup2 dup3 fcntl flock ioctl lseek pipe pipe2
-    stat lstat fstat newfstatat statx statfs fstatfs access faccessat faccessat2
-    readlink readlinkat getxattr lgetxattr fgetxattr listxattr llistxattr flistxattr
+    fstat statfs fstatfs getxattr lgetxattr fgetxattr listxattr llistxattr flistxattr
     fadvise64 readahead fsync fdatasync sync_file_range syncfs
     poll ppoll select pselect6 epoll_create epoll_create1 epoll_ctl epoll_wait epoll_pwait
     epoll_pwait2 eventfd eventfd2 timerfd_create timerfd_settime timerfd_gettime signalfd
@@ -419,6 +429,11 @@ class _Parser:
             ("recvmmsg", self._receive_many),
             ("sendmmsg", self._send_many),
             ("open openat openat2 creat", self._open),
+            (
+                "stat lstat access readlink newfstatat fstatat statx faccessat faccessat2"
+                " readlinkat",
+                self._probe,
+            ),
             ("mmap", self._map),
             ("copy_file_range sendfile splice", self._copy),
             ("truncate ftruncate", self._truncate),
@@ -834,9 +849,7 @@ class _Parser:
                 (Kind.TRUNCATE, "O_TRUNC" in flags),
             )
             if asked
-        ]
-        if not kinds:
-            return ()
+        ] or [Kind.PROBE]
         place, path = self._place(call.opened)
         if place != _FILE:
             directory = arguments[0] if path_at == 1 else None
@@ -844,6 +857,17 @@ class _Parser:
         if call.error is not None or not call.finished:
             del kinds[1:]
         return [self._operation(call, kind, path, flags=flags) for kind in kinds]
+
+    def _probe(self, call: _Call) -> Sequence[Operation]:
+        if call.name in _PROBES_IN_A_DIRECTORY:
+            directory, name = call.arguments(2)
+        else:
+            directory, (name,) = None, call.arguments(1)
+        # An empty path names the descriptor itself, which is open already.
+        relative = "" if name == b"NULL" else _string(name)
+        if not relative:
+            return ()
+        return (self._operation(call, Kind.PROBE, self._resolved(call, directory, relative)),)
 
     def _map(self, call: _Call) -> Sequence[Operation]:
         if call.has(b"MAP_ANONYMOUS"):

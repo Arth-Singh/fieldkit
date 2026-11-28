@@ -159,28 +159,140 @@ def test_a_long_path_in_a_call_in_flight_is_kept() -> None:
     ) == [("rename", old, new)]
 
 
-def test_opening_a_file_or_asking_about_it_is_no_operation() -> None:
-    there = on(3, NOTES)
+@pytest.mark.parametrize(
+    ("body", "call", "path"),
+    [
+        (f"stat({quoted('notes.txt')}, {STAT}) = 0", "stat", "/work/notes.txt"),
+        (f"lstat({quoted('/tmp/lock')}, {STAT}) = 0", "lstat", "/tmp/lock"),
+        (
+            f"newfstatat({cwd('/work')}, {quoted('a/../notes.txt')}, {STAT}, 0) = 0",
+            "newfstatat",
+            "/work/notes.txt",
+        ),
+        (
+            f"fstatat({on(4, '/var/tmp/exports')}, {quoted('lock')}, {STAT}, AT_SYMLINK_NOFOLLOW)"
+            " = 0",
+            "fstatat",
+            "/var/tmp/exports/lock",
+        ),
+        (
+            f"statx({cwd('/work')}, {quoted('/tmp/lock')}, AT_STATX_SYNC_AS_STAT, STATX_ALL,"
+            " {stx_mask=STATX_BASIC_STATS, stx_mode=S_IFREG|0644, stx_size=5, ...}) = 0",
+            "statx",
+            "/tmp/lock",
+        ),
+        (f"access({quoted('run.sh')}, X_OK) = 0", "access", "/work/run.sh"),
+        (f"faccessat({on(4, '/tmp')}, {quoted('lock')}, F_OK) = 0", "faccessat", "/tmp/lock"),
+        (
+            f"faccessat2({cwd('/work')}, {quoted('bin/cc')}, X_OK, AT_EACCESS) = 0",
+            "faccessat2",
+            "/work/bin/cc",
+        ),
+        (
+            f"readlink({quoted('/usr/bin/python')}, {quoted('python3')}, 4096) = 7",
+            "readlink",
+            "/usr/bin/python",
+        ),
+        (
+            f"readlinkat({cwd('/work')}, {quoted('current')}, {quoted('v2')}, 4096) = 2",
+            "readlinkat",
+            "/work/current",
+        ),
+    ],
+)
+def test_each_call_that_tests_a_path_is_a_probe_of_the_path_that_it_names(
+    body: str, call: str, path: str
+) -> None:
+    assert found((7, body), cwd="/work") == [operation(1, call, Kind.PROBE, path)]
+
+
+def test_a_probe_that_failed_has_the_errno_name() -> None:
+    assert found(
+        (7, f"access({quoted('/tmp/lock')}, F_OK) = -1 ENOENT (No such file or directory)"),
+        (7, f"newfstatat({cwd('/workspace')}, {quoted('lock')}, 0x7ffd10, 0) = -1 ENOENT (None)"),
+        (7, f"readlink({quoted(NOTES)}, 0x7ffd10, 4096) = -1 EINVAL (Invalid argument)"),
+    ) == [
+        operation(1, "access", Kind.PROBE, "/tmp/lock", error="ENOENT"),
+        operation(2, "newfstatat", Kind.PROBE, "/workspace/lock", error="ENOENT"),
+        operation(3, "readlink", Kind.PROBE, NOTES, error="EINVAL"),
+    ]
+
+
+def test_a_probe_that_another_process_cut_or_that_never_returned_keeps_its_path() -> None:
+    assert found(
+        (7, f"access({quoted('/tmp/lock')}, F_OK <unfinished ...>"),
+        (8, f"newfstatat({cwd('/workspace')}, {quoted('lock')},  <unfinished ...>"),
+        (7, "<... access resumed>) = 0"),
+        (8, "+++ killed by SIGKILL +++"),
+    ) == [
+        operation(1, "access", Kind.PROBE, "/tmp/lock", ends=3),
+        operation(2, "newfstatat", Kind.PROBE, "/workspace/lock", pid=8, ends=4, finished=False),
+    ]
+
+
+def test_asking_about_a_descriptor_that_is_open_already_is_no_probe() -> None:
+    there, link = on(3, NOTES), on(4, "/workspace/current")
+    statx = "{stx_mask=STATX_BASIC_STATS, stx_mode=S_IFREG|0644, stx_size=5, ...}"
     found_here, stats = counted(
-        (7, f"openat({cwd('/workspace')}, {quoted('notes.txt')}, O_RDONLY|O_CLOEXEC) = {there}"),
         (7, f"fstat({there}, {STAT}) = 0"),
-        (7, f"newfstatat({cwd('/workspace')}, {quoted('notes.txt')}, {STAT}, 0) = 0"),
-        (7, f"access({quoted(NOTES)}, R_OK) = 0"),
+        (7, f'newfstatat({there}, "", {STAT}, AT_EMPTY_PATH) = 0'),
+        (7, f'statx({there}, "", AT_STATX_SYNC_AS_STAT|AT_EMPTY_PATH, STATX_INO, {statx}) = 0'),
+        (7, f"statx({there}, NULL, AT_EMPTY_PATH, STATX_ALL, {statx}) = 0"),
+        (7, f'faccessat2({there}, "", R_OK, AT_EMPTY_PATH) = 0'),
+        (7, f'readlinkat({link}, "", {quoted("v2")}, 4096) = 2'),
         (7, f"lseek({there}, 0, SEEK_CUR) = 0"),
         (7, f"close({there}) = 0"),
-        (7, f"openat({cwd('/workspace')}, {quoted('none')}, O_RDONLY) = -1 ENOENT (No such file)"),
     )
     assert found_here == []
     assert stats.calls == {
-        "openat": 2,
         "fstat": 1,
         "newfstatat": 1,
-        "access": 1,
+        "statx": 2,
+        "faccessat2": 1,
+        "readlinkat": 1,
         "lseek": 1,
         "close": 1,
     }
     assert not stats.unknown_calls
     assert not stats.unparsed
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        "O_RDONLY",
+        "O_RDONLY|O_NONBLOCK|O_CLOEXEC|O_DIRECTORY",
+        "O_RDONLY|O_PATH|O_NOFOLLOW",
+        "O_WRONLY|O_APPEND",
+        "O_RDWR|O_EXCL",
+    ],
+)
+def test_an_open_that_neither_makes_nor_empties_a_file_is_a_probe(flags: str) -> None:
+    body = f"openat({cwd('/workspace')}, {quoted('link/notes.txt')}, {flags}) = {on(3, NOTES)}"
+    assert found((7, body)) == [
+        operation(1, "openat", Kind.PROBE, NOTES, flags=tuple(flags.split("|")))
+    ]
+
+
+def test_a_read_only_open_is_a_probe_and_the_reads_after_it_are_reads() -> None:
+    there = on(3, NOTES)
+    assert found(
+        (7, f"openat({cwd('/workspace')}, {quoted('notes.txt')}, O_RDONLY|O_CLOEXEC) = {there}"),
+        (7, f"read({there}, {quoted('hello')}, 4096) = 5"),
+        (7, f'read({there}, "", 4096) = 0'),
+        (7, f"close({there}) = 0"),
+    ) == [
+        operation(1, "openat", Kind.PROBE, NOTES, flags=("O_RDONLY", "O_CLOEXEC")),
+        operation(2, "read", Kind.READ, NOTES, size=5),
+        operation(3, "read", Kind.READ, NOTES, size=0),
+    ]
+
+
+def test_an_open_of_a_file_that_is_not_there_is_a_failed_probe_of_the_named_path() -> None:
+    body = f"openat({cwd('/workspace')}, {quoted('./lock')}, O_RDONLY) = -1 ENOENT (No such file)"
+    assert found((7, body)) == [
+        operation(1, "openat", Kind.PROBE, "/workspace/lock", flags=("O_RDONLY",), error="ENOENT")
+    ]
 
 
 @pytest.mark.parametrize(
@@ -256,6 +368,19 @@ def test_a_relative_path_starts_from_the_directory_descriptor_of_the_call() -> N
             "openat2",
             ("O_WRONLY", "O_CREAT"),
             [Kind.CREATE],
+        ),
+        (
+            f"open({quoted('/tmp/a')}, O_RDONLY|O_CLOEXEC) = {on(3, '/tmp/a')}",
+            "open",
+            ("O_RDONLY", "O_CLOEXEC"),
+            [Kind.PROBE],
+        ),
+        (
+            f"openat2({cwd('/tmp')}, {quoted('a')}, {{flags=O_RDONLY, resolve=RESOLVE_BENEATH}},"
+            f" 24) = {on(3, '/tmp/a')}",
+            "openat2",
+            ("O_RDONLY",),
+            [Kind.PROBE],
         ),
     ],
 )
@@ -715,7 +840,7 @@ def test_an_unknown_directory_becomes_known_when_the_kernel_prints_it() -> None:
             (9, f"openat({cwd('/tmp')}, {quoted('x')}, O_RDONLY) = {on(3, '/tmp/x')}"),
             (9, make("a")),
         )
-    ) == [("make_directory", "/tmp/a", None)]
+    ) == [("probe", "/tmp/x", None), ("make_directory", "/tmp/a", None)]
 
 
 def test_a_process_number_that_comes_back_is_a_new_process() -> None:

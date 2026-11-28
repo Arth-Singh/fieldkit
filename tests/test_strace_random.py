@@ -52,7 +52,24 @@ OPEN_FLAGS = (
     "O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC",
     "O_RDWR|O_TRUNC",
     "O_WRONLY|O_CREAT|O_APPEND",
+    "O_RDONLY|O_NONBLOCK|O_CLOEXEC|O_DIRECTORY",
 )
+PROBES = (
+    "stat",
+    "lstat",
+    "access",
+    "readlink",
+    "newfstatat",
+    "fstatat",
+    "statx",
+    "faccessat",
+    "faccessat2",
+    "readlinkat",
+)
+# The probes whose first argument is a directory descriptor.
+PROBES_IN_A_DIRECTORY = PROBES[4:]
+STAT = "{st_mode=S_IFREG|0644, st_size=5, ...}"
+STATX = "{stx_mask=STATX_BASIC_STATS, stx_mode=S_IFREG|0644, stx_size=5, ...}"
 PROTECTIONS = (
     "PROT_READ",
     "PROT_READ|PROT_WRITE",
@@ -67,6 +84,8 @@ THREAD_FLAGS = "CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD"
 WHAT = (
     "data",
     "open",
+    "probe",
+    "probe",
     "name",
     "name",
     "two",
@@ -145,7 +164,7 @@ class World:
         if what == "exit":
             if pid not in self.waiting and a % 4 == 0:
                 # The process dies inside a call that nothing cut.
-                kind = pick(("data", "open", "name", "two", "map", "copy", "noise"), c)
+                kind = pick(("data", "open", "probe", "name", "two", "map", "copy", "noise"), c)
                 dying: Made = getattr(self, kind)(pid, b, c, a)
                 head, printed = self.head(dying, max(cut, 0))
                 line = self.emit(pid, f"{head}) = ?")
@@ -317,7 +336,7 @@ class World:
             kind
             for kind, flag in ((Kind.CREATE, "O_CREAT"), (Kind.TRUNCATE, "O_TRUNC"))
             if flag in names
-        ]
+        ] or [Kind.PROBE]
 
         def done(returned: bool) -> list[Fact]:
             if returned and outcome != "failed":
@@ -327,6 +346,43 @@ class World:
 
         result = failure("EACCES") if outcome == "failed" else on(3, opened)
         return Made(form.split()[0], arguments, result, needs, done)
+
+    def probe(self, pid: int, a: int, b: int, c: int) -> Made:
+        call = pick(PROBES, a)
+        name = pick(NAMES, b)
+        failed = c % 4 == 3
+        base = self.directories[pid][0]
+        directory = cwd(base)
+        if c % 2 and call in PROBES_IN_A_DIRECTORY:
+            base = pick(DIRECTORIES, c // 2)
+            directory = on(5, base)
+        said, flag = quoted(name), "AT_SYMLINK_NOFOLLOW"
+        # An empty path asks about the descriptor itself: no probe.
+        itself = call in PROBES_IN_A_DIRECTORY and b % 7 == 6
+        if itself:
+            directory, said, flag = on(3, FILES[0]), '""', "AT_EMPTY_PATH"
+        status, extended, link = ("0x7ffd10",) * 3 if failed else (STAT, STATX, quoted("v2"))
+        arguments, needs = {
+            "stat": ([said, status], 1),
+            "lstat": ([said, status], 1),
+            "access": ([said, "R_OK"], 1),
+            "readlink": ([said, link, "4096"], 1),
+            "newfstatat": ([directory, said, status, flag], 2),
+            "fstatat": ([directory, said, status, "0"], 2),
+            "statx": ([directory, said, f"AT_STATX_SYNC_AS_STAT|{flag}", "STATX_ALL", extended], 2),
+            "faccessat": ([directory, said, "F_OK"], 2),
+            "faccessat2": ([directory, said, "X_OK", "AT_EACCESS"], 2),
+            "readlinkat": ([directory, said, link, "4096"], 2),
+        }[call]
+        path = under(base, name)
+
+        def done(returned: bool) -> list[Fact]:
+            if itself:
+                return []
+            return [(Kind.PROBE, path, None, None, (), "ENOENT" if returned and failed else None)]
+
+        answer = "2" if call.startswith("readlink") else "0"
+        return Made(call, arguments, failure("ENOENT") if failed else answer, needs, done)
 
     def name(self, pid: int, a: int, b: int, c: int) -> Made:
         call = pick(
@@ -518,11 +574,11 @@ class World:
     def noise(self, pid: int, a: int, b: int, c: int) -> Made:
         name, arguments, result = pick(
             (
-                ("fstat", [on(3, FILES[0]), "{st_mode=S_IFREG|0644, st_size=5, ...}"], "0"),
+                ("fstat", [on(3, FILES[0]), STAT], "0"),
                 ("close", [on(3, PIPE)], "0"),
                 ("brk", ["NULL"], "0x5560"),
                 ("wait4", ["-1", "[{WIFEXITED(s) && WEXITSTATUS(s) == 0}]", "0", "NULL"], "9"),
-                ("access", [quoted(pick(NAMES, b)), "R_OK"], failure("ENOENT")),
+                ("lseek", [on(3, FILES[0]), "0", "SEEK_CUR"], "0"),
                 ("poll", ["[{fd=3, events=POLLIN}]", "1", "-1"], "1 ([{fd=3, revents=POLLIN}])"),
             ),
             a,
