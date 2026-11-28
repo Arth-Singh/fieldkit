@@ -33,7 +33,7 @@ What an operation states, and what it does not:
   `O_TMPFILE` and `O_TRUNC`. A probe that failed has its `error`. So a successful
   read-only open is a probe, and the reads after it are reads. A process that tests a
   file that another process makes sees it without a read. A call on a descriptor that is
-  open already (`fstat`, or a call of the `stat` family with an empty path) is no probe.
+  open already (`fstat`, or one of these calls with an empty path) is no probe.
 - The log does not say whether an open with `O_CREAT` made the file. `create` means that
   the open asked for it and succeeded; it is certain only with `O_EXCL` in `flags`.
   `truncate` means that the file is empty after the open, whether it was there or not.
