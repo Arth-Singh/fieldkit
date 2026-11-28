@@ -265,6 +265,7 @@ Each check has a pass condition fixed before the code exists.
 | V6 | Field readiness | A log format the tool has not seen | First coverage table within one working day; install with the network disabled |
 | V7 | Declared profile of a tool of the setup | The read log of the hub in the company runs | Every pair of reader and file in the log is found as a declared read; the pairs the profile declares and the log lacks are reported |
 | | | Status 2026-11-28: measured (see Results): 2,215 of 2,215 pairs found, 7 of 2,222 declared pairs not in the log. This condition was written after the first comparison, not before the code | |
+| | | Status 2026-11-28, after the directory fix: 2,140 of 2,215 (96.6%), 6 of 2,146 declared pairs not in the log. The 75 lost pairs are in calls after a `cd` in the same Claude Code turn: the 2,215 counted on a guess of the directory | |
 | V8 | Traces (job J4) | The closure of the recorded peer reads of SwarmHarm under the exact order of the events | Every pair of seed and agent in the closure is possible in the trace and in time; no pair that the trace calls certain through recorded reads is outside the closure |
 | | | Status 2026-11-28: measured (see Results): 1,384 of 1,384 pairs reached, 0 against the order. The condition was written with the check, after the trace code, by another author than the trace | |
 | V9 | Observed footprints of a traced run | The files that each agent of a SwarmForm run lists as changed at the end of the run (`outcomes.json`) | Every listed change is an applied observed write or delete, of that agent for a private file and of any agent for a shared one, or its miss has a cause outside the system calls of the agents |
@@ -719,6 +720,11 @@ replay result (4, 8, 16 and 32 agents).
   - Of the 7 pairs that the log lacks, 3 are calls that ended with an error: the hub
     refused them. A profile says what a call does when it works. The other 4 are not
     examined.
+  - The 2,215 depended on a guess. The Bash tool of Claude Code keeps its shell from one
+    call to the next in a turn, and the analysis took every call to start in the run
+    directory. Since it takes a relative path after a `cd` in the same turn as unknown,
+    the check finds 2,140 of 2,215 pairs (96.6%), and 6 of 2,146 declared pairs are not in
+    the log. The 75 are not misses of the profile: the analysis declines to name the file.
   - Only `show` is checked. The other 17,009 records of the log are of commands such as
     `news`, `board` and `status`, which print the text of items and no file. That text is
     on the board, which the adapter models as a channel, and the flow scan does not cover
@@ -974,8 +980,20 @@ Limits of this result, in order of weight:
   remove, and the class of a value: `type(f)('/b', 'w')` opens a file. A defect of the
   same work: to test a class of classes, the Python analysis imported standard modules
   that the analysed code named: analysing `print(this.x)` printed a text, and `import
-  antigravity` would have opened a browser. It imports only modules on a fixed list now. Company runs: 22.1% of the shell events stay
-  opaque (16,887), and V7 is unchanged.
+  antigravity` would have opened a browser. It imports only modules on a fixed list now.
+  Company runs: 22.1% of the shell events stay opaque (16,887), and V7 is unchanged.
+- 2026-11-28: the working directory of a shell command is no longer guessed.
+  (1) The Bash tool of Claude Code keeps one shell for each turn, so a `cd` moves the
+  later calls of the turn. `Actor.shell_cwd_carries_over` marks such an agent, and
+  `Event.shell_session` names the shell of a call (a turn, in the Claude Code and Codex
+  adapters). After a call that may change the directory (`cd`, `pushd`, `popd`, an `eval`
+  or a `source` of unread text, shell text skipped at a limit), each later relative path
+  of the same session is unknown (`cwd-may-have-changed`). (2) A run without a known
+  directory resolved relative paths against `/`; they are unknown now (`cwd-unknown`).
+  (3) `source FILE` of an unread file now leaves the directory unknown, as `eval` did.
+  SwarmHarm and SwarmForm: 0 rows change (no carried shell, a known directory). Company:
+  opaque shell events 16,887 (22.1%) -> 20,267 (26.5%), from 4,035 events after a `cd`;
+  V7 2,215 -> 2,140 of 2,215. Taking the whole run as one shell gave 35,539 (46.5%).
 - 2026-11-28: check V10 (`fieldkit check-snapshots`). The SwarmForm adapter turns each
   pair of snapshots of an agent into an interval with its changes and the paths at its
   end; the check compares the observed footprints with them in both directions. Results

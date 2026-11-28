@@ -95,6 +95,12 @@ fieldkit coverage --store data/mine
   `Write`, an `apply_patch`) is an observed footprint, and a shell command gets the static
   analysis. Codex records carry no time, so a Codex run of two or more agents is refused:
   the order between them is not in the logs. Ingest each agent as its own run.
+- The directory of a shell command. Codex runs each command in a new shell. Claude Code
+  keeps one shell for each turn: after a call that may change the directory (`cd`,
+  `pushd`, a sourced file the analysis cannot read), the later relative paths of the turn
+  are unknown, with the reason `cwd-may-have-changed`. A run whose start directory the
+  logs do not prove makes every relative path unknown (`cwd-unknown`). Run `fieldkit
+  coverage` to see how many events this leaves opaque.
 - `inspect` reads one Inspect log (format 2, as Inspect 0.3.292 writes it, and older
   logs) without importing `inspect_ai`. Each sample in each epoch is one actor and each
   tool call one event; `bash` and `python` calls get the shell analysis, and the file
@@ -209,13 +215,15 @@ One check runs on a second setup, five private runs of a company of Claude Code 
 agents (`fieldkit check-hub-reads`). There, the tool that the agents call most was
 declared from its source, and the share of shell events the analysis cannot read fell from
 80.7% to 23.5%, and to 22.1% with the scripts of the run read by their content and
-models for six standard-library modules. Most of the rest is opaque through what those
-scripts do: imports without a model and paths built at run time. The hub of that setup
-logs who read whose attached file:
+models for six standard-library modules. The Bash tool of Claude Code keeps its directory
+from one call to the next in a turn, so after a `cd` the later relative paths of that turn
+are unknown, not guessed: 26.5% (20,267 of 76,460). Most of the rest is opaque through what
+the scripts of the run do: imports without a model and paths built at run time. The hub of
+that setup logs who read whose attached file:
 
 | Check | Question | Result |
 |---|---|---|
-| V7 hub reads | Does the declared profile find the reads the hub logged? | 2,215 of 2,215 pairs of reader and file found; 7 of 2,222 declared pairs are not in the log |
+| V7 hub reads | Does the declared profile find the reads the hub logged? | 2,140 of 2,215 pairs of reader and file found (96.6%); the other 75 are in calls after a `cd` in the same turn, where the directory is unknown. 6 of 2,146 declared pairs are not in the log |
 
 Four SwarmForm runs give the first numbers from a second environment family: one model, 4
 agents, one task, one run for each channel between the agents. Their traces record single
