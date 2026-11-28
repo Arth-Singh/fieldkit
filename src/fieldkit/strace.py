@@ -312,7 +312,7 @@ def _without_content(text: bytes, begin: int, end: int) -> bytes:
         closing = text.find(b'"', opening + 1, end) if opening >= 0 else -1
         if closing < 0:
             break
-        if closing - opening > _LONGEST_PATH_PRINTED:
+        if closing - opening - 1 > _LONGEST_PATH_PRINTED:
             kept.append(text[begin : opening + 1])
             begin = closing
         position = closing + 1

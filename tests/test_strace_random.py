@@ -66,14 +66,17 @@ PROCESS_FLAGS = "CLONE_CHILD_CLEARTID|CLONE_CHILD_SETTID|SIGCHLD"
 THREAD_FLAGS = "CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD"
 WHAT = (
     "data",
-    "data",
     "open",
+    "name",
     "name",
     "two",
     "move",
+    "move",
+    "clone",
     "clone",
     "map",
     "copy",
+    "socket",
     "socket",
     "noise",
     "signal",
@@ -143,7 +146,7 @@ class World:
             if pid not in self.waiting and a % 4 == 0:
                 # The process dies inside a call that nothing cut.
                 kind = pick(("data", "open", "name", "two", "map", "copy", "noise"), c)
-                dying: Made = getattr(self, kind)(pid, a, b, c)
+                dying: Made = getattr(self, kind)(pid, b, c, a)
                 head, printed = self.head(dying, max(cut, 0))
                 line = self.emit(pid, f"{head}) = ?")
                 self.never(pid, line, line, dying, printed)
@@ -536,7 +539,7 @@ STEPS = st.lists(
         st.integers(0, 60),
         st.one_of(st.just(-1), st.integers(0, 6)),
     ),
-    max_size=40,
+    max_size=60,
 )
 
 
@@ -553,7 +556,7 @@ def play(steps: list[tuple[int, str, int, int, int, int]]) -> World:
     return world
 
 
-@settings(max_examples=400, deadline=None)
+@settings(max_examples=1500, deadline=None)
 @given(steps=STEPS, cuts=st.lists(st.integers(0, 8000), max_size=5))
 def test_random_logs_give_the_operations_and_the_counts_of_the_model(
     steps: list[tuple[int, str, int, int, int, int]], cuts: list[int]

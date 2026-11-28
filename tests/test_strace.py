@@ -128,6 +128,37 @@ def test_a_cut_can_come_at_any_place_of_the_arguments() -> None:
         ) == [operation(1, "pread64", Kind.READ, NOTES, ends=2, size=3)]
 
 
+def test_the_end_of_another_call_does_not_end_the_call_in_flight() -> None:
+    found_here, stats = counted(
+        (7, f"read({on(3, NOTES)},  <unfinished ...>"),
+        (7, f"<... write resumed>{quoted('x')}, 1) = 1"),
+        (7, f"<... read resumed>{quoted('hello')}, 4096) = 5"),
+    )
+    assert found_here == [operation(1, "read", Kind.READ, NOTES, ends=3, size=5)]
+    assert stats.unmatched_resumed == {"write": 1}
+
+
+def test_a_process_that_starts_a_call_inside_a_call_never_returned_from_the_first() -> None:
+    found_here, stats = counted(
+        (7, f"read({on(3, NOTES)},  <unfinished ...>"),
+        (7, f"write({on(1, REPORT)}, {quoted('x')}, 1 <unfinished ...>"),
+        (7, "<... write resumed>) = 1"),
+    )
+    assert found_here == [operation(2, "write", Kind.WRITE, REPORT, ends=3, size=1)]
+    assert stats.never_returned == {"read": 1}
+
+
+def test_a_long_path_in_a_call_in_flight_is_kept() -> None:
+    # The start of the call is longer than any path, and each name has 4,096 bytes.
+    old, new = "/" + "a" * 4095, "/" + "b" * 4095
+    assert facts(
+        found(
+            (7, f"rename({quoted(old)}, {quoted(new)} <unfinished ...>"),
+            (7, "<... rename resumed>) = 0"),
+        )
+    ) == [("rename", old, new)]
+
+
 def test_opening_a_file_or_asking_about_it_is_no_operation() -> None:
     there = on(3, NOTES)
     found_here, stats = counted(
@@ -342,6 +373,13 @@ def test_a_splice_from_a_pipe_writes_the_file_and_names_no_source() -> None:
             None,
         ),
         (
+            f"mkdirat({on(4, '/')}, {quoted('x')}, 0755) = 0",
+            "mkdirat",
+            Kind.MAKE_DIRECTORY,
+            "/x",
+            None,
+        ),
+        (
             f"rename({quoted('a.partial')}, {quoted('a')}) = 0",
             "rename",
             Kind.RENAME,
@@ -488,6 +526,7 @@ def test_a_relative_path_starts_from_the_working_directory_that_the_process_move
             (7, f"chdir({quoted('../out')}) = 0"),
             (7, make("c")),
             (7, f"chdir({quoted('/nowhere')}) = -1 ENOENT (No such file or directory)"),
+            (7, f"fchdir({on(3, '/srv')}) = -1 EACCES (Permission denied)"),
             (7, make("d")),
             (7, f"fchdir({on(3, '/var/tmp/exports')}) = 0"),
             (7, make("e")),
@@ -628,6 +667,18 @@ def test_a_call_cut_after_a_comma_has_only_the_arguments_before_it() -> None:
     assert found_here == []
     assert not stats.other_descriptors
     assert stats.never_returned == {"copy_file_range": 1}
+
+
+def test_a_thread_that_acts_first_shares_the_directory_from_its_first_line() -> None:
+    # Thread 9 shares the directory too, and it acts while process 7 is still inside clone.
+    assert made(
+        found(
+            (7, f"clone({NEW_THREAD}, parent_tid=[9], tls=0x7f20, child_tidptr=0x7f10) = 9"),
+            (7, f"clone({NEW_THREAD} <unfinished ...>"),
+            (8, f"chdir({quoted('/tmp')}) = 0"),
+            (9, make("a")),
+        )
+    ) == ["/tmp/a"]
 
 
 def test_between_two_possible_parents_the_directory_is_unknown_until_one_returns() -> None:
@@ -798,6 +849,16 @@ def test_a_server_of_a_unix_socket_binds_accepts_and_receives_on_the_path() -> N
         operation(4, "recvfrom", Kind.RECEIVE, HUB, size=2),
         operation(5, "write", Kind.SEND, HUB, size=3),
     ]
+
+
+def test_a_socket_keeps_the_address_of_its_bind_when_strace_prints_no_path() -> None:
+    assert facts(
+        found(
+            (7, f"bind(3<UNIX-STREAM:[50]>, {unix_address(HUB)}, 110) = 0"),
+            (7, "accept(3<UNIX-STREAM:[50]>, NULL, NULL) = 4<UNIX-STREAM:[51->41]>"),
+            (7, f"read(4<UNIX-STREAM:[51->41]>, {quoted('hi')}, 4096) = 2"),
+        )
+    ) == [("bind", HUB, None), ("accept", HUB, None), ("receive", HUB, None)]
 
 
 def test_a_unix_socket_that_no_call_named_has_the_path_that_strace_printed_or_its_inode() -> None:
