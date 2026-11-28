@@ -23,13 +23,16 @@ MICROSECONDS = 1_000_000
 
 def footprints_on(effects: Sequence[Effect], files: Sequence[str]) -> st.SearchStrategy[Fp]:
     """A footprint with one of the effects on one of the files, observed and applied, in the
-    shared file tree.
+    shared file tree. Some of them say that they make a directory: the trace must not follow
+    such a write.
 
     `st.builds(Fp, ...)` must not make these: it fills every field that it is not given with
     a value of its own, so each footprint would get any text as its namespace, any outcome
     and any origin, and the footprints of a run would not meet.
     """
-    return st.tuples(st.sampled_from(effects), st.sampled_from(files)).map(lambda pair: Fp(*pair))
+    return st.tuples(
+        st.sampled_from(effects), st.sampled_from(files), st.sampled_from([False] * 5 + [True])
+    ).map(lambda drawn: Fp(drawn[0], drawn[1], makes_directory=drawn[2]))
 
 
 class Case(NamedTuple):
@@ -67,10 +70,13 @@ def relays(draw: st.DrawFn) -> tuple[list[Step], int]:
         actor = draw(st.sampled_from(RELAY_ACTORS))
         written = draw(st.sampled_from(RELAY_FILES))
         reads = [Fp(Effect.READ, carried)] if carried else []
+        # A loose relay can break where a hop only makes a directory of the name it passes.
+        directory = not tight and draw(st.sampled_from([False] * 7 + [True]))
+        write = Fp(Effect.WRITE, written, makes_directory=directory)
         if reads and (tight or draw(st.booleans())):
-            hops += [(actor, reads), (actor, [Fp(Effect.WRITE, written)])]
+            hops += [(actor, reads), (actor, [write])]
         else:
-            hops.append((actor, [*reads, Fp(Effect.WRITE, written)]))
+            hops.append((actor, [*reads, write]))
         carried = written
     other = st.tuples(
         st.sampled_from(RELAY_ACTORS),

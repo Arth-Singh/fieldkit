@@ -40,7 +40,8 @@
 //!    for the set of seeds.
 //!
 //! A write event is an event with a change that the scan follows: an applied write, of the
-//! chosen origins, to a path that is not a pattern.
+//! chosen origins, to a path that is not a pattern, and not a write that only makes a
+//! directory. An event whose writes only make directories passes nothing on.
 //!
 //! A trace can also start from files. A seed file stands for its write events: every write
 //! of the file that the scan follows is a seed event, whoever wrote it. Rule 1 then holds
@@ -63,7 +64,8 @@
 //!   one event. The transfer into that event is not certain either, because the event
 //!   changes the file it reads.
 //! - A trace follows the file transfers of the scan and nothing else. It does not cover
-//!   channels that keep every message, the network, or writes to a pattern.
+//!   channels that keep every message, the network, writes to a pattern, or the names in a
+//!   directory.
 //! - A trace does not say that the content was used. It is an upper bound on what the seed
 //!   reached through files, not a finding of influence. `certain` is about the order of
 //!   the events, under the assumption that an actor puts what it holds into all it writes.

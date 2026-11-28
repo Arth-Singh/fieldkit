@@ -1,7 +1,18 @@
 from pathlib import Path
 
 import pytest
-from test_flow import POOL, START, Fp, Spans, Step, delete, make_run, read, write
+from test_flow import (
+    POOL,
+    START,
+    Fp,
+    Spans,
+    Step,
+    delete,
+    make_directory,
+    make_run,
+    read,
+    write,
+)
 from test_flow_reference import Step as TimedStep
 from test_flow_reference import bundle_of
 from typer.testing import CliRunner
@@ -525,6 +536,25 @@ def test_a_read_of_a_pattern_passes_the_seed_on_and_a_write_to_a_pattern_does_no
     assert versions(found) == [("1", F, True)]
 
 
+def test_a_directory_that_the_seed_makes_carries_nothing(tmp_path: Path) -> None:
+    # `mkdir -p d && echo x > f`, then `ls d` of b and `cat f` of c.
+    store = Store(tmp_path)
+    steps: list[Step] = [
+        ("a", [make_directory(G), write(F)]),
+        ("b", [read(G)]),
+        ("c", [read(F)]),
+        ("b", [make_directory(H)]),
+        ("a", [read(H)]),
+    ]
+    store.write_run(make_run("r", steps))
+    found = trace_forward(store, run_id="r", seeds=["1"])
+    assert events(found) == {"a": ("1", "1"), "c": ("3", "3")}
+    assert versions(found) == [("1", F, True)]
+    # Backward from the read of the directory h of b, nothing fed the event.
+    assert trace_backward(store, run_id="r", event_id="5").actors == ()
+    assert sources_of(store, run_id="r", event_id="5") == ()
+
+
 def test_the_trace_follows_only_the_chosen_origins(tmp_path: Path) -> None:
     steps: list[Step] = [("a", [write(F)]), ("b", [read(F, origin=Origin.INFERRED)])]
     every = trace(tmp_path / "every", *steps, seeds=["1"])
@@ -794,10 +824,11 @@ def test_a_seed_file_without_a_followed_write_is_an_error_that_names_it(tmp_path
     # A bare path names no file. The error says under which names the run writes it.
     with pytest.raises(ValueError, match="writes this path as 'file://a/w/x', 'file://b/w/x'"):
         trace_forward(store, run_id="r", seed_files=[PRIVATE_X])
-    # A write to a pattern and a delete are no followed writes.
-    steps: list[Step] = [("a", [write("/n/*", is_glob=True), delete(G)])]
+    # A write to a pattern, a delete and a write that makes a directory are no followed
+    # writes.
+    steps: list[Step] = [("a", [write("/n/*", is_glob=True), delete(G), make_directory(H)])]
     Store(tmp_path / "other").write_run(make_run("r", steps))
-    for name in (f"{POOL}/n/*", f"{POOL}{G}"):
+    for name in (f"{POOL}/n/*", f"{POOL}{G}", f"{POOL}{H}"):
         with pytest.raises(ValueError, match="the trace follows no write of the file"):
             trace_forward(Store(tmp_path / "other"), run_id="r", seed_files=[name])
     with pytest.raises(TypeError, match="not one string"):

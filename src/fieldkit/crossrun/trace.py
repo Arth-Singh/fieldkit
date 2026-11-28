@@ -45,7 +45,8 @@ the file that the trace follows is a seed event, whoever wrote it. Rule 1 then h
 each of these events, so the other files that such an event writes carry the seed as well.
 
 A write event is an event with a change that the scan follows: an applied write, of the
-chosen origins, to a path that is not a pattern.
+chosen origins, to a path that is not a pattern, and not a write that only makes a
+directory. An event whose writes only make directories passes nothing on.
 
 "The only version that `r` can have seen" asks more than a transfer that is not
 `concurrent`. That flag marks the settled source, the last change that ended before the
@@ -63,7 +64,8 @@ Limits of the model:
   event. The transfer into that event is not certain either, because the event changes the
   file it reads.
 - A trace follows the file transfers of the scan and nothing else. It does not cover
-  channels that keep every message, the network, or writes to a pattern.
+  channels that keep every message, the network, writes to a pattern, or the names in a
+  directory.
 - A trace does not say that the content was used. It is an upper bound on what the seed
   reached through files, not a finding of influence. `certain` is about the order of the
   events, under the assumption that an actor puts what it holds into all it writes.
