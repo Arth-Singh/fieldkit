@@ -59,12 +59,16 @@ File contents:
 - Every opaque reason stands for something that can change any file. A file that runs after
   such a reason is still analysed with the content that is known, and the command has the
   reason `script-may-have-changed:<path>`.
-- A write counts only where it runs one time and in sequence when every command succeeds
-  (the first assumption above), so also on the right side of `&&`. What a branch, a loop
-  with an unknown number of turns, an element of a pipeline or a background job writes is
-  known inside that part and not after it. After `exit`, `return`, `break`, `continue`,
-  `exec` or `trap`, the command sets no content. The same holds after a background job or a
-  process substitution that changes a file or has an opaque reason.
+- A write counts only where it runs one time and in sequence. The right side of `&&` is
+  such a place: the content that it writes is used as if the left side succeeded. That is
+  the first assumption above, which the analysis makes for every effect it reports. When
+  the left side fails, the file keeps the content it had, and the analysis does not see
+  that.
+- What a branch, the right side of `||`, a loop with an unknown number of turns, an element
+  of a pipeline or a background job writes is known inside that part and not after it.
+  After `exit`, `return`, `break`, `continue`, `exec` or `trap`, the command sets no
+  content. The same holds after a background job or a process substitution that changes a
+  file or has an opaque reason.
 - Python reads all of its program file before it runs it. A shell reads its program while it
   runs: a shell program that changes its own file has the reason
   `script-may-have-changed:<path>`. A change of the file of a shell program that still runs
