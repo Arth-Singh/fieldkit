@@ -150,6 +150,28 @@ def test_the_footprint_of_two_rules_on_one_path_keeps_the_first_that_can_change_
     assert rules == [rule]
 
 
+def test_a_write_that_only_makes_a_directory_says_so_in_its_detail() -> None:
+    code = "import os, pathlib; os.makedirs('a'); os.mkdir('m'); pathlib.Path('p').mkdir()"
+    command = (
+        f'mkdir -p out/sub && python3 -c "{code}" && touch out/f && mkdir new && cp -r src new'
+    )
+    enriched = infer_shell_footprints(make_bundle(event(1, "a", command)))
+    flags = {
+        row.resource.removeprefix("file://a/workspace/"): row.detail.get("makes_directory")
+        for row in enriched.footprints
+        if row.origin == Origin.INFERRED.value and row.effect == Effect.WRITE.value
+    }
+    assert flags == {
+        "out": True,
+        "out/sub": True,
+        "a": True,
+        "m": True,
+        "p": True,
+        "out/f": None,
+        "new": None,
+    }
+
+
 def test_every_other_part_of_the_bundle_is_kept() -> None:
     limit = ResourceLimit(
         run_id=RUN_ID, resource="pool://ops", capacity=10.0, reserved=8.0, source="test"

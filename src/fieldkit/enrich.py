@@ -22,7 +22,7 @@ from itertools import accumulate
 
 from pydantic import Field, ValidationError
 
-from fieldkit.footprint.commands import CONTENT_KEEPING_RULES
+from fieldkit.footprint.commands import CONTENT_KEEPING_RULES, DIRECTORY_RULES
 from fieldkit.footprint.inline_python import (
     import_shadowed_reason,
     module_of_entry,
@@ -84,13 +84,16 @@ NO_PROFILES = ProfileSet()
 def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES) -> RunBundle:
     """Return the bundle with the footprints of its shell commands added.
 
-    Each file effect that static analysis finds gives one inferred footprint. A call of
-    a declared launcher is read as a call of the command it starts. A call of a program
-    with a profile gives one declared footprint per effect that the profile declares for
-    the call. The reason `exec:<path>` of the program goes away when the profile explains
-    every call of the program in the event. A call that it does not explain puts its own
-    reason in that place. An event whose command still has effects nobody can state gets a
-    `shell.opaque` annotation that lists the reasons.
+    Each file effect that static analysis finds gives one inferred footprint. Its detail
+    has the rule, and `makes_directory` when the rule only makes a directory
+    (`DIRECTORY_RULES`). Of several rules with one effect on one path, the footprint keeps
+    the first that can change content. A call of a declared launcher is read as a call of
+    the command it starts. A call of a program with a profile gives one declared footprint
+    per effect that the profile declares for the call. The reason `exec:<path>` of the
+    program goes away when the profile explains every call of the program in the event. A
+    call that it does not explain puts its own reason in that place. An event whose command
+    still has effects nobody can state gets a `shell.opaque` annotation that lists the
+    reasons.
 
     A file counts as changed when a footprint of the bundle, or an inferred footprint on
     a plain path, wrote or deleted it at or before the event. An inferred change through
@@ -211,13 +214,10 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
             resource, scope = file_resource(
                 path_effect.path, event.actor_id, run.shared_path_prefixes
             )
-            add(
-                resource,
-                ResourceKind.FILE,
-                scope,
-                path_effect.effect,
-                {"rule": path_effect.rule, "is_glob": path_effect.is_glob},
-            )
+            inferred: dict[str, object] = {"rule": path_effect.rule, "is_glob": path_effect.is_glob}
+            if path_effect.rule in DIRECTORY_RULES:
+                inferred["makes_directory"] = True
+            add(resource, ResourceKind.FILE, scope, path_effect.effect, inferred)
         for path_effect in analysis.effects:
             if not path_effect.is_glob and path_effect.effect in CHANGE_EFFECTS:
                 resource, _ = file_resource(

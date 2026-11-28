@@ -48,21 +48,30 @@ FILE_TEST_OPERATORS = frozenset(
 FILE_COMPARISON_OPERATORS = frozenset({"-nt", "-ot", "-ef"})
 RULE_TEST_OPERAND = "cmd.test.operand"
 
+# Rules of writes that make a directory and nothing else. The footprint of such a write has
+# `makes_directory` in its detail: a directory that it makes is empty, so a later reader of the
+# directory gets no content from the writer.
+DIRECTORY_RULES = frozenset(
+    {
+        "cmd.mkdir.parent",
+        "cmd.mkdir.path",
+        "python.os.makedirs",
+        "python.os.mkdir",
+        "python.path.mkdir",
+    }
+)
+
 # Rules of writes that leave the content of an existing file as it is: they make a directory
 # or change the attributes of a path.
-CONTENT_KEEPING_RULES = frozenset(
+CONTENT_KEEPING_RULES = DIRECTORY_RULES | frozenset(
     {
         "cmd.chmod.path",
         "cmd.chown.path",
-        "cmd.mkdir.path",
         "cmd.touch.path",
         "python.os.chmod",
         "python.os.chown",
-        "python.os.makedirs",
-        "python.os.mkdir",
         "python.os.utime",
         "python.path.chmod",
-        "python.path.mkdir",
         "python.path.touch",
         "python.shutil.chown",
     }
@@ -295,6 +304,30 @@ def _folder_of(argument: Argument) -> Argument:
     if argument.is_glob and posixpath.basename(argument.value) == "**":
         return argument
     return argument.derive(posixpath.dirname(argument.value))
+
+
+_ESCAPED_GLOB_CHARACTER = re.compile(r"\[([*?\[])\]")
+
+
+def _parents(argument: Argument) -> list[Argument]:
+    """Return each directory above the path that its text names, from the top down.
+
+    `a/b/c` names `a` and `a/b`, `/tmp/a` names `/` and `/tmp`, and `../a/./b` names `..`,
+    `../a` and `../a/.`. A directory above a pattern that has no wildcard is one path.
+    """
+    if argument.value is None:
+        return []
+    parts = argument.value.rstrip("/").split("/")
+    parents = []
+    for end in range(1, len(parts)):
+        parent = argument.derive("/".join(parts[:end]) or "/")
+        if parent.is_glob and parent.value is not None:
+            plain = _ESCAPED_GLOB_CHARACTER.sub("", parent.value)
+            if not any(character in plain for character in _GLOB_CHARACTERS):
+                literal = _ESCAPED_GLOB_CHARACTER.sub(r"\1", parent.value)
+                parent = replace(parent, value=literal, is_glob=False)
+        parents.append(parent)
+    return parents
 
 
 def _with_suffix(argument: Argument, suffix: str) -> Argument:
@@ -677,12 +710,6 @@ _SIMPLE_MODELS: dict[str, _Simple] = {
     "rmdir": _Simple(
         _options("pv", "", "parents verbose ignore-fail-on-non-empty"),
         effect=Effect.DELETE,
-        role="path",
-        dash_is_stdin=False,
-    ),
-    "mkdir": _Simple(
-        _options("pvZ", "m", "parents verbose", "mode context"),
-        effect=Effect.WRITE,
         role="path",
         dash_is_stdin=False,
     ),
@@ -1396,6 +1423,24 @@ def _cp(context: CommandContext, arguments: Sequence[Argument]) -> None:
 
 def _mv(context: CommandContext, arguments: Sequence[Argument]) -> None:
     _transfer(context, arguments, name="mv", options=_MOVE_OPTIONS, source_effect=Effect.DELETE)
+
+
+_MKDIR_OPTIONS = _options("pvZ", "m", "parents verbose", "mode context")
+
+
+def _mkdir(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    """Model `mkdir`. With `-p`, a directory above an operand is made when it is missing.
+
+    Which of them are missing is not known, so each directory above that the operand names
+    gets a write, `/` and a part `.` or `..` among them (see `_parents`).
+    """
+    parsed = _parse(context, "mkdir", arguments, _MKDIR_OPTIONS)
+    makes_parents = parsed.has("-p", "--parents")
+    for operand in parsed.operands:
+        if makes_parents:
+            for parent in _parents(operand):
+                context.effect(parent, Effect.WRITE, "cmd.mkdir.parent")
+        context.effect(operand, Effect.WRITE, "cmd.mkdir.path")
 
 
 _LN_OPTIONS = _options(
@@ -2501,6 +2546,7 @@ def _build_models() -> dict[str, CommandModel]:
         "tee": _tee,
         "cp": _cp,
         "mv": _mv,
+        "mkdir": _mkdir,
         "ln": _ln,
         "chmod": _chmod,
         "chown": _chown,

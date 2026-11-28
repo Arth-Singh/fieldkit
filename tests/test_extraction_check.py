@@ -203,6 +203,7 @@ def predictions_of(command: str) -> list[Footprint]:
     "command",
     [
         "mkdir out",
+        "mkdir -p out/sub",
         "touch out",
         "chmod 755 out",
         "chown user out",

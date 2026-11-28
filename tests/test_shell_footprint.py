@@ -560,7 +560,28 @@ COMMAND_CASES: list[Row] = [
     ("mv-into-directory", "mv a b ..", "D /work/a, D /work/b, W /a, W /b", []),
     ("rm", "rm -rf build dist/", "D /work/build, D /work/dist", []),
     ("rm-after-double-dash", "rm -- -odd", "D /work/-odd", []),
-    ("mkdir-rmdir", "mkdir -p a/b c; rmdir d", "W /work/a/b, W /work/c, D /work/d", []),
+    ("mkdir-rmdir", "mkdir -p a/b c; rmdir d", "W /work/a, W /work/a/b, W /work/c, D /work/d", []),
+    ("mkdir-without-parents", "mkdir a/b", "W /work/a/b", []),
+    (
+        "mkdir-parents-of-an-absolute-path",
+        "mkdir -p /tmp/build/src/",
+        "W /, W /tmp, W /tmp/build, W /tmp/build/src",
+        [],
+    ),
+    (
+        "mkdir-parents-by-long-option",
+        "mkdir --parents -m 700 x/./y/../z ../up/d ./w/v",
+        "W /work/x, W /work/x/y, W /work/x/z, W /, W /up, W /up/d, W /work, W /work/w, W /work/w/v",
+        [],
+    ),
+    ("mkdir-parents-of-a-doubled-slash", "mkdir -p //a", "W /, W /a", []),
+    ("mkdir-parents-of-the-root", "mkdir -p /", "W /", []),
+    (
+        "mkdir-parents-of-a-pattern",
+        "mkdir -p out/*/logs",
+        "W /work/out, W /work/out/*, W /work/out/*/logs",
+        [],
+    ),
     ("touch", "touch a b", "W /work/a, W /work/b", []),
     ("touch-reference", "touch -r ref a", "R /work/ref, W /work/a", []),
     ("tee", "echo x | tee a b", "W /work/a, W /work/b", []),
@@ -3480,9 +3501,24 @@ def test_glob_sources_give_glob_destinations() -> None:
     )
 
 
+def test_directories_above_are_made_from_the_top() -> None:
+    result = run("mkdir -p /tmp/b/c/")
+    assert [effect.path for effect in result.effects] == ["/", "/tmp", "/tmp/b", "/tmp/b/c"]
+
+
+def test_a_directory_above_a_pattern_is_one_path_when_it_has_no_wildcard() -> None:
+    result = run('mkdir -p "o[*]t"/*/logs')
+    assert [(effect.path, effect.is_glob) for effect in result.effects] == [
+        ("/work/o[*]t", False),
+        ("/work/o[[][*]]t/*", True),
+        ("/work/o[[][*]]t/*/logs", True),
+    ]
+
+
 def test_brace_expansion() -> None:
     result = run("mkdir -p out/{logs,data/{raw,clean}} tmp{1..3} x{01..03}")
-    assert [effect.path for effect in result.effects] == [
+    made = [effect.path for effect in result.effects if effect.rule == "cmd.mkdir.path"]
+    assert made == [
         "/work/out/logs",
         "/work/out/data/raw",
         "/work/out/data/clean",
@@ -4527,6 +4563,12 @@ KEPT_CONTENT_CASES: list[Row] = [
     ),
     ("touch", script("s.py", READS_A) + "touch s.py; python3 s.py", S + ", R /work/a.txt", []),
     ("chmod", script("s.py", READS_A) + "chmod 755 s.py; python3 s.py", S + ", R /work/a.txt", []),
+    (
+        "directory-above-that-mkdir-makes-when-it-is-missing",
+        script("s.py", READS_A) + "mkdir -p /work/out; python3 s.py",
+        S + ", W /, W /work, W /work/out, R /work/a.txt",
+        [],
+    ),
     (
         "second-write-with-a-known-text",
         "echo 'open(\"a.txt\")' > s.py; echo 'open(\"b.txt\")' > s.py; python3 s.py",
