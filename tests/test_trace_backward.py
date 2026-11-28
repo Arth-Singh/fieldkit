@@ -24,6 +24,11 @@ H = "/n/h"
 T0 = START.timestamp()
 
 
+def at(start: float, end: float) -> tuple[int, float]:
+    """The place and the reach of a timed step that lasts from `start` to `end`."""
+    return (int((start + end) * 500_000), (end - start) / 2)
+
+
 def trace_to(
     tmp_path: Path,
     *steps: Step,
@@ -404,9 +409,6 @@ def test_the_steps_at_the_moment_count_and_not_the_steps_in_all(tmp_path: Path) 
     # second, so a is one step behind at that moment. The first chain is the witness.
     x1, x2, x3, y1, y2 = "/n/x1", "/n/x2", "/n/x3", "/n/y1", "/n/y2"
 
-    def at(start: float, end: float) -> tuple[int, float]:
-        return (int((start + end) * 500_000), (end - start) / 2)
-
     steps = [
         TimedStep("a", [Fp(Effect.WRITE, x1), Fp(Effect.WRITE, y1)], at(4, 5)),
         TimedStep("b", [Fp(Effect.READ, x1)], at(5.5, 6)),
@@ -431,6 +433,47 @@ def test_the_steps_at_the_moment_count_and_not_the_steps_in_all(tmp_path: Path) 
     assert chains(found)["d"] == [("e7", y2, "e8")]
 
 
+def test_among_actors_at_one_moment_the_one_with_fewer_steps_hands_on_first(
+    tmp_path: Path,
+) -> None:
+    # Every event lasts from second 0 to 10, so every actor must hold the content by second
+    # 10 and only the steps differ. x has two ways into the event of e: through p and q
+    # (three steps) and through y (two steps). x and w both read the file of z, and the scan
+    # lists the read of w first. Through x, z is three steps away; through w, four. A search
+    # that takes x before y, because of the names, hands on the three steps of x and not
+    # its two, and then the two reads of z look equal and the read of w wins.
+    fq, fy, fp, fx, fw, fz = "/n/q", "/n/y", "/n/p", "/n/x", "/n/w", "/n/z"
+    always = at(0, 10)
+    steps = [
+        TimedStep("z", [Fp(Effect.WRITE, fz)], always),
+        TimedStep("w", [Fp(Effect.READ, fz)], always),
+        TimedStep("x", [Fp(Effect.READ, fz)], always),
+        TimedStep("w", [Fp(Effect.WRITE, fw)], always),
+        TimedStep("x", [Fp(Effect.WRITE, fx)], always),
+        TimedStep("p", [Fp(Effect.READ, fx), Fp(Effect.READ, fw)], always),
+        TimedStep("y", [Fp(Effect.READ, fx)], always),
+        TimedStep("p", [Fp(Effect.WRITE, fp)], always),
+        TimedStep("y", [Fp(Effect.WRITE, fy)], always),
+        TimedStep("q", [Fp(Effect.READ, fp)], always),
+        TimedStep("q", [Fp(Effect.WRITE, fq)], always),
+        TimedStep("e", [Fp(Effect.READ, fq), Fp(Effect.READ, fy)], always),
+    ]
+    store = Store(tmp_path)
+    store.write_run(bundle_of("r", steps))
+    found = trace_backward(store, run_id="r", event_id="e12")
+    assert moments(found) == dict.fromkeys("qypxwz", (10.0, None))
+    through_q = [("e8", fp, "e10"), ("e11", fq, "e12")]
+    through_y = [("e5", fx, "e7"), ("e9", fy, "e12")]
+    assert chains(found) == {
+        "q": through_q[1:],
+        "y": through_y[1:],
+        "p": through_q,
+        "x": through_y,
+        "w": [("e4", fw, "e6"), *through_q],
+        "z": [("e1", fz, "e3"), *through_y],
+    }
+
+
 @pytest.mark.parametrize(("middle", "fourth"), [("b", "c"), ("c", "b")])
 def test_an_actor_has_the_deadline_of_its_best_way_and_hands_that_one_back(
     tmp_path: Path, middle: str, fourth: str
@@ -441,9 +484,6 @@ def test_an_actor_has_the_deadline_of_its_best_way_and_hands_that_one_back(
     # count. A search that takes the actors in the order of their names, in either
     # direction, settles the middle actor with its first way in one of the two cases.
     w, x, y, z = "/n/w", "/n/x", "/n/y", "/n/z"
-
-    def at(start: float, end: float) -> tuple[int, float]:
-        return (int((start + end) * 500_000), (end - start) / 2)
 
     steps = [
         TimedStep(middle, [Fp(Effect.WRITE, x)], at(0, 1)),
