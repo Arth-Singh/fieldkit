@@ -10,6 +10,9 @@ import re
 import shlex
 import subprocess
 import sys
+import tarfile
+import zipfile
+from xml.etree import ElementTree
 
 import pytest
 from hypothesis import given, settings
@@ -1723,12 +1726,533 @@ def test_program_execution(command: str, effects: Effects, opaque: set[str]) -> 
     check(command, effects, opaque)
 
 
-@pytest.mark.parametrize(("code", "effects", "opaque"), table(PYTHON_CASES))
+ET = "import xml.etree.ElementTree as ET\n"
+
+# Python source that works on open files, archives and XML trees, and the modules that make
+# them.
+PYTHON_OBJECT_CASES: list[Row] = [
+    ("gzip-open-reads-by-default", "import gzip\nprint(gzip.open('/a.gz').read())", "R /a.gz", []),
+    (
+        "gzip-open-text-write",
+        "import gzip\nwith gzip.open('/a.gz', 'wt') as f:\n    f.write('x')",
+        "W /a.gz",
+        [],
+    ),
+    ("gzip-open-append", "import gzip\ngzip.open('/a.gz', mode='ab').write(b'x')", "W /a.gz", []),
+    (
+        "gzip-open-under-another-name",
+        "from gzip import open as gz\ngz('/a.gz', 'rt').read()",
+        "R /a.gz",
+        [],
+    ),
+    ("gzip-open-unknown-path", "import gzip\ngzip.open(name)", "", ["python:dynamic-path"]),
+    ("gzip-open-unknown-mode", "import gzip\ngzip.open('/a.gz', m)", "", ["python:dynamic-mode"]),
+    (
+        "gzip-open-of-an-open-file-with-an-unknown-mode",
+        "import gzip\ngzip.open(open('/a.gz', 'rb'), m).read()",
+        "R /a.gz",
+        [],
+    ),
+    (
+        "gzip-open-of-an-open-file",
+        "import gzip\ngzip.open(open('/a.gz', 'rb'), 'rt').read()",
+        "R /a.gz",
+        [],
+    ),
+    ("gzip-file-of-a-path", "import gzip\ngzip.GzipFile('/a.gz', 'wb').write(b'x')", "W /a.gz", []),
+    ("gzip-file-with-no-mode", "import gzip\ngzip.GzipFile('/a.gz', None).read()", "R /a.gz", []),
+    (
+        "gzip-file-of-an-open-file",
+        "import gzip, io\ngzip.GzipFile('label', 'rb', 9, io.BytesIO(data)).read()",
+        "",
+        [],
+    ),
+    (
+        "gzip-file-of-an-open-file-by-keyword",
+        "import gzip\ngzip.GzipFile(fileobj=open('/a.gz', 'rb')).read()",
+        "R /a.gz",
+        [],
+    ),
+    (
+        "gzip-file-of-a-path-and-an-unknown-file",
+        "import gzip\ngzip.GzipFile('/a.gz', fileobj=thing)",
+        "R /a.gz",
+        [],
+    ),
+    ("gzip-in-memory", "import gzip\nprint(gzip.decompress(gzip.compress(b'x')))", "", []),
+    (
+        "gzip-open-as-a-value",
+        "import gzip\nopener = gzip.open if packed else open\nopener('/a')",
+        "",
+        ["python:indirect-call:gzip.open", "python:indirect-call:open"],
+    ),
+    (
+        "gzip-call-without-a-model",
+        "import gzip\ngzip.main()",
+        "",
+        ["python:unmodelled-call:gzip.main"],
+    ),
+    (
+        "gzip-module-of-a-module",
+        "import gzip\ngzip.os.remove('/a')",
+        "",
+        ["python:unmodelled-call:gzip.os.remove"],
+    ),
+    (
+        "gzip-error-class",
+        "import gzip\ntry:\n    gzip.open('/a.gz').read()\nexcept gzip.BadGzipFile:\n    pass",
+        "R /a.gz",
+        [],
+    ),
+    (
+        "xml-parse",
+        ET + "root = ET.parse('/a.xml').getroot()\nprint(root.find('x').text)",
+        "R /a.xml",
+        [],
+    ),
+    (
+        "xml-parse-imported-by-name",
+        "from xml.etree.ElementTree import parse\nparse('/a.xml')",
+        "R /a.xml",
+        [],
+    ),
+    (
+        "xml-parse-from-the-package",
+        "from xml.etree import ElementTree\nElementTree.parse(source='/a.xml')",
+        "R /a.xml",
+        [],
+    ),
+    (
+        "xml-iterparse",
+        ET + "for event, element in ET.iterparse('/a.xml'):\n    print(element.tag)",
+        "R /a.xml",
+        [],
+    ),
+    ("xml-in-memory", ET + "print(ET.tostring(ET.fromstring('<a/>')))", "", []),
+    (
+        "xml-tree-write",
+        ET + "tree = ET.parse('/a.xml')\ntree.write('/b.xml')",
+        "R /a.xml, W /b.xml",
+        [],
+    ),
+    (
+        "xml-new-tree-write",
+        ET + "ET.ElementTree(ET.Element('a')).write('/b.xml', encoding='utf-8')",
+        "W /b.xml",
+        [],
+    ),
+    ("xml-tree-of-a-file", ET + "ET.ElementTree(file='/a.xml')", "R /a.xml", []),
+    (
+        "xml-tree-parse-method",
+        ET + "tree = ET.ElementTree()\ntree.parse('/a.xml')",
+        "R /a.xml",
+        [],
+    ),
+    (
+        "xml-write-to-an-open-file",
+        ET + "with open('/b.xml', 'wb') as out:\n    ET.parse('/a.xml').write(out)",
+        "R /a.xml, W /b.xml",
+        [],
+    ),
+    (
+        "xml-standard-streams",
+        ET + "import sys\nET.parse(sys.stdin).write(sys.stdout.buffer)",
+        "",
+        [],
+    ),
+    ("xml-parse-unknown-path", ET + "ET.parse(name)", "", ["python:dynamic-path"]),
+    (
+        "xml-write-unknown-path",
+        ET + "ET.parse('/a.xml').write(name)",
+        "R /a.xml",
+        ["python:dynamic-path"],
+    ),
+    (
+        "xml-write-of-an-unknown-object",
+        ET + "def save(tree):\n    tree.write('/b.xml')",
+        "",
+        ["python:dynamic-path"],
+    ),
+    (
+        "write-of-an-unknown-object-without-such-a-module",
+        "def save(out):\n    out.write('/b.xml')",
+        "",
+        [],
+    ),
+    (
+        "xml-leaves-the-write-of-an-open-file",
+        ET + "with open('/o', 'w') as f:\n"
+        "    f.write(ET.tostring(ET.fromstring('<a/>'), encoding='unicode'))",
+        "W /o",
+        [],
+    ),
+    (
+        "xml-name-of-two-open-files",
+        ET + "with open('/a') as f:\n    data = f.read()\n"
+        "with open('/b', 'w') as f:\n    f.write(data)",
+        "R /a, W /b",
+        [],
+    ),
+    (
+        "xml-name-of-an-open-file-and-another-object",
+        ET + "f = open('/a')\nf = thing()\nf.write('/b')",
+        "R /a",
+        ["python:dynamic-path"],
+    ),
+    (
+        "xml-name-that-reads-itself",
+        ET + "f = open('/a')\nf = f.buffer\nf.write('/b')",
+        "R /a",
+        ["python:dynamic-path"],
+    ),
+    ("xml-name-of-a-loop", ET + "for f in files:\n    f.write('/b')", "", ["python:dynamic-path"]),
+    (
+        "xml-name-of-an-async-with-statement",
+        ET + "async def save():\n    async with thing() as out:\n        out.write('/b')",
+        "",
+        ["python:dynamic-path"],
+    ),
+    (
+        "xml-write-as-a-value",
+        ET + "tree = ET.parse('/a.xml')\nlist(map(tree.write, names))",
+        "R /a.xml",
+        ["python:indirect-call:.write"],
+    ),
+    (
+        "xml-method-without-a-model",
+        ET + "ET.parse('/a.xml').write_c14n('/b.xml')",
+        "R /a.xml",
+        ["python:unmodelled-call:ElementTree.write_c14n"],
+    ),
+    (
+        "xml-other-package",
+        "import xml.dom.minidom\nxml.dom.minidom.parse('/a.xml')",
+        "",
+        ["python:unmodelled-call:xml.dom.minidom.parse"],
+    ),
+    (
+        "xml-error-class",
+        ET + "try:\n    ET.fromstring(text)\nexcept ET.ParseError:\n    pass",
+        "",
+        [],
+    ),
+    (
+        "zip-read",
+        "import zipfile\nwith zipfile.ZipFile('/a.zip') as z:\n"
+        "    print(z.namelist(), z.read('x'))",
+        "R /a.zip",
+        [],
+    ),
+    (
+        "zip-write",
+        "import zipfile\nz = zipfile.ZipFile('/a.zip', 'w', zipfile.ZIP_DEFLATED)\n"
+        "z.writestr('x', 'data')\nz.close()",
+        "W /a.zip",
+        [],
+    ),
+    (
+        "zip-append",
+        "import zipfile\nzipfile.ZipFile('/a.zip', mode='a').writestr('x', 'data')",
+        "R /a.zip, W /a.zip",
+        [],
+    ),
+    (
+        "zip-member",
+        "import json, zipfile\nz = zipfile.ZipFile('/a.zip')\nprint(json.load(z.open('x.json')))",
+        "R /a.zip",
+        [],
+    ),
+    (
+        "zip-member-as-xml",
+        ET + "import zipfile\nwith zipfile.ZipFile('/a.docx') as z:\n"
+        "    root = ET.parse(z.open('word/document.xml')).getroot()",
+        "R /a.docx",
+        [],
+    ),
+    (
+        "zip-of-bytes",
+        "import io, zipfile\nprint(zipfile.ZipFile(io.BytesIO(data)).namelist())",
+        "",
+        [],
+    ),
+    (
+        "zip-gets-a-file",
+        "import zipfile\nwith zipfile.ZipFile('/a.zip', 'w') as z:\n    z.write('/b.txt', 'b.txt')",
+        "W /a.zip, R /b.txt",
+        [],
+    ),
+    (
+        "zip-gets-an-unknown-file",
+        "import zipfile\nwith zipfile.ZipFile('/a.zip', 'w') as z:\n    z.write(name)",
+        "W /a.zip",
+        ["python:dynamic-path"],
+    ),
+    (
+        "zip-extract",
+        "import zipfile\nzipfile.ZipFile('/a.zip').extractall('/out')",
+        "R /a.zip",
+        ["python:unmodelled-call:ZipFile.extractall"],
+    ),
+    (
+        "zip-extract-of-an-unknown-object",
+        "import zipfile\ndef unpack(z):\n    z.extractall('/out')",
+        "",
+        ["python:dynamic-path"],
+    ),
+    (
+        "zip-extract-as-a-value",
+        "import zipfile\nz = zipfile.ZipFile('/a.zip')\nlist(map(z.extract, names))",
+        "R /a.zip",
+        ["python:indirect-call:.extract"],
+    ),
+    (
+        "zip-name-of-two-archives",
+        "import zipfile\nz = zipfile.ZipFile('/a.zip')\nprint(z.namelist())\n"
+        "z = zipfile.ZipFile('/b.zip')\nprint(z.open('x').read())",
+        "R /a.zip, R /b.zip",
+        [],
+    ),
+    ("zip-check", "import zipfile\nprint(zipfile.is_zipfile('/a.zip'))", "R /a.zip", []),
+    (
+        "zip-unknown-mode",
+        "import zipfile\nzipfile.ZipFile('/a.zip', m)",
+        "",
+        ["python:dynamic-mode"],
+    ),
+    (
+        "zip-path-class",
+        "import zipfile\nzipfile.Path('/a.zip')",
+        "",
+        ["python:unmodelled-call:zipfile.Path"],
+    ),
+    (
+        "zip-entry-of-a-file",
+        "import zipfile\nzipfile.ZipInfo.from_file('/a')\ndef entry(info):\n"
+        "    return info.from_file('/b')",
+        "",
+        ["python:dynamic-path", "python:unmodelled-call:zipfile.ZipInfo.from_file"],
+    ),
+    (
+        "zip-error-class",
+        "import zipfile\ntry:\n    zipfile.ZipFile('/a.zip')\nexcept zipfile.BadZipFile:\n    pass",
+        "R /a.zip",
+        [],
+    ),
+    (
+        "tar-read",
+        "import tarfile\nwith tarfile.open('/a.tar.gz') as t:\n    print(t.getnames())",
+        "R /a.tar.gz",
+        [],
+    ),
+    (
+        "tar-read-xz",
+        "import tarfile\ntarfile.open('/a.tar.xz', 'r:xz').getmembers()",
+        "R /a.tar.xz",
+        [],
+    ),
+    (
+        "tar-write",
+        "import tarfile\nwith tarfile.open('/a.tar.gz', 'w:gz') as t:\n"
+        "    t.add('/src', arcname='src')",
+        "W /a.tar.gz, R /src",
+        [],
+    ),
+    (
+        "tar-append",
+        "import tarfile\ntarfile.open('/a.tar', 'a').add('/b')",
+        "R /a.tar, W /a.tar, R /b",
+        [],
+    ),
+    (
+        "tar-of-an-open-file",
+        "import io, tarfile\nprint(tarfile.open(fileobj=io.BytesIO(data), mode='r:gz').getnames())",
+        "",
+        [],
+    ),
+    (
+        "tar-of-an-open-file-by-position",
+        "import io, tarfile\nprint(tarfile.open('label', 'r', io.BytesIO(data)).getnames())",
+        "",
+        [],
+    ),
+    (
+        "tar-of-a-path-and-an-unknown-file",
+        "import tarfile\ntarfile.open('/a.tar', fileobj=thing)",
+        "R /a.tar",
+        [],
+    ),
+    (
+        "tar-of-an-unknown-open-file",
+        "import tarfile\nprint(tarfile.open(None, 'r', thing).getnames())",
+        "",
+        [],
+    ),
+    (
+        "tar-member",
+        "import tarfile\nt = tarfile.open('/a.tar')\nprint(t.extractfile('x').read())",
+        "R /a.tar",
+        [],
+    ),
+    (
+        "tar-extract",
+        "import tarfile\ntarfile.open('/a.tar').extractall('/out')",
+        "R /a.tar",
+        ["python:unmodelled-call:TarFile.extractall"],
+    ),
+    (
+        "tar-class",
+        "import tarfile\ntarfile.TarFile('/a.tar', 'w').addfile(tarfile.TarInfo('x'))",
+        "W /a.tar",
+        [],
+    ),
+    (
+        "tar-add-of-an-unknown-object",
+        "import tarfile\ndef pack(t):\n    t.add('/b')",
+        "",
+        ["python:dynamic-path"],
+    ),
+    (
+        "tar-leaves-the-add-of-a-set",
+        "import tarfile\nseen = set()\nseen.add('x')\nnames = {'a'}\nnames.add('b')",
+        "",
+        [],
+    ),
+    (
+        "tar-leaves-the-add-of-a-set-from-unpacked-arguments",
+        "import tarfile\nseen = set(*groups)\nseen.add('x')",
+        "",
+        [],
+    ),
+    ("tar-check", "import tarfile\nprint(tarfile.is_tarfile('/a.tar'))", "R /a.tar", []),
+    (
+        "temporary-directory",
+        "import tempfile\nprint(tempfile.mkdtemp())",
+        "",
+        ["python:dynamic-path"],
+    ),
+    (
+        "temporary-directory-in-a-with-statement",
+        "import os, tempfile\nwith tempfile.TemporaryDirectory() as d:\n"
+        "    open(os.path.join(d, 'x'), 'w')",
+        "",
+        ["python:dynamic-path"],
+    ),
+    (
+        "temporary-file-in-a-given-directory",
+        "import tempfile\nwith tempfile.NamedTemporaryFile('w', dir='/work') as f:\n"
+        "    f.write('x')",
+        "",
+        ["python:dynamic-path"],
+    ),
+    ("temporary-directory-is-only-named", "import tempfile\nprint(tempfile.gettempdir())", "", []),
+    (
+        "pool-of-threads",
+        "from concurrent.futures import ThreadPoolExecutor, as_completed\n"
+        "def work(n):\n    return n * 2\n"
+        "with ThreadPoolExecutor(max_workers=4) as pool:\n"
+        "    for done in as_completed([pool.submit(work, n) for n in range(3)]):\n"
+        "        print(done.result())",
+        "",
+        [],
+    ),
+    (
+        "pool-runs-a-function-with-an-effect",
+        "import concurrent.futures\ndef work(n):\n    open('/log', 'a').write(str(n))\n"
+        "with concurrent.futures.ProcessPoolExecutor() as pool:\n"
+        "    list(pool.map(work, range(3)))",
+        "W /log",
+        [],
+    ),
+    (
+        "pool-gets-a-function-with-an-effect",
+        "import os\nfrom concurrent.futures import ThreadPoolExecutor\n"
+        "ThreadPoolExecutor().map(os.remove, names)",
+        "",
+        ["python:indirect-call:os.remove"],
+    ),
+    (
+        "pool-call-without-a-model",
+        "import concurrent.futures\nconcurrent.futures.InterpreterPoolExecutor()",
+        "",
+        ["python:unmodelled-call:concurrent.futures.InterpreterPoolExecutor"],
+    ),
+    (
+        "pool-constant",
+        "import concurrent.futures\n"
+        "concurrent.futures.wait(jobs, return_when=concurrent.futures.FIRST_COMPLETED)",
+        "",
+        [],
+    ),
+    ("method-of-a-path-on-an-open-file", "open('/a').read_text()", "R /a", []),
+    (
+        "name-of-an-open-file-and-of-a-loop",
+        ET + "f = open('/a')\nfor f in things:\n    f.write('/b')",
+        "R /a",
+        ["python:dynamic-path"],
+    ),
+    (
+        "name-that-reads-itself-two-times",
+        ET + "f = open('/a')\nf = f.buffer\nf = f.raw\nf.write('/b')",
+        "R /a",
+        ["python:dynamic-path"],
+    ),
+    (
+        "name-of-a-path-and-of-an-open-file",
+        "p = '/a'\nwith open('/b') as p:\n    pass\nopen(p)",
+        "R /b",
+        ["python:dynamic-path"],
+    ),
+    (
+        "name-of-a-module-and-of-an-open-file",
+        "import os\nwith open('/b') as os:\n    pass\nos.remove('/a')",
+        "R /b",
+        [],
+    ),
+    (
+        "name-of-an-import-and-of-an-open-file",
+        ET + "from os import path as f\nf = open('/a')\nf.write('/b')",
+        "R /a",
+        ["python:dynamic-path"],
+    ),
+    (
+        "path-of-an-open-file-is-no-open-file",
+        ET + "f = open('/a')\nET.parse(f.name)",
+        "R /a",
+        ["python:dynamic-path"],
+    ),
+    (
+        "write-of-an-open-file-as-a-value",
+        ET + "with open('/o', 'w') as f:\n    list(map(f.write, lines))",
+        "W /o",
+        [],
+    ),
+    (
+        "name-of-a-long-chain-of-names",
+        "import zipfile\nx0 = zipfile.ZipFile('/a.zip')\nx0 = zipfile.ZipFile('/b.zip')\n"
+        + "".join(f"x{n} = x{n - 1}\nx{n} = x{n - 1}\n" for n in range(1, 400))
+        + "x399.extractall('/out')",
+        "R /a.zip, R /b.zip",
+        ["python:dynamic-path"],
+    ),
+    (
+        "open-of-a-path-gives-an-open-file",
+        ET + "from pathlib import Path\nET.parse(Path('/a.xml').open('rb'))",
+        "R /a.xml",
+        [],
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("code", "effects", "opaque"), table([*PYTHON_CASES, *PYTHON_OBJECT_CASES])
+)
 def test_inline_python_from_here_document(code: str, effects: Effects, opaque: set[str]) -> None:
     check(python_heredoc(code), effects, opaque)
 
 
-@pytest.mark.parametrize(("code", "effects", "opaque"), table(PYTHON_CASES))
+@pytest.mark.parametrize(
+    ("code", "effects", "opaque"), table([*PYTHON_CASES, *PYTHON_OBJECT_CASES])
+)
 def test_inline_python_from_dash_c(code: str, effects: Effects, opaque: set[str]) -> None:
     quoted = "'" + code.replace("'", "'\\''") + "'"
     check(f"python3 -c {quoted}", effects, opaque)
@@ -3897,6 +4421,73 @@ def test_python_has_loaded_the_modules_that_are_left_out_before_it_looks_in_a_di
     )
     assert set(started.stdout.split()) >= LOADED_AT_START
     assert sys.stdlib_module_names >= LOADED_AT_START
+
+
+# One row for each kind of object that the Python analysis knows: the import, a call that
+# makes the object, the class of the standard library, and the public methods without a file
+# effect of their own. Each other public method of the class needs a model or a reason.
+KNOWN_OBJECTS = [
+    pytest.param(
+        "import zipfile",
+        "zipfile.ZipFile('/a.zip')",
+        zipfile.PyZipFile,
+        {
+            "close",
+            "getinfo",
+            "infolist",
+            "mkdir",
+            "namelist",
+            "open",
+            "printdir",
+            "read",
+            "setpassword",
+            "testzip",
+            "writestr",
+        },
+        id="zip",
+    ),
+    pytest.param(
+        "import tarfile",
+        "tarfile.open('/a.tar')",
+        tarfile.TarFile,
+        {
+            "addfile",
+            "close",
+            "extractfile",
+            "fileobject",
+            "getmember",
+            "getmembers",
+            "getnames",
+            "list",
+            "next",
+            "tarinfo",
+        },
+        id="tar",
+    ),
+    pytest.param(
+        "import xml.etree.ElementTree as ET",
+        "ET.ElementTree()",
+        ElementTree.ElementTree,
+        {"find", "findall", "findtext", "getroot", "iter", "iterfind"},
+        id="xml",
+    ),
+]
+
+
+@pytest.mark.parametrize(("imports", "maker", "real", "harmless"), KNOWN_OBJECTS)
+def test_a_public_method_of_a_known_object_has_a_model_or_a_reason_unless_it_is_harmless(
+    imports: str, maker: str, real: type, harmless: set[str]
+) -> None:
+    public = {name for name in dir(real) if name[0] != "_" and callable(getattr(real, name))}
+    for method in sorted(public):
+        known = run(python_heredoc(f"{imports}\nthing = {maker}\nthing.{method}(name)"))
+        unknown = run(python_heredoc(f"{imports}\ndef use(thing):\n    thing.{method}(name)"))
+        if method in harmless:
+            assert not known.opaque, method
+        else:
+            # `name` is not a constant, so a method with a model has a reason too.
+            assert known.opaque, method
+            assert "python:dynamic-path" in unknown.opaque, method
 
 
 SHELL_FRAGMENTS = [

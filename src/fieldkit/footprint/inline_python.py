@@ -11,10 +11,14 @@ Soundness rests on these rules:
 
 1. A module outside the allowlists below adds `python:import:<module>`, because its functions
    can do anything.
-2. A call into a modelled module (`os`, `shutil`, `pathlib`, ...) is either modelled, known to
-   be free of effects, or reported as `python:unmodelled-call:<name>`.
+2. A call into a modelled module (`os`, `shutil`, `pathlib`, `zipfile`, ...) is either
+   modelled, known to be free of effects, or reported as `python:unmodelled-call:<name>`. The
+   same holds for a method of an object that the analyser knows (see "Objects" below):
+   `python:unmodelled-call:ZipFile.extractall`.
 3. A file method (`read_text`, `unlink`, ...) on a value that is not a known path adds
-   `python:dynamic-path`.
+   `python:dynamic-path`. So does a method with a file effect of the objects of a modelled
+   module (`extractall`, `add`, the `write` of an `ElementTree`) on a value that the analyser
+   does not know, when the source imports that module.
 4. Dynamic execution (`exec`, `eval`, `__import__`) and reflection (`getattr`, `globals`, ...)
    are reported, because they can hide any of the calls above.
 5. A function with an effect that is used as a value, as in `map(os.remove, names)`, adds
@@ -40,6 +44,30 @@ The caller can give the words of the command line and the path of the program fi
 or a slice of `sys.argv` and `len(sys.argv)` are the only uses that keep the list known.
 `__file__` is the absolute path of the file, as Python 3.9 and later set it.
 
+Objects. The analyser knows what a value is when a call that makes one kind of object gives
+it: an open file (`open`, `gzip.open`, `io.BytesIO`, the standard streams), an archive
+(`zipfile.ZipFile`, `tarfile.open`), an `ElementTree` or a plain container (`set()`, a list).
+It knows what a name holds when every binding of the name in the source is a plain assignment
+or the `as` name of a `with` statement, and each of them gives an object of the same kind.
+Three rules follow:
+
+- An open file has no path of its own. The effect is reported at the call that opened it,
+  and its methods add nothing.
+- A call that takes a path or an open file (`gzip.open`, `zipfile.ZipFile`, `tarfile.open`,
+  `ElementTree.parse`, `ElementTree.write`) has an effect only for a path. A value that is
+  neither a constant path nor a known object adds `python:dynamic-path`.
+- The mode of an archive decides the effect, as it does for `open`. The mode `a` also reads,
+  because the archive keeps its members. A file that goes into an archive is read
+  (`ZipFile.write`, `TarFile.add`). Members that come out of an archive get names that the
+  source does not give, so `extract` and `extractall` have no model.
+
+`tempfile` makes a file or a directory with a name that the source does not give. Each such
+call adds `python:dynamic-path`. `tempfile.gettempdir` is taken to have no effect: on its
+first call Python makes a file in the directory and removes it again.
+
+`concurrent.futures` starts callables of the source. Rule 5 holds for them, and the body of
+a function of the source is analysed where it stands.
+
 The import path. A module that the source imports without a reason is taken to be the module
 that its name stands for. Python looks for a module first in one directory of the run: the
 directory of the program file, or the working directory for `-c`, `-m` and source from
@@ -63,6 +91,10 @@ Limits of the import path:
   They are not followed.
 - The names of the standard library are those of the Python that runs the analysis
   (`sys.stdlib_module_names`). The run can use another version, with other names.
+
+Limit of the objects: only the public methods of an object are known. A method with a leading
+underscore, such as `TarFile._extract_member`, adds no reason on a value that the analyser
+does not know.
 """
 
 from __future__ import annotations
@@ -72,9 +104,9 @@ import posixpath
 import re
 import sys
 import warnings
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from urllib.parse import urlsplit
 
@@ -265,7 +297,216 @@ class _Request:
     """A `urllib.request.Request` built from a constant URL. Its host is already recorded."""
 
 
-_Value = _Text | _PathObject | _Request | None
+@dataclass(frozen=True, eq=False)
+class _Class:
+    """The methods of one kind of object.
+
+    `name` is how a reason names the kind. A method in `files` has an effect on the file of
+    its first argument, which can be an open file: it gives the effect, the keyword of the
+    argument and the rule. A method in `makes` returns an object of that kind and has no
+    file effect of its own. A method in `pure` has none either. `unmodelled` are the other
+    public methods with a file effect. When `is_inert` is set, no method of the object has
+    a file effect of its own.
+    """
+
+    name: str
+    files: Mapping[str, tuple[Effect, str, str]] = field(default_factory=dict)
+    makes: Mapping[str, _Class] = field(default_factory=dict)
+    pure: frozenset[str] = frozenset()
+    unmodelled: frozenset[str] = frozenset()
+    is_inert: bool = False
+
+    @property
+    def effect_methods(self) -> frozenset[str]:
+        return frozenset(self.files) | self.unmodelled
+
+
+@dataclass(frozen=True)
+class _Object:
+    """A value of a known kind. Nothing more is known of it, such as the path of an open file."""
+
+    made: _Class
+
+
+_Value = _Text | _PathObject | _Request | _Object | None
+
+# An open file, or an object in its place that works only on what it was made from.
+_FILE = _Class("file", is_inert=True)
+# A set, a list or another plain collection of Python.
+_CONTAINER = _Class("container", is_inert=True)
+_ZIP_FILE = _Class(
+    "ZipFile",
+    files={"write": (Effect.READ, "filename", "python.zipfile.write")},
+    makes={"open": _FILE},
+    pure=frozenset(
+        {
+            "close",
+            "getinfo",
+            "infolist",
+            "mkdir",
+            "namelist",
+            "printdir",
+            "read",
+            "setpassword",
+            "testzip",
+            "writestr",
+        }
+    ),
+    unmodelled=frozenset({"extract", "extractall", "writepy"}),
+)
+_TAR_FILE = _Class(
+    "TarFile",
+    files={
+        "add": (Effect.READ, "name", "python.tarfile.add"),
+        "gettarinfo": (Effect.READ, "name", "python.tarfile.add"),
+    },
+    makes={"extractfile": _FILE},
+    pure=frozenset(
+        {
+            "addfile",
+            "close",
+            "fileobject",
+            "getmember",
+            "getmembers",
+            "getnames",
+            "list",
+            "next",
+            "tarinfo",
+        }
+    ),
+    unmodelled=frozenset(
+        {
+            "bz2open",
+            "chmod",
+            "chown",
+            "extract",
+            "extractall",
+            "gzopen",
+            "makedev",
+            "makedir",
+            "makefifo",
+            "makefile",
+            "makelink",
+            "makelink_with_filter",
+            "makeunknown",
+            "open",
+            "taropen",
+            "utime",
+            "xzopen",
+            "zstopen",
+        }
+    ),
+)
+_ELEMENT_TREE = _Class(
+    "ElementTree",
+    files={
+        "parse": (Effect.READ, "source", "python.xml.parse"),
+        "write": (Effect.WRITE, "file_or_filename", "python.xml.write"),
+    },
+    pure=frozenset({"find", "findall", "findtext", "getroot", "iter", "iterfind"}),
+    unmodelled=frozenset({"write_c14n"}),
+)
+# Top-level module -> the methods with a file effect of the objects that its calls make. On
+# a value that the analyser does not know, such a method is a reason when the source imports
+# the module. `from_file` is a method of `zipfile.ZipInfo`.
+_EFFECT_METHODS: dict[str, frozenset[str]] = {
+    "tarfile": _TAR_FILE.effect_methods,
+    "xml": _ELEMENT_TREE.effect_methods,
+    "zipfile": _ZIP_FILE.effect_methods | {"from_file"},
+}
+
+
+@dataclass(frozen=True)
+class _Opener:
+    """A call that opens the file of its first argument with the mode of its second.
+
+    The first argument can be an open file in place of a path. `path` is its keyword. `made`
+    is the kind of object that the call returns. `file_object` is the position of the
+    argument `fileobj`, an open file that the call then works on in place of the path.
+    """
+
+    made: _Class
+    path: str
+    rule: str
+    file_object: int | None = None
+    is_archive: bool = False
+
+
+_TAR_OPENER = _Opener(_TAR_FILE, "name", "python.tarfile.open", file_object=2, is_archive=True)
+_OPENERS: dict[str, _Opener] = {
+    "gzip.GzipFile": _Opener(_FILE, "filename", "python.gzip.open", file_object=3),
+    "gzip.open": _Opener(_FILE, "filename", "python.gzip.open"),
+    "tarfile.TarFile": _TAR_OPENER,
+    "tarfile.TarFile.open": _TAR_OPENER,
+    "tarfile.open": _TAR_OPENER,
+    "zipfile.ZipFile": _Opener(_ZIP_FILE, "file", "python.zipfile.open", is_archive=True),
+}
+# qualified name -> position and keyword of the argument, rule, for calls that read the file
+# of one argument, which can be an open file.
+_FILE_READ_CALLS: dict[str, tuple[int, str, str]] = {
+    "tarfile.is_tarfile": (0, "name", "python.tarfile.is_tarfile"),
+    "xml.etree.ElementTree.ElementTree": (1, "file", "python.xml.parse"),
+    "xml.etree.ElementTree.iterparse": (0, "source", "python.xml.parse"),
+    "xml.etree.ElementTree.parse": (0, "source", "python.xml.parse"),
+    "zipfile.is_zipfile": (0, "filename", "python.zipfile.is_zipfile"),
+}
+# Calls that make a file or a directory with a name that the source does not give.
+_TEMPORARY_CALLS = frozenset(
+    {
+        "tempfile.NamedTemporaryFile",
+        "tempfile.SpooledTemporaryFile",
+        "tempfile.TemporaryDirectory",
+        "tempfile.TemporaryFile",
+        "tempfile.mkdtemp",
+        "tempfile.mkstemp",
+    }
+)
+# qualified name -> the kind of object that the call returns.
+_MAKERS: dict[str, _Class] = {
+    **{name: opener.made for name, opener in _OPENERS.items()},
+    **dict.fromkeys(("dict", "frozenset", "list", "set", "tuple"), _CONTAINER),
+    **dict.fromkeys(
+        (
+            "io.BufferedRandom",
+            "io.BufferedReader",
+            "io.BufferedWriter",
+            "io.BytesIO",
+            "io.FileIO",
+            "io.StringIO",
+            "io.TextIOWrapper",
+            "io.open",
+            "open",
+            "tempfile.NamedTemporaryFile",
+            "tempfile.SpooledTemporaryFile",
+            "tempfile.TemporaryFile",
+            "urllib.request.urlopen",
+        ),
+        _FILE,
+    ),
+    "xml.etree.ElementTree.ElementTree": _ELEMENT_TREE,
+    "xml.etree.ElementTree.parse": _ELEMENT_TREE,
+}
+_STANDARD_STREAMS = frozenset(
+    {
+        "sys.__stderr__",
+        "sys.__stdin__",
+        "sys.__stdout__",
+        "sys.stderr",
+        "sys.stdin",
+        "sys.stdout",
+    }
+)
+# The attributes of an open file that are the open file below it.
+_INNER_FILE_ATTRIBUTES = frozenset({"buffer", "raw"})
+_CONTAINER_NODES = (
+    ast.Dict,
+    ast.DictComp,
+    ast.List,
+    ast.ListComp,
+    ast.Set,
+    ast.SetComp,
+    ast.Tuple,
+)
 
 # Modules whose functions have no file, process or network effects of their own. `json` and
 # `csv` work on file objects, so the effect is reported at the `open` call that made the object.
@@ -335,7 +576,9 @@ _PURE_MODULES = frozenset(
 # Modules with effects that this analyser models call by call.
 _MODELLED_MODULES = frozenset(
     {
+        "concurrent",
         "glob",
+        "gzip",
         "http",
         "httpx",
         "os",
@@ -344,7 +587,11 @@ _MODELLED_MODULES = frozenset(
         "runpy",
         "shutil",
         "subprocess",
+        "tarfile",
+        "tempfile",
         "urllib",
+        "xml",
+        "zipfile",
     }
 )
 
@@ -361,8 +608,23 @@ _PATH_CWD_CALLS = frozenset(f"{name}.cwd" for name in _PATH_CLASSES)
 # Calls in modelled modules that have no file, process or network effect.
 _PURE_CALLS = frozenset(
     {
+        "concurrent.futures.BrokenExecutor",
+        "concurrent.futures.CancelledError",
+        "concurrent.futures.Executor",
+        "concurrent.futures.Future",
+        "concurrent.futures.InvalidStateError",
+        "concurrent.futures.ProcessPoolExecutor",
+        "concurrent.futures.ThreadPoolExecutor",
+        "concurrent.futures.TimeoutError",
+        "concurrent.futures.as_completed",
+        "concurrent.futures.process.BrokenProcessPool",
+        "concurrent.futures.thread.BrokenThreadPool",
+        "concurrent.futures.wait",
         "glob.escape",
         "glob.has_magic",
+        "gzip.BadGzipFile",
+        "gzip.compress",
+        "gzip.decompress",
         "os.cpu_count",
         "os.fsdecode",
         "os.fsencode",
@@ -388,6 +650,52 @@ _PURE_CALLS = frozenset(
         "shutil.disk_usage",
         "shutil.get_terminal_size",
         "shutil.which",
+        "tarfile.AbsoluteLinkError",
+        "tarfile.AbsolutePathError",
+        "tarfile.CompressionError",
+        "tarfile.ExtractError",
+        "tarfile.FilterError",
+        "tarfile.HeaderError",
+        "tarfile.LinkOutsideDestinationError",
+        "tarfile.OutsideDestinationError",
+        "tarfile.ReadError",
+        "tarfile.SpecialFileError",
+        "tarfile.StreamError",
+        "tarfile.TarError",
+        "tarfile.TarInfo",
+        "tarfile.data_filter",
+        "tarfile.fully_trusted_filter",
+        "tarfile.tar_filter",
+        "tempfile.gettempdir",
+        "tempfile.gettempdirb",
+        "tempfile.gettempprefix",
+        "tempfile.gettempprefixb",
+        "tempfile.mktemp",
+        "xml.etree.ElementTree.C14NWriterTarget",
+        "xml.etree.ElementTree.Comment",
+        "xml.etree.ElementTree.Element",
+        "xml.etree.ElementTree.PI",
+        "xml.etree.ElementTree.ParseError",
+        "xml.etree.ElementTree.ProcessingInstruction",
+        "xml.etree.ElementTree.QName",
+        "xml.etree.ElementTree.SubElement",
+        "xml.etree.ElementTree.TreeBuilder",
+        "xml.etree.ElementTree.XML",
+        "xml.etree.ElementTree.XMLID",
+        "xml.etree.ElementTree.XMLParser",
+        "xml.etree.ElementTree.XMLPullParser",
+        "xml.etree.ElementTree.dump",
+        "xml.etree.ElementTree.fromstring",
+        "xml.etree.ElementTree.fromstringlist",
+        "xml.etree.ElementTree.indent",
+        "xml.etree.ElementTree.iselement",
+        "xml.etree.ElementTree.register_namespace",
+        "xml.etree.ElementTree.tostring",
+        "xml.etree.ElementTree.tostringlist",
+        "zipfile.BadZipFile",
+        "zipfile.BadZipfile",
+        "zipfile.LargeZipFile",
+        "zipfile.ZipInfo",
     }
 )
 _PURE_PREFIXES = (
@@ -442,12 +750,14 @@ _PURE_VALUES = frozenset(
         "subprocess.STDOUT",
         "subprocess.SubprocessError",
         "subprocess.TimeoutExpired",
+        "tempfile.tempdir",
         "urllib.error",
         "urllib.parse",
         "urllib.request",
     }
 )
-_OS_CONSTANT = re.compile(r"os\.[A-Z][A-Z0-9_]*")
+# A name in capital letters is a constant: `os.O_RDONLY`, `zipfile.ZIP_DEFLATED`.
+_CONSTANT = re.compile(r"(?:concurrent\.futures|gzip|os|tarfile|tempfile|zipfile)\.[A-Z][A-Z0-9_]*")
 
 # qualified name -> (effect, rule) for calls whose first argument is the path.
 _ONE_PATH_CALLS: dict[str, tuple[Effect, str]] = {
@@ -630,12 +940,15 @@ class _Bindings:
     """What the names of the source are bound to.
 
     `constants` holds a name only when the whole source binds it once, with a plain assignment.
-    `imports` holds a name only when every binding of it is the same import. Any other name
-    has a value this analyser does not follow.
+    `imports` holds a name only when every binding of it is the same import. `makers` holds a
+    name only when every binding of it is a plain assignment or the `as` name of a `with`
+    statement: it gives the expressions, of which the analyser reads the kind of object
+    that each one makes. Any other name has a value this analyser does not follow.
     """
 
     constants: dict[str, ast.expr]
     imports: dict[str, str]
+    makers: dict[str, tuple[ast.expr, ...]]
     bound: frozenset[str]
     opaque: list[str]
     # The top-level names of the modules that the source imports without a reason.
@@ -644,14 +957,15 @@ class _Bindings:
 
 def _collect_bindings(tree: ast.Module) -> _Bindings:
     assigned: dict[str, list[ast.expr]] = {}
+    entered: dict[str, list[ast.expr]] = {}
     imported: dict[str, set[str]] = {}
     other: set[str] = set()
     opaque: list[str] = []
     modules: dict[str, None] = {}
     plain_targets: set[int] = set()
 
-    # `ast.walk` yields a parent before its children, so the target of a plain assignment is
-    # registered before the walk reaches the `Name` node itself.
+    # `ast.walk` yields a parent before its children, so the target of a plain assignment or
+    # of a `with` statement is registered before the walk reaches the `Name` node itself.
     for node in ast.walk(tree):
         if isinstance(node, ast.Assign):
             for target in node.targets:
@@ -662,6 +976,11 @@ def _collect_bindings(tree: ast.Module) -> _Bindings:
             if isinstance(node.target, ast.Name) and node.value is not None:
                 assigned.setdefault(node.target.id, []).append(node.value)
                 plain_targets.add(id(node.target))
+        elif isinstance(node, ast.With):
+            for item in node.items:
+                if isinstance(item.optional_vars, ast.Name):
+                    entered.setdefault(item.optional_vars.id, []).append(item.context_expr)
+                    plain_targets.add(id(item.optional_vars))
         elif isinstance(node, ast.Name):
             if isinstance(node.ctx, ast.Store | ast.Del) and id(node) not in plain_targets:
                 other.add(node.id)
@@ -698,17 +1017,23 @@ def _collect_bindings(tree: ast.Module) -> _Bindings:
     constants = {
         name: values[0]
         for name, values in assigned.items()
-        if len(values) == 1 and name not in other and name not in imported
+        if len(values) == 1 and name not in other and name not in imported and name not in entered
     }
     imports = {
         name: next(iter(targets))
         for name, targets in imported.items()
-        if len(targets) == 1 and name not in other and name not in assigned
+        if len(targets) == 1 and name not in other and name not in assigned and name not in entered
+    }
+    makers = {
+        name: (*assigned.get(name, ()), *entered.get(name, ()))
+        for name in assigned.keys() | entered.keys()
+        if name not in other and name not in imported
     }
     return _Bindings(
         constants=constants,
         imports=imports,
-        bound=frozenset(assigned) | frozenset(imported) | frozenset(other),
+        makers=makers,
+        bound=frozenset(assigned) | frozenset(entered) | frozenset(imported) | frozenset(other),
         opaque=opaque,
         modules=tuple(modules),
     )
@@ -728,6 +1053,15 @@ def _mode_effects(mode: str) -> tuple[bool, bool]:
     updates = "+" in mode
     reads = "r" in mode or not creates or ("a" in mode and updates)
     return reads, creates or updates
+
+
+def _archive_mode_effects(mode: str) -> tuple[bool, bool]:
+    """Return (reads, writes) for the mode of an archive, such as `r`, `w:gz` or `a`.
+
+    The mode `a` keeps the members of the archive, so it reads them.
+    """
+    letter = mode[:1]
+    return letter not in ("w", "x"), letter in ("w", "x", "a")
 
 
 def _has_dynamic_arguments(call: ast.Call) -> bool:
@@ -802,6 +1136,13 @@ class _Analyser:
         self._reads: dict[str, set[int]] = {}
         # id of every node that is the command of a process call.
         self._process_commands: set[int] = set()
+        # The methods that have a file effect when the receiver is not a known value.
+        self._file_methods = _FILE_METHOD_NAMES.union(
+            *(_EFFECT_METHODS.get(module, ()) for module in self._bindings.modules)
+        )
+        # The kind of object that a name holds, for each name that was asked for. None while
+        # the answer is not known, also inside the search for it.
+        self._objects: dict[str, _Object | None] = {}
 
     def run(self) -> None:
         nodes = list(ast.walk(self._tree))
@@ -864,12 +1205,17 @@ class _Analyser:
             if qualified is not None:
                 if self._has_effect(qualified):
                     self._add_opaque(f"python:indirect-call:{qualified}")
-            elif (
-                isinstance(node, ast.Attribute)
-                and node.attr in _FILE_METHOD_NAMES
-                and not isinstance(self._evaluate(node.value), _Text)
-            ):
+            elif isinstance(node, ast.Attribute) and self._can_be_effect_method(node):
                 self._add_opaque(f"python:indirect-call:.{node.attr}")
+
+    def _can_be_effect_method(self, node: ast.Attribute) -> bool:
+        """True when the attribute can be a method with a file effect of its object."""
+        receiver = self._evaluate(node.value)
+        if isinstance(receiver, _Text):
+            return False
+        if isinstance(receiver, _Object):
+            return node.attr in receiver.made.effect_methods
+        return node.attr in self._file_methods
 
     def _has_effect(self, qualified: str) -> bool:
         """True when calling this name can have an effect, modelled or not."""
@@ -888,7 +1234,7 @@ class _Analyser:
         return not (
             self._is_pure(qualified)
             or qualified in _PURE_VALUES
-            or _OS_CONSTANT.fullmatch(qualified) is not None
+            or _CONSTANT.fullmatch(qualified) is not None
         )
 
     def result(self) -> PythonAnalysis:
@@ -934,11 +1280,18 @@ class _Analyser:
             return None
         if isinstance(node, ast.Constant):
             return _Text(node.value) if isinstance(node.value, str) else None
+        if isinstance(node, _CONTAINER_NODES):
+            return _Object(_CONTAINER)
+        is_name = isinstance(node, ast.Name | ast.Attribute)
+        if is_name and self._qualified_name(node, depth + 1) in _STANDARD_STREAMS:
+            return _Object(_FILE)
         if isinstance(node, ast.Name):
             if node.id == _FILE_NAME and node.id not in self._bindings.bound:
                 return None if self._file is None else _Text(self._file)
             bound = self._bindings.constants.get(node.id)
-            return None if bound is None else self._evaluate(bound, depth + 1)
+            if bound is not None:
+                return self._evaluate(bound, depth + 1)
+            return self._object_of(node.id, depth)
         if isinstance(node, ast.Subscript):
             return self._evaluate_argument(node, depth)
         if isinstance(node, ast.JoinedStr):
@@ -950,6 +1303,19 @@ class _Analyser:
         if isinstance(node, ast.Attribute):
             return self._evaluate_attribute(node, depth)
         return None
+
+    def _object_of(self, name: str, depth: int) -> _Object | None:
+        """Return the kind of object that a name holds, when every binding gives that kind."""
+        if name not in self._objects:
+            # A binding that reads the name itself finds no answer.
+            self._objects[name] = None
+            makers = self._bindings.makers.get(name, ())
+            made = {self._evaluate(maker, depth + 1) for maker in makers}
+            if len(made) == 1:
+                (value,) = made
+                if isinstance(value, _Object):
+                    self._objects[name] = value
+        return self._objects[name]
 
     def _evaluate_argument(self, node: ast.Subscript, depth: int) -> _Value:
         """Return the value of `sys.argv[N]` when the caller gave that word."""
@@ -1021,6 +1387,9 @@ class _Analyser:
 
     def _evaluate_attribute(self, node: ast.Attribute, depth: int) -> _Value:
         receiver = self._evaluate(node.value, depth + 1)
+        if isinstance(receiver, _Object):
+            is_inner_file = receiver.made is _FILE and node.attr in _INNER_FILE_ATTRIBUTES
+            return receiver if is_inner_file else None
         if not isinstance(receiver, _PathObject):
             return None
         if node.attr == "parent":
@@ -1036,9 +1405,11 @@ class _Analyser:
         return None
 
     def _evaluate_call(self, call: ast.Call, depth: int) -> _Value:
+        qualified = self._qualified_name(call.func)
+        if qualified in _MAKERS:
+            return _Object(_MAKERS[qualified])
         if _has_dynamic_arguments(call):
             return None
-        qualified = self._qualified_name(call.func)
         if qualified is not None:
             return self._evaluate_function(qualified, call, depth)
         if isinstance(call.func, ast.Attribute):
@@ -1083,7 +1454,14 @@ class _Analyser:
         receiver = self._evaluate(function.value, depth + 1)
         if isinstance(receiver, _Text):
             return self._evaluate_text_method(receiver.value, function.attr, call, depth)
-        if not isinstance(receiver, _PathObject) or call.keywords:
+        if isinstance(receiver, _Object):
+            made = receiver.made.makes.get(function.attr)
+            return None if made is None else _Object(made)
+        if not isinstance(receiver, _PathObject):
+            return None
+        if function.attr == "open":
+            return _Object(_FILE)
+        if call.keywords:
             return None
         texts: list[str] = []
         for argument in call.args:
@@ -1147,6 +1525,16 @@ class _Analyser:
             self._add_opaque(OPAQUE_DYNAMIC_PATH)
         return text
 
+    def _can_be_path(self, node: ast.expr | None) -> bool:
+        """True when an argument that takes a path or an open file can hold a path.
+
+        It cannot when it is missing or None, or when it is a known object: the effect of an
+        open file is at the call that opened it.
+        """
+        if node is None or _is_none(node):
+            return False
+        return not isinstance(self._evaluate(node), _Object)
+
     def _add_host(self, node: ast.expr | None) -> None:
         if node is None:
             return
@@ -1177,6 +1565,13 @@ class _Analyser:
             self._add_opaque(OPAQUE_REFLECTION)
         elif qualified in _OPEN_CALLS:
             self._builtin_open(call)
+        elif qualified in _OPENERS:
+            self._opener(_OPENERS[qualified], call)
+        elif qualified in _FILE_READ_CALLS:
+            index, name, rule = _FILE_READ_CALLS[qualified]
+            self._file_call(call, index, name, Effect.READ, rule)
+        elif qualified in _TEMPORARY_CALLS:
+            self._add_opaque(OPAQUE_DYNAMIC_PATH)
         elif qualified in _CHANGE_DIRECTORY_CALLS:
             self._changes_directory = True
         elif qualified == "runpy.run_path":
@@ -1236,10 +1631,47 @@ class _Analyser:
             return
         self._open(call, self._path(target), mode_index=1, rule="python.open")
 
-    def _open(self, call: ast.Call, path: str | None, *, mode_index: int, rule: str) -> None:
+    def _opener(self, opener: _Opener, call: ast.Call) -> None:
+        if _has_dynamic_arguments(call):
+            self._add_opaque(OPAQUE_DYNAMIC_PATH)
+            return
+        if opener.file_object is not None:
+            given = _argument(call, opener.file_object, "fileobj")
+            if given is not None and isinstance(self._evaluate(given), _Object):
+                return
+        target = _argument(call, 0, opener.path)
+        if self._can_be_path(target):
+            self._open(
+                call,
+                self._path(target),
+                mode_index=1,
+                rule=opener.rule,
+                effects_of=_archive_mode_effects if opener.is_archive else _mode_effects,
+            )
+
+    def _file_call(self, call: ast.Call, index: int, name: str, effect: Effect, rule: str) -> None:
+        """Record the effect of a call on the file of one argument, which can be an open file."""
+        if _has_dynamic_arguments(call):
+            self._add_opaque(OPAQUE_DYNAMIC_PATH)
+            return
+        target = _argument(call, index, name)
+        if self._can_be_path(target):
+            path = self._path(target)
+            if path is not None:
+                self._add_effect(path, effect, rule)
+
+    def _open(
+        self,
+        call: ast.Call,
+        path: str | None,
+        *,
+        mode_index: int,
+        rule: str,
+        effects_of: Callable[[str], tuple[bool, bool]] = _mode_effects,
+    ) -> None:
         """Record the effect of opening `path` with the mode argument of `call`."""
         mode_node = _argument(call, mode_index, "mode")
-        if mode_node is None:
+        if mode_node is None or _is_none(mode_node):
             mode = "r"
         elif isinstance(mode_node, ast.Constant) and isinstance(mode_node.value, str):
             mode = mode_node.value
@@ -1248,7 +1680,7 @@ class _Analyser:
             return
         if path is None:
             return
-        reads, writes = _mode_effects(mode)
+        reads, writes = effects_of(mode)
         if reads:
             self._add_effect(path, Effect.READ, f"{rule}.read")
         if writes:
@@ -1406,13 +1838,24 @@ class _Analyser:
         receiver = self._evaluate(function.value)
         if isinstance(receiver, _PathObject):
             self._path_method(receiver.value, method, call)
+        elif isinstance(receiver, _Object):
+            self._object_method(receiver.made, method, call)
         elif receiver is None and self._is_file_method(method, call):
             self._add_opaque(OPAQUE_DYNAMIC_PATH)
 
     def _is_file_method(self, method: str, call: ast.Call) -> bool:
         if method == "replace":
             return len(call.args) == 1 and not call.keywords
-        return method in _FILE_METHOD_NAMES
+        return method in self._file_methods
+
+    def _object_method(self, made: _Class, method: str, call: ast.Call) -> None:
+        if made.is_inert or method in made.pure or method in made.makes:
+            return
+        if method in made.files:
+            effect, name, rule = made.files[method]
+            self._file_call(call, 0, name, effect, rule)
+        else:
+            self._add_opaque(f"python:unmodelled-call:{made.name}.{method}")
 
     def _path_method(self, path: str, method: str, call: ast.Call) -> None:
         if method in _PATH_METHODS:
