@@ -78,6 +78,11 @@ fieldkit check-snapshots --store data/swarmform        # traces against the snap
 fieldkit check-extraction --store data/swarmform       # static analysis against the traces
 ```
 
+With a Hugging Face token on the machine (`HF_TOKEN`, or `huggingface-cli login`), the
+service allows 20,000 requests in 5 minutes instead of 3,000, and the pull sends it. All
+64 runs are about 200 GB of traces; `--workers 48 --drop-downloads` pulls them in a few
+hours and keeps only the store, about 1 MB a run.
+
 ## Your own logs
 
 Three adapters read the logs of common harnesses with no code of your own:
