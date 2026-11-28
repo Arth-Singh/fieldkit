@@ -339,6 +339,30 @@ def test_a_delete_in_the_event_that_makes_a_directory_of_the_name_ends_the_versi
     assert (found.transfers, found.directory_writes) == ((), 1)
 
 
+def test_a_directory_write_in_an_event_without_time_puts_the_run_on_the_log_order(
+    tmp_path: Path,
+) -> None:
+    # On the clock of the times, the write of event 2 overlaps the read; on the log order,
+    # it is the settled source.
+    timed = make_run(
+        "r",
+        [
+            ("a", [write("/n/x")]),
+            ("c", [write("/n/x")]),
+            ("b", [read("/n/x")]),
+            ("a", [make_directory("/n/d")]),
+        ],
+        [(0, 1), (4, 6), (5, 9), (10, 11)],
+    )
+    untimed = timed.events[3].model_copy(update={"ts": None})
+    store = Store(tmp_path)
+    store.write_run(
+        RunBundle.model_validate({**dict(timed), "events": (*timed.events[:3], untimed)})
+    )
+    found = scan_transfers(store)
+    assert (sources(found), found.directory_writes) == ([("2", "3", False)], 1)
+
+
 def test_the_directory_flag_counts_on_a_write_only(tmp_path: Path) -> None:
     flagged_read = Fp(Effect.READ, "/n/x", makes_directory=True)
     flagged_delete = Fp(Effect.DELETE, "/n/y", makes_directory=True)
