@@ -2536,6 +2536,43 @@ PYTHON_NAME_CASES: list[Row] = [
     ),
     ("store-of-the-class-of-a-value", "thing.__class__ = other", "", ["python:reflection"]),
     (
+        "make-an-open-file-again",
+        "f = open('/a', 'rb', buffering=0)\nf.__init__('/b', 'w')",
+        "R /a",
+        ["python:reflection"],
+    ),
+    (
+        "make-a-value-again-under-a-name",
+        "def again(f):\n    make = f.__init__\n    make('/b', 'w')",
+        "",
+        ["python:reflection"],
+    ),
+    (
+        "make-a-value-again-through-a-class-of-a-module",
+        "import io\nio.FileIO.__init__(io.FileIO('/a'), '/b', 'w')",
+        "R /a",
+        ["python:reflection"],
+    ),
+    (
+        "make-the-result-of-a-call-again",
+        "def again(make):\n    make().__init__('/b', 'w')",
+        "",
+        ["python:reflection"],
+    ),
+    (
+        "make-again-through-super",
+        "class K(Base):\n    def __init__(self, name):\n        super().__init__(name)\n"
+        "        super(K, self).__init__(name)",
+        "",
+        [],
+    ),
+    (
+        "make-again-through-a-name-of-the-source-for-super",
+        "super = make\nclass K:\n    def __init__(self):\n        super().__init__('/b', 'w')",
+        "",
+        ["python:reflection"],
+    ),
+    (
         "class-function-under-another-name",
         "kind = type\nkind(f)('/b', 'w')",
         "",

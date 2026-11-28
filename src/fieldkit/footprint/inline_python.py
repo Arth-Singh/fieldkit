@@ -47,6 +47,9 @@ Soundness rests on these rules:
    In any other comparison, code of the source can stand behind the other operand and get
    the class. A list or a set that a name holds can get other items before the comparison,
    so only a tuple counts.
+   `__init__` makes a value again: `f.__init__('/b', 'w')` opens `/b` when `f` is a raw
+   open file. So the attribute `__init__` is reported, unless its object is a call of
+   `super`, which leads to a class that the source names.
    Python also gives the class of a value to `__subclasshook__` and `__subclasscheck__`, in
    a class test. A source that holds one of these names is reported: as a name, an
    attribute, a keyword, a text constant, or the name that a definition, an import, an
@@ -994,6 +997,10 @@ _COPY_ATTRIBUTE_NAMES = ("assigned", "updated")
 # The call and the attribute that give the class of a value.
 _CLASS_CALL = "type"
 _CLASS_ATTRIBUTE = "__class__"
+# The method that makes a value again, and the call whose result leads to a class of the
+# source.
+_MAKE_AGAIN_ATTRIBUTE = "__init__"
+_SUPER_CALL = "super"
 _DISPLAYS = ast.Tuple | ast.List | ast.Set
 # The tests that give their first argument to the methods of the class in the second one.
 _CLASS_TESTS = frozenset({"isinstance", "issubclass"})
@@ -1615,6 +1622,8 @@ class _Analyser:
                 continue
             if node.attr in _REFLECTION_ATTRIBUTES:
                 self._add_opaque(OPAQUE_REFLECTION)
+            if node.attr == _MAKE_AGAIN_ATTRIBUTE and not self._is_super_call(node.value):
+                self._add_opaque(OPAQUE_REFLECTION)
             if not isinstance(node.ctx, ast.Load) and self._changes_module(
                 node, stored_values.get(id(node))
             ):
@@ -1629,6 +1638,10 @@ class _Analyser:
         if isinstance(node, ast.Name) and node.id == _CLASS_CALL:
             return True
         return self._qualified_name(node) in (_CLASS_CALL, f"builtins.{_CLASS_CALL}")
+
+    def _is_super_call(self, node: ast.expr) -> bool:
+        """True for a call of `super`, with or without arguments."""
+        return isinstance(node, ast.Call) and self._qualified_name(node.func) == _SUPER_CALL
 
     def _gives_class(self, node: ast.AST, no_use: set[int]) -> bool:
         """True for an expression that gives the class of a value, or the way to it."""
