@@ -38,7 +38,7 @@ from fieldkit.enrich import NO_PROFILES, infer_shell_footprints
 from fieldkit.model import Origin
 from fieldkit.profiles import load_profiles
 from fieldkit.rules import evaluate, load_rules
-from fieldkit.sources import swarmharm_bucket
+from fieldkit.sources import swarmform_bucket, swarmharm_bucket
 from fieldkit.sources.hf_bucket import HfBucket
 from fieldkit.sources.hf_dataset import HfDataset, default_token, fetch_company_run
 from fieldkit.store import Store
@@ -643,6 +643,59 @@ def swarmharm_pull(
         for failure in failures:
             typer.echo(f"  {failure}", err=True)
         raise typer.Exit(code=1)
+
+
+@app.command("swarmform-pull")
+def swarmform_pull(
+    store: StoreOption,
+    cache: Annotated[Path, typer.Option("--cache", help="Directory for downloaded files.")],
+    model: Annotated[
+        list[str] | None, typer.Option("--model", help="Model batch to include; repeatable.")
+    ] = None,
+    population: Annotated[
+        list[int] | None, typer.Option("--population", help="Swarm size to include; repeatable.")
+    ] = None,
+    task: Annotated[
+        list[str] | None, typer.Option("--task", help="Task to include; repeatable.")
+    ] = None,
+    channel: Annotated[
+        list[str] | None,
+        typer.Option("--channel", help="Channel between the agents to include; repeatable."),
+    ] = None,
+    limit: Annotated[int | None, typer.Option("--limit", help="Stop after this many runs.")] = None,
+    workers: Annotated[int, typer.Option("--workers", min=1, help="Parallel downloads.")] = 8,
+    profiles: ProfilesOption = None,
+) -> None:
+    """Download complete SwarmForm runs from their bucket and write them to the store.
+
+    A run brings its records, the logs of its agents and their system call traces, about
+    1,100 to 3,500 files for four agents. The service limits the rate of requests, and the
+    download waits for it.
+    """
+    adapter = adapters.get("swarmform")
+    declared = load_profiles(profiles) if profiles else NO_PROFILES
+    target = Store(store)
+    with HfBucket(swarmform_bucket.BUCKET, cache) as bucket:
+        selected = [
+            run
+            for run in swarmform_bucket.list_runs(bucket)
+            if run.complete
+            and (not model or run.model in model)
+            and (not population or run.population in population)
+            and (not task or run.task in task)
+            and (not channel or run.channel in channel)
+        ][:limit]
+        for number, run in enumerate(selected, 1):
+            location = swarmform_bucket.fetch_run(bucket, run, workers=workers)
+            bundle = infer_shell_footprints(
+                adapter.load(location, run_id=run.path, source_uri=bucket.uri(run.path)),
+                declared,
+            )
+            target.write_run(bundle)
+            typer.echo(
+                f"[{number}/{len(selected)}] {run.path}: {len(bundle.events)} events,"
+                f" {len(bundle.footprints)} footprints"
+            )
 
 
 @app.command("company-pull")
