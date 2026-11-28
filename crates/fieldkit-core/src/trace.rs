@@ -42,6 +42,11 @@
 //! A write event is an event with a change that the scan follows: an applied write, of the
 //! chosen origins, to a path that is not a pattern.
 //!
+//! A trace can also start from files. A seed file stands for its write events: every write
+//! of the file that the scan follows is a seed event, whoever wrote it. Rule 1 then holds
+//! for each of these events, so the other files that such an event writes carry the seed
+//! as well.
+//!
 //! "The only version that `r` can have seen" asks more than a transfer that is not
 //! `concurrent`. That flag marks the settled source, the last change that ended before the
 //! read began. The read can still have seen another version: a write of another actor or

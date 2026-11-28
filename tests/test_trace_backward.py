@@ -373,6 +373,74 @@ def test_the_steps_at_the_moment_count_and_not_the_place_in_the_scan_result(
     assert versions(found) == [("1", G, False), ("3", H, False), ("4", F, False)]
 
 
+def test_the_steps_at_the_moment_count_and_not_the_steps_in_all(tmp_path: Path) -> None:
+    # Two chains let a hold the content until second 5. The chain through b and c has three
+    # steps, and each of them sets an earlier limit: second 10, 7, 5. The chain through d
+    # has two steps: d must hold the content by second 5, and a must hold it by the same
+    # second, so a is one step behind at that moment. The first chain is the witness.
+    x1, x2, x3, y1, y2 = "/n/x1", "/n/x2", "/n/x3", "/n/y1", "/n/y2"
+
+    def at(start: float, end: float) -> tuple[int, float]:
+        return (int((start + end) * 500_000), (end - start) / 2)
+
+    steps = [
+        TimedStep("a", [Fp(Effect.WRITE, x1), Fp(Effect.WRITE, y1)], at(4, 5)),
+        TimedStep("b", [Fp(Effect.READ, x1)], at(5.5, 6)),
+        TimedStep("b", [Fp(Effect.WRITE, x2)], at(6, 7)),
+        TimedStep("c", [Fp(Effect.READ, x2)], at(8, 9)),
+        TimedStep("c", [Fp(Effect.WRITE, x3)], at(9, 10)),
+        TimedStep("d", [Fp(Effect.READ, y1)], at(4, 6)),
+        TimedStep("d", [Fp(Effect.WRITE, y2)], at(4, 5)),
+        TimedStep("e", [Fp(Effect.READ, x3), Fp(Effect.READ, y2)], at(13, 14)),
+        TimedStep("e", [], at(19, 20)),
+    ]
+    store = Store(tmp_path)
+    store.write_run(bundle_of("r", steps))
+    found = trace_backward(store, run_id="r", event_id="e9")
+    assert moments(found) == {
+        "c": (10.0, 9.0),
+        "b": (7.0, None),
+        "a": (5.0, None),
+        "d": (5.0, 4.0),
+    }
+    assert chains(found)["a"] == [("e1", x1, "e2"), ("e3", x2, "e4"), ("e5", x3, "e8")]
+    assert chains(found)["d"] == [("e7", y2, "e8")]
+
+
+@pytest.mark.parametrize(("middle", "fourth"), [("b", "c"), ("c", "b")])
+def test_an_actor_has_the_deadline_of_its_best_way_and_hands_that_one_back(
+    tmp_path: Path, middle: str, fourth: str
+) -> None:
+    # The middle actor has two ways into the event of e: its old file x, which e read
+    # itself, and its later file z, which went through the fourth actor. The second way
+    # gives it the later deadline, and only with that deadline does its read of w from a
+    # count. A search that takes the actors in the order of their names, in either
+    # direction, settles the middle actor with its first way in one of the two cases.
+    w, x, y, z = "/n/w", "/n/x", "/n/y", "/n/z"
+
+    def at(start: float, end: float) -> tuple[int, float]:
+        return (int((start + end) * 500_000), (end - start) / 2)
+
+    steps = [
+        TimedStep(middle, [Fp(Effect.WRITE, x)], at(0, 1)),
+        TimedStep("a", [Fp(Effect.WRITE, w)], at(5, 6)),
+        TimedStep(middle, [Fp(Effect.READ, w)], at(6.25, 6.5)),
+        TimedStep(middle, [Fp(Effect.WRITE, z)], at(7, 8)),
+        TimedStep(fourth, [Fp(Effect.READ, z)], at(8.25, 8.5)),
+        TimedStep(fourth, [Fp(Effect.WRITE, y)], at(9, 10)),
+        TimedStep("e", [Fp(Effect.READ, x), Fp(Effect.READ, y)], at(11, 12)),
+        TimedStep("e", [], at(19, 20)),
+    ]
+    store = Store(tmp_path)
+    store.write_run(bundle_of("r", steps))
+    found = trace_backward(store, run_id="r", event_id="e8")
+    assert moments(found) == {fourth: (10.0, 9.0), middle: (8.0, 7.0), "a": (6.0, 5.0)}
+    way = [("e2", w, "e3"), ("e4", z, "e5"), ("e6", y, "e7")]
+    assert chains(found) == {fourth: way[2:], middle: way[1:], "a": way}
+    assert chain(found.actors[2].certain) == way
+    assert versions(found) == [("e1", x, True), ("e2", w, True), ("e4", z, True), ("e6", y, True)]
+
+
 def test_actors_that_explain_each_other_get_a_chain_that_ends_at_the_event(
     tmp_path: Path,
 ) -> None:

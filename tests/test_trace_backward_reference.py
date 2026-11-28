@@ -6,9 +6,12 @@ from pathlib import Path
 
 import reference_backward
 from hypothesis import given, settings
+from hypothesis import strategies as st
 from reference_flow import FollowedRun, Link, Span, follow_run
-from test_flow_reference import bundle_of
-from test_trace_reference import Case, cases
+from test_flow import Fp
+from test_flow_reference import Step, bundle_of
+from test_trace_reference import MICROSECONDS, RELAY_ACTORS, RELAY_FILES, Case, footprints_on
+from test_trace_reference import cases as forward_cases
 
 from fieldkit.crossrun.trace import (
     BackwardTrace,
@@ -18,7 +21,92 @@ from fieldkit.crossrun.trace import (
     trace_backward_each,
     trace_forward,
 )
+from fieldkit.model import Effect, Origin
 from fieldkit.store import Store
+
+
+@st.composite
+def braids(draw: st.DrawFn) -> list[Step]:
+    """A run in which the content has many ways and the log settles most orders.
+
+    A few actors read and write a few files, step after step, at instants of their own or
+    in short spans. An actor then has several transfers out, with different deadlines, and
+    its best way into a later event is often not the direct one. A search that does not
+    take the actors by their deadlines gives such an actor the wrong one.
+    """
+    actors = RELAY_ACTORS[: draw(st.integers(3, 6))]
+    footprint = footprints_on(
+        [Effect.READ, Effect.READ, Effect.WRITE, Effect.WRITE, Effect.DELETE], RELAY_FILES
+    )
+    steps = []
+    moment = 0
+    for _ in range(draw(st.integers(6, 18))):
+        moment += draw(st.integers(1, 3))
+        steps.append(
+            Step(
+                draw(st.sampled_from(actors)),
+                draw(st.lists(footprint, min_size=1, max_size=2)),
+                (moment * MICROSECONDS // 2, draw(st.sampled_from([0.0, 0.0, 0.0, 0.5, 1.5]))),
+            )
+        )
+    return steps
+
+
+@st.composite
+def detours(draw: st.DrawFn) -> list[Step]:
+    """A run in which an actor has two ways into the last event, and the better one is not
+    the direct one.
+
+    The middle actor wrote a file early, and the target read that file itself. Later the
+    middle actor read a file of an upstream actor and wrote a second file. A fourth actor
+    read the second file and passed it on to the target. Only this second way lets the
+    upstream actor feed the target. So a search must give the middle actor the deadline of
+    the second way before it goes on from the middle actor, whatever the names of the four
+    actors are. Other events come in between, and some spans touch or overlap.
+    """
+    target, middle, upstream, fourth = draw(st.permutations(RELAY_ACTORS))[:4]
+    early, passed, late, onward = draw(st.permutations(RELAY_FILES))
+    events: list[tuple[str, list[Fp]]] = [
+        (middle, [Fp(Effect.WRITE, early)]),
+        (upstream, [Fp(Effect.WRITE, passed)]),
+        (middle, [Fp(Effect.READ, passed)]),
+        (middle, [Fp(Effect.WRITE, late)]),
+        (fourth, [Fp(Effect.READ, late)]),
+        (fourth, [Fp(Effect.WRITE, onward)]),
+        (target, [Fp(Effect.READ, early), Fp(Effect.READ, onward)]),
+        (target, []),
+    ]
+    other = st.tuples(
+        st.sampled_from(RELAY_ACTORS),
+        st.lists(
+            footprints_on([Effect.READ, Effect.READ, Effect.WRITE, Effect.DELETE], RELAY_FILES),
+            min_size=1,
+            max_size=2,
+        ),
+    )
+    for extra in draw(st.lists(other, max_size=3)):
+        events.insert(draw(st.integers(0, len(events))), extra)
+    errors = draw(st.sampled_from([[0.0], [0.0], [0.0, 0.0, 0.0, 0.5, 1.5]]))
+    steps = []
+    moment = 0
+    for actor, footprints in events:
+        moment += draw(st.integers(1, 2))
+        steps.append(
+            Step(actor, footprints, (moment * MICROSECONDS // 2, draw(st.sampled_from(errors))))
+        )
+    return steps
+
+
+@st.composite
+def cases(draw: st.DrawFn) -> Case:
+    """A case of the tests of the trace forward, or a braid or a detour with footprints in
+    any order."""
+    kind = draw(st.sampled_from(["forward", "braid", "detour"]))
+    if kind == "forward":
+        return draw(forward_cases())
+    steps = draw(braids() if kind == "braid" else detours())
+    count = sum(len(step.footprints) for step in steps)
+    return Case(steps, draw(st.permutations(range(count))), [], tuple(Origin), tuple(Origin))
 
 
 def event_ids_of(case: Case) -> list[str]:
