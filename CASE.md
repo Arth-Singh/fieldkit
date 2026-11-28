@@ -616,6 +616,18 @@ replay result (4, 8, 16 and 32 agents).
   source is a read of the write event itself, which the order inside an event does not
   settle.
 
+  The trace backward (`fieldkit trace --run R --to EVENT`) answers the question an
+  incident starts with: which earlier writes can this action have its content from. It
+  gives the source actors, each with the moment up to which its writes count and with a
+  chain of transfers, and the file versions on a chain into the event. For the same 87
+  write events the closure names 157 pairs of write event and earlier source event (7
+  through two reads). With observed reads the trace backward gives all 157 as origins,
+  151 as certain; it gives 8 more as possible only and none as certain against the exact
+  order. With static reads it gives all 157 too (150 certain) and 22 more, 3 of them
+  certain through reads that the evidence does not list. The two directions are tested
+  against each other: for 232,569 pairs of write event and event on the public runs, the
+  trace forward from the write and the trace backward from the event agree in every pair.
+
   What the rows show, and what they do not:
   - *The two levels bracket the truth.* With observed reads the trace loses nothing that
     the exact order settles, and claims nothing as certain that it contradicts. 94 pairs
@@ -836,6 +848,20 @@ Limits of this result, in order of weight:
   compare traces with the closure of the recorded reads: 1,384 of 1,384 pairs reached,
   none certain against the exact order. The scan takes a write at the instant a read
   ends as a possible source.
+- 2026-11-28: the trace backward from an event (`trace_backward`, `fieldkit trace --to
+  EVENT`), seeds by file (`--from-file`), and the backward part of check V8 (157 of 157
+  pairs found, none certain against the exact order). Three corrections came with it.
+  (1) `sources_of` called a read a possible source of an event also when the write it
+  read began after the event ended; the rule is now the one of the trace. No source of
+  the public store changes; on a sample of the company store 0.7% of the possible
+  sources go. (2) The random runs of the trace tests on `main` were built so that most
+  events never touched a common file, so "12,000 random runs equal the reference" said
+  less than it read. The generator is repaired and the comparisons were repeated
+  (24,000 cases, forward and backward, no difference). The written cases, the public
+  runs and check V8 were not affected. (3) My first version of the backward check
+  reported 3 pairs as not found. The trace was right: an earlier write of a source actor
+  is an origin also when nobody read that file, because the actor wrote something else
+  later. The check now reads both forms, and a test holds the case.
 - 2026-11-28: two defects of the Python analysis fixed, both found by the agent that
   built the models. (1) The cost of following constant values doubled with each line:
   30 lines that each double a text took about 20 minutes, so one command of an agent

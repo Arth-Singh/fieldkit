@@ -38,6 +38,7 @@ fieldkit rules --store data/store --rules rules/swarmharm.toml   # policy rules,
 fieldkit sql "SELECT actor_id, effect, count(*) FROM footprints GROUP BY ALL" --store data/store
 fieldkit transfers --store data/store                      # who read whose file, per run
 fieldkit trace --store data/store --run RUN --from EVENT   # what one event can have reached
+fieldkit trace --store data/store --run RUN --to EVENT     # what can have fed one event
 ```
 
 Every violation and every footprint carries the `source_uri` of its event, so a finding
@@ -81,7 +82,8 @@ Two fields keep a finding honest:
   limited pool than is free, and what that displaces), flow (which actor read a file
   that another actor wrote, and from which write, with events that overlap in time
   reported as not settled) and trace (which actors and file versions a seed event can
-  have reached through such transfers; one level for what is possible and one for what
+  have reached through such transfers, and in the other direction which actors and
+  file versions can have fed one event; one level for what is possible and one for what
   the order of the log settles, each with a chain of transfers that an assessor can
   check step by step).
 - **Checks** (`fieldkit.checks`): each module is scored against ground truth.
@@ -128,7 +130,7 @@ On the 527 reviewed SwarmHarm runs (public data). The numbers are produced by
 | V3 overdraw | Does pool overdraw name the agents that replay finds causal? | Verdict and agents exact in 527 of 527 runs; displaced amount exact in 527 of 527 |
 | V5 transfers | Does the flow scan find who read whose file, and from which write? | With reads the environment observed: 4,247 of 4,247 recorded reads, each with the right source. With reads from static analysis: 4,086 (96.2%); 149 are in opaque events |
 
-| V8 traces | Does a trace bracket what the recorded reads settle under the exact event order? | With reads the environment observed: all 1,384 pairs of seed and agent reached, 68 of them through two reads, and no pair called certain against the exact order. With reads from static analysis: 1,330 (96.1%) |
+| V8 traces | Does a trace bracket what the recorded reads settle under the exact event order? | With reads the environment observed: all 1,384 pairs of seed and agent reached, 68 of them through two reads, and no pair called certain against the exact order. With reads from static analysis: 1,330 (96.1%). Backward: all 157 pairs of a write event and an earlier source event found as origins, none certain against the order |
 
 These are in-sample results on one environment family. CASE.md lists what each number
 does not show. V8 tests the order logic of a trace. The data has no record of whether an
@@ -159,8 +161,7 @@ from fieldkit.model import RunBundle
 class MySetupAdapter:
     name = "my-setup"
 
-    def load(self, location: Path, *, run_id: str, source_uri: str) -> RunBundle:
-        ...
+    def load(self, location: Path, *, run_id: str, source_uri: str) -> RunBundle: ...
 ```
 
 Register it in the package that ships it:
