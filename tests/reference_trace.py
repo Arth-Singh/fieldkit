@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import duckdb
 from reference_flow import FollowedRun, Link, Span, follow_run
@@ -48,11 +48,15 @@ def trace_forward(
     connection: duckdb.DuckDBPyConnection,
     *,
     run_id: str,
-    seeds: Sequence[str],
+    seeds: Sequence[str] = (),
+    seed_files: Sequence[str] = (),
     read_origins: tuple[Origin, ...] = ALL_ORIGINS,
     write_origins: tuple[Origin, ...] = ALL_ORIGINS,
 ) -> Trace:
-    """Follow the seed events of one run forward through the file transfers of the run."""
+    """Follow the seed events of one run forward through the file transfers of the run.
+
+    A seed file stands for the events that write it, among the writes the scan follows.
+    """
     followed = follow_run(
         connection,
         run_id=run_id,
@@ -60,6 +64,17 @@ def trace_forward(
         read_origins=read_origins,
         write_origins=write_origins,
     )
+    writes_of_files = sorted(
+        (span for span, resource in followed.writes if resource in seed_files),
+        key=lambda span: (span.seq, span.event_id),
+    )
+    for file in seed_files:
+        if not any(resource == file for _, resource in followed.writes):
+            raise ValueError(f"run '{run_id}': the trace follows no write of the file '{file}'")
+    followed = replace(
+        followed, named={**{span.event_id: span for span in writes_of_files}, **followed.named}
+    )
+    seeds = list(dict.fromkeys([*seeds, *(span.event_id for span in writes_of_files)]))
     events = spans_by_event(followed)
     levels = solve(followed, set(seeds))
     labels = possible_labels(followed, events, set(seeds))

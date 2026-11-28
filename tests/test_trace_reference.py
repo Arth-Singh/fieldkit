@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 import reference_trace
-from hypothesis import given, settings
+from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 from reference_flow import FollowedRun, follow_run
 from test_flow import Fp
@@ -272,6 +272,41 @@ def test_each_witness_chain_follows_the_rules_step_by_step(case: Case) -> None:
             check_certain_chain(actor, followed)
             # What the order of the log settles is possible, and not earlier.
             assert actor.possible.moment <= actor.certain.moment
+
+
+@settings(max_examples=150, deadline=None)
+@given(case=cases(), data=st.data())
+def test_seed_files_give_the_trace_of_their_followed_write_events(
+    case: Case, data: st.DataObject
+) -> None:
+    origins = {"read_origins": case.read_origins, "write_origins": case.write_origins}
+    with tempfile.TemporaryDirectory() as directory:
+        store = Store(Path(directory))
+        store.write_run(bundle_of("r", case.steps, case.order))
+        # A second run that writes the same files: the trace must leave its events out.
+        store.write_run(bundle_of("s", case.steps))
+        with store.connect() as connection:
+            followed = follow_run(connection, run_id="r", named_events=[], **origins)
+            written = sorted({resource for _, resource in followed.writes})
+            assume(written)
+            files = data.draw(
+                st.lists(st.sampled_from(written), min_size=1, max_size=2, unique=True)
+            )
+            event_ids = [f"e{seq}" for seq in range(1, len(case.steps) + 1)]
+            events = data.draw(st.lists(st.sampled_from(event_ids), max_size=1))
+            found = trace_forward(store, run_id="r", seeds=events, seed_files=files, **origins)
+            expected = reference_trace.trace_forward(
+                connection, run_id="r", seeds=events, seed_files=files, **origins
+            )
+        # The definition: the seeds are all followed write events of the files.
+        writes = sorted(
+            {(span.seq, span.event_id) for span, resource in followed.writes if resource in files}
+        )
+        seeds = list(dict.fromkeys([*events, *(event_id for _, event_id in writes)]))
+        by_events = trace_forward(store, run_id="r", seeds=seeds, **origins)
+    assert found.seeds == tuple(seeds)
+    assert found == by_events
+    assert found == expected
 
 
 @settings(max_examples=150, deadline=None)

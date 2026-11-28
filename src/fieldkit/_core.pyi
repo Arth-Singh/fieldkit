@@ -27,9 +27,10 @@ def trace_forward(
     store_root: str | PathLike[str],
     run_id: str,
     seeds: Sequence[str],
+    seed_files: Sequence[str],
     read_origins: Sequence[str],
     write_origins: Sequence[str],
-) -> tuple[bool, list[_ActorRow], list[_VersionRow]]: ...
+) -> tuple[bool, list[str], list[_ActorRow], list[_VersionRow]]: ...
 def trace_backward(
     store_root: str | PathLike[str],
     events: Sequence[tuple[str, Sequence[str]]],

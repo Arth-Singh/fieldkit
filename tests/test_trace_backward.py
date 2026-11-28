@@ -565,4 +565,6 @@ def test_the_command_needs_one_direction_and_refuses_both(tmp_path: Path) -> Non
     for directions in ([], ["--from", "1", "--to", "5"]):
         result = CliRunner().invoke(app, [*arguments, *directions])
         assert result.exit_code == 2, result.output
-        assert "give --from or --to, and not both" in result.output
+        assert "give --to, and not both" in result.output
+    both = CliRunner().invoke(app, [*arguments, "--from-file", f"{POOL}{F}", "--to", "5"])
+    assert both.exit_code == 2, both.output

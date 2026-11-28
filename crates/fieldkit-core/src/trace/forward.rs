@@ -197,6 +197,9 @@ impl<'a> Graph<'a> {
 
         Trace {
             timed: followed.timed,
+            seeds: (self.seeds.iter())
+                .map(|seed| Arc::clone(self.rows.event_name(*seed)))
+                .collect(),
             actors,
             versions,
         }

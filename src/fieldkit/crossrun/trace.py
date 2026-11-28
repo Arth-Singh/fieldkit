@@ -40,6 +40,10 @@ The rules:
 4. The result is the least solution of the rules. With several seeds it is the result for
    the set of seeds.
 
+A trace can also start from files. A seed file stands for its write events: every write of
+the file that the trace follows is a seed event, whoever wrote it. Rule 1 then holds for
+each of these events, so the other files that such an event writes carry the seed as well.
+
 A write event is an event with a change that the scan follows: an applied write, of the
 chosen origins, to a path that is not a pattern.
 
@@ -175,9 +179,10 @@ class Trace:
     """What a set of seed events may have reached in one run.
 
     `timed` says whether the moments are seconds since the epoch; if not, they are sequence
-    numbers. The actors are ordered by the moment from which they may hold the seed, then
-    by name; the actors of the seeds are among them. The versions are ordered by the
-    sequence number of the write, then by file.
+    numbers. `seeds` are the seed events: the ones the call named, then the write events
+    of its seed files in the order of the log. The actors are ordered by the moment from
+    which they may hold the seed, then by name; the actors of the seeds are among them.
+    The versions are ordered by the sequence number of the write, then by file.
     """
 
     run_id: str
@@ -255,31 +260,40 @@ def trace_forward(
     store: Store,
     *,
     run_id: str,
-    seeds: Sequence[str],
+    seeds: Sequence[str] = (),
+    seed_files: Sequence[str] = (),
     read_origins: tuple[Origin, ...] = (Origin.OBSERVED, Origin.INFERRED, Origin.DECLARED),
     write_origins: tuple[Origin, ...] = (Origin.OBSERVED, Origin.INFERRED, Origin.DECLARED),
 ) -> Trace:
     """Follow the seed events of one run forward through the file transfers of the run.
 
-    `seeds` are event ids of the run. `read_origins` and `write_origins` choose which
-    footprints count as reads and as writes, as in the flow scan.
+    `seeds` are event ids of the run. `seed_files` are files, each named as the store has
+    it in `resource`: `file://shared/a/b` for a shared file, `file://<actor>/a/b` for a
+    private file of an actor. Every write of a seed file that the trace follows is a seed
+    event, whoever wrote it. `read_origins` and `write_origins` choose which footprints
+    count as reads and as writes, as in the flow scan.
 
     Raises `ValueError` when the store holds no row of the run, when the run has no event
-    with the id of a seed, or when a table does not hold what the record model defines.
-    Raises `OSError` when the store cannot be read.
+    with the id of a seed, when the trace follows no write of a seed file, or when a table
+    does not hold what the record model defines. Raises `OSError` when the store cannot be
+    read.
     """
     if isinstance(seeds, str):
         raise TypeError("seeds is a sequence of event ids, not one string")
-    timed, actors, versions = _core.trace_forward(
+    if isinstance(seed_files, str):
+        raise TypeError("seed_files is a sequence of file names, not one string")
+    timed, seed_events, actors, versions = _core.trace_forward(
         store.root,
         run_id,
         list(seeds),
+        list(seed_files),
         [origin.value for origin in read_origins],
         [origin.value for origin in write_origins],
     )
+    named = set(seeds)
     return Trace(
         run_id=run_id,
-        seeds=tuple(seeds),
+        seeds=(*seeds, *(event for event in seed_events if event not in named)),
         timed=timed,
         actors=tuple(
             ReachedActor(actor, _reach(possible), _reach(certain) if certain else None)

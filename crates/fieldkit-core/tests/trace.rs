@@ -12,7 +12,7 @@ use arrow_array::{
 };
 use fieldkit_core::Error;
 use fieldkit_core::trace::{
-    BackwardTrace, Feed, Reach, RunEvents, Trace, TraceOptions, sources_of, trace_backward,
+    BackwardTrace, Feed, Reach, RunEvents, Seeds, Trace, TraceOptions, sources_of, trace_backward,
     trace_forward,
 };
 use parquet::arrow::ArrowWriter;
@@ -153,14 +153,30 @@ fn options() -> TraceOptions<'static> {
     TraceOptions::default()
 }
 
+/// Seeds that are events.
+fn from_events<'a>(events: &'a [&'a str]) -> Seeds<'a> {
+    Seeds { events, files: &[] }
+}
+
 fn trace(events: &[Event], seeds: &[&str]) -> Trace {
-    trace_forward(store_of(events).path(), &options(), RUN, seeds).expect("the store is valid")
+    trace_forward(
+        store_of(events).path(),
+        &options(),
+        RUN,
+        &from_events(seeds),
+    )
+    .expect("the store is valid")
 }
 
 fn trace_error(events: &[Event], seeds: &[&str]) -> String {
-    trace_forward(store_of(events).path(), &options(), RUN, seeds)
-        .expect_err("the call is not valid")
-        .to_string()
+    trace_forward(
+        store_of(events).path(),
+        &options(),
+        RUN,
+        &from_events(seeds),
+    )
+    .expect_err("the call is not valid")
+    .to_string()
 }
 
 fn events_of<'a>(run_id: &'a str, event_ids: &'a [&'a str]) -> RunEvents<'a> {
@@ -410,7 +426,7 @@ fn a_run_that_is_named_twice_or_is_not_in_the_store_is_an_argument_error() {
 #[test]
 fn a_run_that_the_store_does_not_hold_is_an_argument_error() {
     let store = store_of(&relay([None; 4]));
-    let error = trace_forward(store.path(), &options(), "other", &["1"])
+    let error = trace_forward(store.path(), &options(), "other", &from_events(&["1"]))
         .expect_err("the store does not hold the run");
     assert!(matches!(error, Error::Argument(_)), "{error:?}");
     assert_eq!(error.to_string(), "the store holds no row of run 'other'");
@@ -430,14 +446,14 @@ fn an_event_that_the_run_does_not_hold_is_an_error_that_names_it() {
 fn a_call_without_seeds_or_without_origins_is_an_argument_error() {
     assert_eq!(
         trace_error(&relay([None; 4]), &[]),
-        "seeds must name at least one event"
+        "seeds must name at least one event or one file"
     );
     let store = store_of(&relay([None; 4]));
     let no_reads = TraceOptions {
         read_origins: &[],
         ..options()
     };
-    let error = trace_forward(store.path(), &no_reads, RUN, &["1"])
+    let error = trace_forward(store.path(), &no_reads, RUN, &from_events(&["1"]))
         .expect_err("no origin counts as a read");
     assert!(matches!(error, Error::Argument(_)), "{error:?}");
     let no_origins = "read_origins and write_origins must each name at least one origin";
@@ -450,7 +466,8 @@ fn a_call_without_seeds_or_without_origins_is_an_argument_error() {
 #[test]
 fn a_missing_store_directory_is_a_file_system_error() {
     let store = TempDir::new().expect("a temporary directory can be made");
-    let error = trace_forward(&store.path().join("missing"), &options(), RUN, &["1"])
+    let missing = store.path().join("missing");
+    let error = trace_forward(&missing, &options(), RUN, &from_events(&["1"]))
         .expect_err("the directory does not exist");
     assert!(error.io_source().is_some(), "{error:?}");
 }
@@ -465,7 +482,7 @@ fn an_events_table_without_the_actor_of_an_event_is_an_error_that_names_file_and
         .filter(|(name, _)| *name != "actor_id")
         .collect();
     write_table(&file, columns);
-    let error = trace_forward(store.path(), &options(), RUN, &["1"])
+    let error = trace_forward(store.path(), &options(), RUN, &from_events(&["1"]))
         .expect_err("the table has no column actor_id");
     assert_eq!(
         error.to_string(),
@@ -501,8 +518,8 @@ fn rows_of_one_event_that_name_two_actors_are_an_error() {
         &store.path().join("events/r.parquet"),
         event_columns(RUN, &moved),
     );
-    let error =
-        trace_forward(store.path(), &options(), RUN, &["1"]).expect_err("the rows do not agree");
+    let error = trace_forward(store.path(), &options(), RUN, &from_events(&["1"]))
+        .expect_err("the rows do not agree");
     assert_eq!(
         error.to_string(),
         "run 'r': the rows of event '1' do not agree on its actor or its sequence number"
@@ -801,4 +818,95 @@ fn a_trace_backward_refuses_an_event_that_ends_before_it_begins() {
         error.to_string().contains("ends before it begins"),
         "{error}"
     );
+}
+
+/// The private file `/w/x` of an actor.
+const X_OF_A: &str = "file://a/w/x";
+const X_OF_B: &str = "file://b/w/x";
+
+/// a and c write f, b reads it between the two writes and writes g, and d reads g and f.
+/// a and b each write a private file with the same path.
+fn two_writers() -> Vec<Event> {
+    vec![
+        event(1, "a", None, &[("write", F), ("write", X_OF_A)]),
+        event(2, "b", None, &[("read", F)]),
+        event(3, "b", None, &[("write", G), ("write", X_OF_B)]),
+        event(4, "c", None, &[("write", F)]),
+        event(5, "d", None, &[("read", G), ("read", F)]),
+    ]
+}
+
+fn trace_from(events: &[Event], seeds: &Seeds<'_>) -> Result<Trace, Error> {
+    trace_forward(store_of(events).path(), &options(), RUN, seeds)
+}
+
+fn names(found: &Trace) -> (Vec<&str>, Vec<&str>) {
+    (
+        found.seeds.iter().map(|seed| &**seed).collect(),
+        found.actors.iter().map(|actor| &*actor.actor).collect(),
+    )
+}
+
+#[test]
+fn a_seed_file_stands_for_every_followed_write_of_the_file() {
+    let from_file = trace_from(
+        &two_writers(),
+        &Seeds {
+            events: &[],
+            files: &[F],
+        },
+    )
+    .expect("the file is written in the run");
+    assert_eq!(
+        names(&from_file),
+        (vec!["1", "4"], vec!["a", "b", "c", "d"])
+    );
+    let from_events =
+        trace_from(&two_writers(), &from_events(&["4", "1"])).expect("the events are in the run");
+    assert_eq!(from_file, from_events);
+}
+
+#[test]
+fn a_private_file_is_named_with_its_actor_and_files_join_the_seed_events() {
+    let private = Seeds {
+        events: &[],
+        files: &[X_OF_B],
+    };
+    let found = trace_from(&two_writers(), &private).expect("the file is written in the run");
+    assert_eq!(names(&found), (vec!["3"], vec!["b", "d"]));
+
+    // Event 1 is named and writes the file: it is one seed.
+    let both = Seeds {
+        events: &["4", "1"],
+        files: &[X_OF_A, X_OF_B],
+    };
+    let found = trace_from(&two_writers(), &both).expect("the files are written in the run");
+    assert_eq!(names(&found).0, ["1", "3", "4"]);
+}
+
+#[test]
+fn a_seed_file_that_no_followed_write_names_is_an_error_that_names_it() {
+    let seeds = |files: &'static [&'static str]| Seeds { events: &[], files };
+    let message = |files| {
+        trace_from(&two_writers(), &seeds(files))
+            .expect_err("the trace follows no write of the file")
+            .to_string()
+    };
+    assert_eq!(
+        message(&["file://shared/n/none"]),
+        "run 'r': the trace follows no write of the file 'file://shared/n/none'"
+    );
+    // A bare path names no file. The error says under which names the run writes it.
+    assert_eq!(
+        message(&[F, "/w/x"]),
+        "run 'r': the trace follows no write of the file '/w/x'. A file is named as the \
+         store has it in `resource`; the run writes this path as 'file://a/w/x', 'file://b/w/x'"
+    );
+    // A file that the run only reads has no write.
+    let read_only = [
+        event(1, "a", None, &[("write", F)]),
+        event(2, "b", None, &[("read", G)]),
+    ];
+    let error = trace_from(&read_only, &seeds(&[G])).expect_err("nothing writes the file");
+    assert!(matches!(error, Error::Run { .. }), "{error:?}");
 }

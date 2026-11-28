@@ -427,7 +427,8 @@ impl RunRows {
             .collect()
     }
 
-    fn path(&self, resource: u32) -> &str {
+    /// The path of a file, without `file://` and the namespace.
+    pub fn path(&self, resource: u32) -> &str {
         &self.resources.name(resource)[self.path_starts[resource as usize]..]
     }
 

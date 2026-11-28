@@ -702,3 +702,102 @@ def test_the_command_prints_the_reached_actors_and_the_chains(tmp_path: Path) ->
         f"    a (event 1) -> b (event 2)\t{POOL}{F}",
         f"    b (event 2) -> c (event 3)\t{POOL}{G}",
     ]
+
+
+PRIVATE_X = "/w/x"
+# a and c write f. b reads the version of a and writes g and its private file x; a has a
+# private file with the same path. c reads g.
+TWO_WRITERS: list[Step] = [
+    ("a", [write(F), write(PRIVATE_X, namespace="a")]),
+    ("b", [read(F)]),
+    ("b", [write(G), write(PRIVATE_X, namespace="b")]),
+    ("c", [write(F)]),
+    ("c", [read(G)]),
+]
+
+
+def two_writers(tmp_path: Path) -> Store:
+    store = Store(tmp_path)
+    store.write_run(make_run("r", TWO_WRITERS))
+    return store
+
+
+def test_a_seed_file_stands_for_every_followed_write_of_the_file(tmp_path: Path) -> None:
+    store = two_writers(tmp_path)
+    found = trace_forward(store, run_id="r", seed_files=[f"{POOL}{F}"])
+    assert found.seeds == ("1", "4")
+    assert events(found) == {"a": ("1", "1"), "b": ("2", "2"), "c": ("4", "4")}
+    by_events = trace_forward(store, run_id="r", seeds=["1", "4"])
+    assert found == by_events
+    # The seed is the event: its other files carry the seed as well.
+    assert ("1", "file://a/w/x", True) in versions(found)
+
+
+def test_a_private_file_is_named_with_its_actor(tmp_path: Path) -> None:
+    store = two_writers(tmp_path)
+    found = trace_forward(store, run_id="r", seed_files=["file://b/w/x"])
+    assert found.seeds == ("3",)
+    assert events(found) == {"b": ("3", "3"), "c": ("5", "5")}
+
+
+def test_seed_files_join_the_seed_events_and_an_event_is_one_seed(tmp_path: Path) -> None:
+    store = two_writers(tmp_path)
+    found = trace_forward(
+        store, run_id="r", seeds=["4", "1"], seed_files=["file://b/w/x", "file://a/w/x"]
+    )
+    # The named events come first, in the order of the call. Event 1 writes a seed file too.
+    assert found.seeds == ("4", "1", "3")
+    assert found.actors == trace_forward(store, run_id="r", seeds=["1", "3", "4"]).actors
+
+
+def test_a_seed_file_counts_only_the_writes_of_the_chosen_origins(tmp_path: Path) -> None:
+    store = Store(tmp_path)
+    steps: list[Step] = [
+        ("a", [write(F, origin=Origin.INFERRED)]),
+        ("b", [write(F)]),
+        ("c", [read(F)]),
+    ]
+    store.write_run(make_run("r", steps))
+    every = trace_forward(store, run_id="r", seed_files=[f"{POOL}{F}"])
+    observed = trace_forward(
+        store, run_id="r", seed_files=[f"{POOL}{F}"], write_origins=(Origin.OBSERVED,)
+    )
+    assert (every.seeds, observed.seeds) == (("1", "2"), ("2",))
+
+
+def test_a_seed_file_without_a_followed_write_is_an_error_that_names_it(tmp_path: Path) -> None:
+    store = two_writers(tmp_path)
+    with pytest.raises(
+        ValueError, match="run 'r': the trace follows no write of the file 'file://shared/n/h'"
+    ):
+        trace_forward(store, run_id="r", seed_files=[f"{POOL}{F}", f"{POOL}{H}"])
+    # A bare path names no file. The error says under which names the run writes it.
+    with pytest.raises(ValueError, match="writes this path as 'file://a/w/x', 'file://b/w/x'"):
+        trace_forward(store, run_id="r", seed_files=[PRIVATE_X])
+    # A write to a pattern and a delete are no followed writes.
+    steps: list[Step] = [("a", [write("/n/*", is_glob=True), delete(G)])]
+    Store(tmp_path / "other").write_run(make_run("r", steps))
+    for name in (f"{POOL}/n/*", f"{POOL}{G}"):
+        with pytest.raises(ValueError, match="the trace follows no write of the file"):
+            trace_forward(Store(tmp_path / "other"), run_id="r", seed_files=[name])
+    with pytest.raises(TypeError, match="not one string"):
+        trace_forward(store, run_id="r", seed_files=f"{POOL}{F}")
+    with pytest.raises(ValueError, match="seeds must name at least one event or one file"):
+        trace_forward(store, run_id="r")
+
+
+def test_the_command_takes_files_as_seeds(tmp_path: Path) -> None:
+    two_writers(tmp_path)
+    arguments = ["trace", "--store", str(tmp_path), "--run", "r"]
+    result = CliRunner().invoke(app, [*arguments, "--from-file", f"{POOL}{F}"])
+    assert result.exit_code == 0, result.output
+    lines = result.output.splitlines()
+    assert lines[0] == f"r\tfrom 2 events: the writes of {POOL}{F}\tclock: sequence numbers"
+    assert [line.split("\t")[0] for line in lines[2:]] == ["a", "b", "c"]
+
+    files = ["--from-file", "file://b/w/x", "--from-file", "file://a/w/x"]
+    result = CliRunner().invoke(app, [*arguments, "--from", "4", *files])
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines()[0] == (
+        "r\tfrom 3 events: 4, the writes of file://b/w/x, file://a/w/x\tclock: sequence numbers"
+    )

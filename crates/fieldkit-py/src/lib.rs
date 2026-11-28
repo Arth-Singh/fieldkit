@@ -11,7 +11,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use fieldkit_core::flow::{self, FlowScan, Origin, ScanOptions, Transfer};
-use fieldkit_core::trace::{self, CarryingVersion, Feed, Reach, RunEvents, Step, TraceOptions};
+use fieldkit_core::trace::{
+    self, CarryingVersion, Feed, Reach, RunEvents, Seeds, Step, TraceOptions,
+};
 use pyo3::exceptions::{
     PyFileNotFoundError, PyNotADirectoryError, PyOSError, PyPermissionError, PyValueError,
 };
@@ -62,18 +64,23 @@ mod core_module {
 
     /// Follow the seed events of one run forward through its file transfers.
     ///
-    /// Returns whether the moments are times, the reached actors and the file versions
-    /// that carry the seed. The tuples have the fields of `ReachedActor`, `Reach`, `Step`
-    /// and `CarryingVersion` of `fieldkit.crossrun.trace`, in their order.
+    /// `seeds` are event ids. `seed_files` are files as the store names them in
+    /// `resource`; every followed write of such a file is a seed event.
+    ///
+    /// Returns whether the moments are times, the ids of the seed events, the reached
+    /// actors and the file versions that carry the seed. The tuples have the fields of
+    /// `ReachedActor`, `Reach`, `Step` and `CarryingVersion` of `fieldkit.crossrun.trace`,
+    /// in their order.
     #[pyfunction]
     fn trace_forward<'py>(
         py: Python<'py>,
         store_root: PathBuf,
         run_id: String,
         seeds: Vec<String>,
+        seed_files: Vec<String>,
         read_origins: Vec<String>,
         write_origins: Vec<String>,
-    ) -> PyResult<(bool, Bound<'py, PyList>, Bound<'py, PyList>)> {
+    ) -> PyResult<ForwardRows<'py>> {
         let read_origins = origins(&read_origins)?;
         let write_origins = origins(&write_origins)?;
         let found = py
@@ -82,12 +89,21 @@ mod core_module {
                     read_origins: &read_origins,
                     write_origins: &write_origins,
                 };
-                let seeds: Vec<&str> = seeds.iter().map(String::as_str).collect();
+                let events: Vec<&str> = seeds.iter().map(String::as_str).collect();
+                let files: Vec<&str> = seed_files.iter().map(String::as_str).collect();
+                let seeds = Seeds {
+                    events: &events,
+                    files: &files,
+                };
                 trace::trace_forward(&store_root, &options, &run_id, &seeds)
             })
             .map_err(python_error)?;
 
         let mut names = SharedNames::default();
+        let seeds = PyList::empty(py);
+        for seed in &found.seeds {
+            seeds.append(names.get(py, seed))?;
+        }
         let actors = PyList::empty(py);
         for actor in &found.actors {
             let certain = match &actor.certain {
@@ -102,7 +118,7 @@ mod core_module {
             actors.append(PyTuple::new(py, row)?)?;
         }
         let versions = version_rows(py, &mut names, &found.versions)?;
-        Ok((found.timed, actors, versions))
+        Ok((found.timed, seeds, actors, versions))
     }
 
     /// Follow the file transfers backward from events of any number of runs. The store is
@@ -228,6 +244,15 @@ mod core_module {
         Ok(runs)
     }
 }
+
+/// What `trace_forward` returns: whether the moments are times, the seed events, the
+/// reached actors and the carrying versions.
+type ForwardRows<'py> = (
+    bool,
+    Bound<'py, PyList>,
+    Bound<'py, PyList>,
+    Bound<'py, PyList>,
+);
 
 fn origins(names: &[String]) -> PyResult<Vec<Origin>> {
     names

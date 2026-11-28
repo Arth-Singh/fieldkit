@@ -295,6 +295,14 @@ def trace(
             "--from", help="Id of a seed event: show what it may have reached; repeatable."
         ),
     ] = None,
+    seed_files: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--from-file",
+            help="A file as the store names it, such as file://shared/a/b or file://ACTOR/a/b:"
+            " every followed write of it is a seed event; repeatable, also with --from.",
+        ),
+    ] = None,
     to: Annotated[
         str | None, typer.Option("--to", help="Id of an event: show what may have fed it.")
     ] = None,
@@ -310,8 +318,8 @@ def trace(
     ] = False,
 ) -> None:
     """Follow the file transfers of a run from seed events, or back from one event."""
-    if bool(seeds) == (to is not None):
-        raise typer.BadParameter("give --from or --to, and not both")
+    if bool(seeds or seed_files) == (to is not None):
+        raise typer.BadParameter("give --from or --from-file, or give --to, and not both")
     read_origins = tuple(reads) if reads else tuple(Origin)
     if to is not None:
         _echo_backward(
@@ -320,19 +328,29 @@ def trace(
             versions,
         )
     else:
-        _echo_forward(
-            trace_forward(Store(store), run_id=run, seeds=seeds or [], read_origins=read_origins),
-            show,
-            versions,
+        found = trace_forward(
+            Store(store),
+            run_id=run,
+            seeds=seeds or [],
+            seed_files=seed_files or [],
+            read_origins=read_origins,
         )
+        _echo_forward(found, _seeds_line(found, seeds or [], seed_files or []), show, versions)
 
 
-def _echo_forward(found: Trace, show: int, versions: bool) -> None:
+def _seeds_line(found: Trace, events: Sequence[str], files: Sequence[str]) -> str:
+    """Name the seeds of a trace. The write events of a file can be many, so they are counted."""
+    if not files:
+        return ", ".join(found.seeds)
+    named = [*events, f"the writes of {', '.join(files)}"]
+    return f"{_count(len(found.seeds), 'event')}: {', '.join(named)}"
+
+
+def _echo_forward(found: Trace, seeds: str, show: int, versions: bool) -> None:
     certain_actors = sum(actor.certain is not None for actor in found.actors)
     certain_versions = sum(version.certain for version in found.versions)
     typer.echo(
-        f"{found.run_id}\tfrom {', '.join(found.seeds)}"
-        f"\tclock: {'time' if found.timed else 'sequence numbers'}"
+        f"{found.run_id}\tfrom {seeds}\tclock: {'time' if found.timed else 'sequence numbers'}"
     )
     typer.echo(
         f"{len(found.actors)} actors may hold the seed, {certain_actors} hold it by the order"

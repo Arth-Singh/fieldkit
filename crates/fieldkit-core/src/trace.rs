@@ -161,6 +161,16 @@ impl Default for TraceOptions<'_> {
     }
 }
 
+/// Where a trace forward starts.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Seeds<'a> {
+    /// Ids of events of the run.
+    pub events: &'a [&'a str],
+    /// Files, each named as the store has it in `resource`. Every write of such a file
+    /// that the trace follows is a seed event, whoever wrote it.
+    pub files: &'a [&'a str],
+}
+
 /// Events of one run, by id.
 #[derive(Debug, Clone, Copy)]
 pub struct RunEvents<'a> {
@@ -173,6 +183,9 @@ pub struct RunEvents<'a> {
 pub struct Trace {
     /// Whether the moments are seconds since the epoch. If not, they are sequence numbers.
     pub timed: bool,
+    /// The seed events: the named ones and the write events of the seed files, each once,
+    /// in the order of sequence number and id.
+    pub seeds: Vec<Arc<str>>,
     /// The actors that may hold the seed, the actors of the seeds included. They are
     /// ordered by the moment from which they may hold it, then by name.
     pub actors: Vec<ReachedActor>,
@@ -271,27 +284,72 @@ pub struct Source {
 
 /// Follow the seed events of one run forward through the file transfers of the run.
 ///
-/// The module documentation states the rules.
+/// The module documentation states the rules. A seed file stands for its write events:
+/// each of them is a seed event, so rule 1 holds for everything that such an event writes.
+/// A seed file that no followed write of the run names is an error.
 pub fn trace_forward(
     store_root: &Path,
     options: &TraceOptions<'_>,
     run_id: &str,
-    seeds: &[&str],
+    seeds: &Seeds<'_>,
 ) -> Result<Trace, Error> {
-    if seeds.is_empty() {
+    if seeds.events.is_empty() && seeds.files.is_empty() {
         return Err(Error::Argument(
-            "seeds must name at least one event".to_string(),
+            "seeds must name at least one event or one file".to_string(),
         ));
     }
     let run = RunEvents {
         run_id,
-        event_ids: seeds,
+        event_ids: seeds.events,
     };
-    let mut traces = follow_named(store_root, options, &[run], |_, rows, followed, seeds| {
-        Ok(forward::Graph::new(rows, followed, seeds)?.trace(followed))
+    let mut traces = follow_named(store_root, options, &[run], |_, rows, followed, named| {
+        let mut events = named.to_vec();
+        events.extend(writes_of_files(rows, followed, seeds.files)?);
+        Ok(forward::Graph::new(rows, followed, &events)?.trace(followed))
     })?;
     // One run was named, so there is one result.
     traces.pop().ok_or_else(|| no_row_of(run_id))
+}
+
+/// The write events of files, for each file every write that the scan follows.
+fn writes_of_files(
+    rows: &RunRows,
+    followed: &Followed,
+    files: &[&str],
+) -> Result<Vec<Occurrence>, String> {
+    let mut found = Vec::new();
+    for file in files {
+        let known = found.len();
+        found.extend(
+            (followed.writes.iter())
+                .filter(|write| &**rows.resource_name(write.resource) == *file)
+                .map(|write| write.at),
+        );
+        if found.len() == known {
+            return Err(no_write_of(rows, followed, file));
+        }
+    }
+    Ok(found)
+}
+
+/// The error for a seed file without a followed write. A caller that gave a bare path
+/// learns under which names the run writes that path.
+fn no_write_of(rows: &RunRows, followed: &Followed, file: &str) -> String {
+    let mut same_path: Vec<&str> = (followed.writes.iter())
+        .filter(|write| rows.path(write.resource) == file)
+        .map(|write| &**rows.resource_name(write.resource))
+        .collect();
+    same_path.sort_unstable();
+    same_path.dedup();
+    let mut message = format!("the trace follows no write of the file '{file}'");
+    if !same_path.is_empty() {
+        message.push_str(
+            ". A file is named as the store has it in `resource`; the run writes this path as '",
+        );
+        message.push_str(&same_path.join("', '"));
+        message.push('\'');
+    }
+    message
 }
 
 /// Follow the file transfers of a run backward from an event: which actors and file
