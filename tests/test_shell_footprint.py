@@ -2340,7 +2340,73 @@ def test_one_program_with_several_calls_has_one_reason() -> None:
 )
 def test_quoted_words_reach_the_program_as_written(words: list[str]) -> None:
     result = run(shlex.join(["./tool", *words]))
-    assert result.calls == (call(*words),)
+    if result.calls == (call_with_unknown_words(),):
+        # The grammar does not read `==` and `=~` as words. The call then states no words.
+        assert LOST_WORD_REASONS & set(result.opaque)
+    else:
+        assert result.calls == (call(*words),)
+
+
+LOST_WORD_REASONS = {"parse-error", "unresolved:==", "unresolved:=~"}
+
+
+@pytest.mark.parametrize(
+    ("command", "reason"),
+    [
+        ("./tool ==", "parse-error"),
+        ("./tool a=b ==", "parse-error"),
+        ("./tool a ==", "parse-error"),
+        ("./tool 'a b' ==", "parse-error"),
+        ("./tool =~", "parse-error"),
+        ("./tool a =~", "parse-error"),
+        ("./tool a == b", "unresolved:=="),
+        ("./tool a =~ b", "unresolved:=~"),
+        ("./tool == ==", "unresolved:=="),
+    ],
+)
+def test_a_call_with_a_word_that_the_grammar_loses_states_no_words(
+    command: str, reason: str
+) -> None:
+    result = run(command)
+    assert result.calls == (call_with_unknown_words(),)
+    assert set(result.opaque) == {reason, "exec:/work/tool"}
+
+
+def test_text_that_the_grammar_lost_can_be_a_word_of_each_call_of_the_source() -> None:
+    result = run("./tool a; ./other ==")
+    assert result.calls == (
+        call_with_unknown_words(),
+        call_with_unknown_words(program="/work/other"),
+    )
+    assert result.opaque == ("parse-error", "exec:/work/tool", "exec:/work/other")
+
+
+def test_lost_text_in_a_script_does_not_reach_the_calls_around_the_script() -> None:
+    result = run("./tool a; bash -c './other =='; ./tool b")
+    assert result.calls == (
+        call("a"),
+        call_with_unknown_words(program="/work/other"),
+        call("b"),
+    )
+    assert result.opaque == ("exec:/work/tool", "parse-error", "exec:/work/other")
+
+
+def test_lost_text_around_a_script_reaches_the_calls_of_the_script() -> None:
+    result = run("bash -c './other a' ==")
+    assert result.calls == (call_with_unknown_words(program="/work/other"),)
+
+
+def test_a_known_content_does_not_get_words_from_source_with_lost_text() -> None:
+    files = {"/work/s.py": "import sys\nopen(sys.argv[1]).read()\n"}
+    known = analyse("python3 s.py a.txt", cwd=CWD, files=files)
+    assert (R, "/work/a.txt") in effects_of(known)
+    lost = analyse("python3 s.py a.txt ==", cwd=CWD, files=files)
+    assert (R, "/work/a.txt") not in effects_of(lost)
+    assert set(lost.opaque) == {
+        "parse-error",
+        "script-may-have-changed:/work/s.py",
+        "python:dynamic-path",
+    }
 
 
 def test_has_command_model() -> None:

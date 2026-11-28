@@ -262,8 +262,10 @@ class ProgramCall:
     the program. An argument is None when it is exactly one word whose text is not known,
     such as `"$(cat note.txt)"`. `arguments` is None when the number of words is not known:
     a word can become several words or none (an unquoted expansion, a pattern, the `{}` of
-    `find -exec`, the words that `xargs` adds). `cwd` is the directory in which the program
-    runs, or None when it is not known.
+    `find -exec`, the words that `xargs` adds), or the grammar lost text of the source that
+    holds the call (the result then has `parse-error`). A word list that is not None is the
+    exact word list of the call. `cwd` is the directory in which the program runs, or None
+    when it is not known.
     """
 
     program: str
@@ -1162,6 +1164,9 @@ class _Analyser:
         # The files that ran with a known content in a job beside the statements that
         # follow it. Such a job can start the file after a later statement.
         self._ran_beside: dict[str, None] = {}
+        # True while the walk is in source of which the grammar lost text. The lost text
+        # can be a word of any command of that source.
+        self._has_lost_text = False
         self._statements = 0
         self._active_functions: set[str] = set()
         self._handlers: dict[str, Callable[[Node, Stdin], None]] = {
@@ -1349,6 +1354,9 @@ class _Analyser:
         """
         if program.is_glob or program.text is None:
             return False
+        if self._has_lost_text:
+            # The words of the call are not known, as for a call of an unknown program.
+            arguments = None
         path = self._absolute(program.text)
         if path is None or _is_stream(path):
             return False
@@ -1453,7 +1461,10 @@ class _Analyser:
             if not _is_stream(path):
                 self._effects.setdefault(PathEffect(path, Effect.EXECUTE, rule, program.is_glob))
             if not program.is_glob:
-                words = None if arguments is None else _call_words(arguments)
+                words = None
+                if arguments is not None and not self._has_lost_text:
+                    # A word that the grammar lost can be one of the words of this call.
+                    words = _call_words(arguments)
                 self._calls.setdefault(ProgramCall(path, words, self._state.cwd))
             self.add_opaque(exec_reason(path))
 
@@ -1488,15 +1499,17 @@ class _Analyser:
     def run_source(self, text: str, stdin: Stdin) -> None:
         """Parse shell source and analyse it in the current state."""
         source, root = _parse_source(text)
-        saved = self._source
+        has_lost_text = root.has_error or _has_dropped_text(source.data, root)
+        saved = self._source, self._has_lost_text
         self._source = source
+        self._has_lost_text |= has_lost_text
         self._shell_depth += 1
         try:
-            if root.has_error or _has_dropped_text(source.data, root):
+            if has_lost_text:
                 self.add_opaque(OPAQUE_PARSE_ERROR)
             self._block(root.children, stdin)
         finally:
-            self._source = saved
+            self._source, self._has_lost_text = saved
             self._shell_depth -= 1
 
     def run_shell(
