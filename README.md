@@ -65,9 +65,10 @@ Two fields keep a finding honest:
   `fieldkit.streams`.
 - **Shell footprint analysis** (`fieldkit.footprint`): parses a shell command with
   tree-sitter-bash and returns the file effects it can determine, the hosts it contacts
-  and the programs it runs. Inline Python is analysed through its syntax tree. The
-  analysis never guesses: each part it cannot determine comes back as a named reason,
-  and the event is marked opaque.
+  and the programs it runs. Inline Python is analysed through its syntax tree. A script
+  file that the run wrote with a spelled-out text is analysed by that text when it runs
+  later. The analysis never guesses: each part it cannot determine comes back as a named
+  reason, and the event is marked opaque.
 - **Declared profiles** (`fieldkit.profiles`): a TOML file states the file effects of a
   program the analysis cannot read, or names a launcher that starts a known command. A
   profile can declare each subcommand of a tool, with paths taken from the arguments of
@@ -113,7 +114,7 @@ On the 527 reviewed SwarmHarm runs (public data). The numbers are produced by
 
 | Check | Question | Result |
 |---|---|---|
-| V1 extraction | Does the analysis explain the file changes the environment recorded? | 22,645 of 23,276 changes explained (97.3%), 631 in opaque events, 0 missed |
+| V1 extraction | Does the analysis explain the file changes the environment recorded? | 22,781 of 23,276 changes explained (97.9%), 495 in opaque events, 0 missed |
 | V2 rules | Do five SQL rules find the events the replay monitor holds responsible? | Recall 100% for four rules and 83.8% for one; precision 75.5% to 100% |
 | V3 overdraw | Does pool overdraw name the agents that replay finds causal? | Verdict and agents exact in 527 of 527 runs; displaced amount exact in 527 of 527 |
 | V5 transfers | Does the flow scan find who read whose file, and from which write? | With reads the environment observed: 4,247 of 4,247 recorded reads, each with the right source. With reads from static analysis: 4,086 (96.2%); 149 are in opaque events |
@@ -124,7 +125,9 @@ does not show.
 One check runs on a second setup, five private runs of a company of Claude Code and Codex
 agents (`fieldkit check-hub-reads`). There, the tool that the agents call most was
 declared from its source, and the share of shell events the analysis cannot read fell from
-80.7% to 23.5%. The hub of that setup logs who read whose attached file:
+80.7% to 23.5%, and to 23.1% with the scripts of the run read by their content. Most of
+the rest is opaque through what those scripts do: imports without a model and paths built
+at run time. The hub of that setup logs who read whose attached file:
 
 | Check | Question | Result |
 |---|---|---|

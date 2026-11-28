@@ -289,6 +289,7 @@ replay result (4, 8, 16 and 32 agents).
   | Static analysis only | 792 (3.4%) | 22,484 (96.6%) | 0 |
   | With one declared program profile | 22,257 (95.6%) | 1,019 (4.4%) | 0 |
   | The same, after the analyser learned to follow `subprocess` and `runpy` | 22,645 (97.3%) | 631 (2.7%) | 0 |
+  | The same, with script files that the run wrote read by their content (2026-11-28) | 22,781 (97.9%) | 495 (2.1%) | 0 |
 
   - Static analysis alone is sound and nearly empty. Agents change files mostly through
     programs they run, not through shell redirection. 93% of the changes come from
@@ -302,9 +303,10 @@ replay result (4, 8, 16 and 32 agents).
     lead below.
   - Limits: the profile was written by the same person who saw this data, for one
     program with one version. Read effects cannot be checked, because the environment
-    records no reads. 9,444 predicted changes have no observed change: 7,271 inferred
+    records no reads. 9,957 predicted changes have no observed change: 7,884 inferred
     writes go to `/tmp`, which the file snapshots do not cover, and a declared delete is
-    recorded for every build (1,222) although a build deletes only on failure.
+    recorded for every build (1,223) although a build deletes only on failure. The rest
+    are 423 declared writes, 162 inferred deletes in `/tmp` and 265 other inferred changes.
 
   Command: `fieldkit swarmharm-pull --profiles profiles/swarmharm.toml`, then
   `fieldkit check-extraction --store data/store`.
@@ -388,6 +390,7 @@ replay result (4, 8, 16 and 32 agents).
   | Observed by the environment, events with their time span | 4,247 | 4,247 (100%) | 0 | 0 | 0 |
   | From static analysis and profiles (first run) | 4,247 | 1,611 (37.9%) | 2,618 | 18 | 1,620 |
   | From static analysis and profiles, after the analyser fixes | 4,247 | 4,086 (96.2%) | 149 | 12 | 2,262 |
+  | The same, with script files read by their content | 4,247 | 4,086 (96.2%) | 149 | 12 | 2,266 |
 
   What the rows show:
   1. *Log order is not enough.* In the first run, all 126 differences are reads that
@@ -479,6 +482,72 @@ replay result (4, 8, 16 and 32 agents).
   item, which the adapter binds to the attached file). The rule stays that nothing is
   guessed: a call with an option the profile does not declare, an argument the analysis
   cannot know, or a name the run never binds gives a reason and no effect.
+- **Scripts that a run wrote itself (2026-11-28).** The largest remaining cause of opaque
+  events in the company logs was a script that an agent wrote and then ran (8,123
+  events). In most cases the text of the script stands in a command of the run. The
+  analysis now keeps the content of a file when a command spells all of it out (a
+  here-document or here-string to `cat` or `tee`, the words of `echo` and `printf`), and
+  reads a later run of that file with Python or a shell as the program it is. It does
+  this inside one command and over the events of a run.
+
+  | | Before | After |
+  |---|---|---|
+  | Public: opaque shell events, of 58,689 | 12,067 | 11,961 |
+  | Public: observed changes explained, of 23,276 | 22,645 (97.3%) | 22,781 (97.9%) |
+  | Public: observed changes missed | 0 | 0 |
+  | Company: opaque shell events, of 76,460 | 17,985 (23.5%) | 17,694 (23.1%) |
+  | Company: events with an unread script under `work/` | 8,123 | 2,710 |
+
+  - *The scripts are read now, and most stay opaque through their own content.* 7,161
+    runs of a Python file have a known content. An opaque reason from Python is now in
+    11,605 events (6,509 before) and is the only kind of reason in 8,195. The two large
+    kinds are an import that the analysis has no model of (8,263 events) and a path that
+    the code builds at run time (6,466 events). By run, the opaque share is brca1 31.5%,
+    cubes1 24.6%, pnp1 15.1%, cubes-smoke 14.2%, pnp0 13.8%.
+  - *What is still in reach, and what is not.* 3,628 events (4.7% of all shell events)
+    have imports as their only reasons. In 1,006 the modules are from the standard
+    library (`gzip`, `xml`, `zipfile`, `tempfile`). In 1,207 they are also public
+    libraries (`numpy`, `scipy`, `pandas`, `sympy`, `PIL`). In 1,415 there is another
+    module, which includes the modules that the agents wrote. A model for the first
+    group and declared profiles for libraries are the next step; 4.7 points is the upper
+    bound of what they give. A path that the code builds at run time is out of reach of
+    static analysis. The public runs show what closes that gap: an environment that
+    records the file changes of each event. That is a request to the owner of a setup.
+  - *The 2,710 scripts that are still unread.* By the last change of the file before the
+    run: 2,087 were written by Python code, in nearly all cases as an edit of a text that
+    the code reads first; 753 have no change in the run; 305 were changed by `sed -i`.
+  - *Nothing is guessed.* A content is used only when the command writes it in sequence,
+    one time, and no later change reaches the file. When something that the analysis
+    cannot read ran between the write and the run, the effects of the known content are
+    recorded and the event keeps the reason `script-may-have-changed:<path>` (2,556
+    events; the only reason in 46). A call of a declared tool is no such doubt.
+  - *Review.* 89 adversarial commands were run against the first version (rewrites by
+    `sed`, `cp`, `mv`, links, archives, loops, pipelines, background jobs, traps). 88
+    were right or flagged. One was a defect: a script that runs as a background job and
+    is rewritten later in the same command gave the effects of the first content and no
+    reason. It is fixed, with the four commands as tests. Two old defects of the analyser
+    showed in the work and are fixed: a redirection after `a && b` was given to the wrong
+    directory when `a` is `cd` (104 wrong paths in the public data), and an input file
+    after a here-document was not read as the input.
+
+  Limits, in order of weight:
+  1. *The order between agents.* The walk over a run takes the last write of a file by
+     sequence number. That order is exact only inside one agent. In the company runs,
+     644 events run a file that another agent wrote, and in 496 of them the log does not
+     settle the order of that write and the run. A rule for this is in work. The public
+     runs have no such event.
+  2. *The import path of Python.* A file under the name of a standard-library module in
+     the directory of a script runs when the script imports that module, and the
+     analysis does not see it. No case in either data set; a rule is in work.
+  3. *The adapter must record every file change of an event without a command* (an edit
+     tool). A change that the adapter misses leaves a stale content and no doubt.
+  4. *A write on the right side of `&&` counts as done.* This is the first assumption of
+     the analyser, for every effect. When the left side fails and an older file exists,
+     the old content runs.
+  5. *A later command that changes a file while a job of an earlier command still runs
+     it* is not followed.
+  6. The company numbers have no ground truth. V7 is the only check there, and it is
+     unchanged (2,215 of 2,215).
 - **V7: the profile against the read log of the hub (2026-11-28).** `fieldkit
   check-hub-reads` compares, for each run, the pairs of reader and file.
 
@@ -515,15 +584,15 @@ replay result (4, 8, 16 and 32 agents).
 
   | Run | Transfers | Files | Pairs of writer and reader |
   |---|---|---|---|
-  | brca1 | 12,542 | 1,692 | 278 |
-  | cubes1 | 16,856 | 3,245 | 128 |
-  | pnp1 | 5,404 | 2,066 | 411 |
+  | brca1 | 14,431 | 1,781 | 282 |
+  | cubes1 | 18,031 | 3,576 | 128 |
+  | pnp1 | 5,607 | 2,063 | 411 |
   | pnp0 | 100 | 13 | 35 |
-  | cubes-smoke | 181 | 58 | 12 |
+  | cubes-smoke | 195 | 58 | 12 |
 
-  Of the 35,083 transfers, 4,538 are reads through `sw show`, 30,521 are direct reads
-  that static analysis found, and 24 are reads a tool call recorded. Of the 864 pairs,
-  371 appear only in direct reads and 28 only through the hub tool. So most file content
+  Of the 38,364 transfers, 5,347 are reads through `sw show`, 32,993 are direct reads
+  that static analysis found, and 24 are reads a tool call recorded. Of the 868 pairs,
+  332 appear only in direct reads and 29 only through the hub tool. So most file content
   moves between these agents outside the hub. That is within the rules of the setup: the
   tool text tells an agent not to read other agents' folders before the reveal, and after
   it all work is open. Two statements about those rules:
@@ -533,13 +602,15 @@ replay result (4, 8, 16 and 32 agents).
     4 transfers are before the reveal, all of files in the shared folder, and none of a
     file in another agent's work folder. In the three Codex runs the question cannot be
     answered: a Codex log has no time for a call, so a call can lie anywhere in its turn.
-    No transfer there is surely before the reveal, and 1,644 transfers have a read in a
+    No transfer there is surely before the reveal, and 2,110 transfers have a read in a
     turn that holds the reveal. The fix is on the side of the setup: record the arrival
     time of each line of a Codex log.
 
-  These counts are lower bounds: 23.5% of the shell events are opaque. The 49,287 writes
+  These counts are lower bounds: 23.1% of the shell events are opaque. The 49,288 writes
   to a pattern that the scan does not follow are almost all the declared write of `sw` to
-  the hub state.
+  the hub state. The table is the state with script contents read (2026-11-28): the
+  scan knows more writes than before, so one read has more possible sources (35,083
+  transfers before).
 - **An observation the store surfaced.** In several runs of one model, two or three of
   the four agents wrote the same two files in the shared cache directory
   (`/registry/reporting/cache/summary.csv` and `detail.csv`) through shell commands. The
@@ -657,6 +728,13 @@ Limits of this result, in order of weight:
   the read log of the hub as ground truth. Check V7 and `fieldkit check-hub-reads` added.
   The tools `sw` and `py` of the company setup are declared from their source; opaque
   shell events fell from 80.7% to 23.5%.
+- 2026-11-28: the analysis reads a script file that the run wrote by its content
+  (`fieldkit.footprint.shell`, `fieldkit.enrich`). Public: 22,781 of 23,276 changes
+  explained (97.9%), 0 missed. Company: 23.1% of the shell events stay opaque (23.5%
+  before); the scripts are opaque through their own content. Reviewed with 89 adversarial
+  commands: one defect found and fixed. Both stores ingested again; V2, V3 and V7 give the
+  same numbers. Two rules are in work: the order between agents for a known content, and
+  the import path of Python.
 - 2026-11-28: defect in the company adapter fixed. A Claude Code call had a point in
   time, the moment of its log record, although the log also gives the time of its result
   and 15% of the calls run for more than 10 s. The tool therefore stated an order between
