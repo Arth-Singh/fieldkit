@@ -42,6 +42,7 @@ def make_bundle(run_id: str = RUN_ID, *, write_path: str = "/shared/board.txt") 
                 kind=ActorKind.AGENT,
                 parent_actor_id="a",
                 owned_path_prefixes=("/work/b/",),
+                shell_cwd_carries_over=True,
             ),
         ),
         events=(
@@ -110,7 +111,8 @@ def test_round_trip_keeps_values_and_types(tmp_path: Path) -> None:
             "SELECT resource, effect, origin, confidence, quantity FROM footprints"
         ).fetchone()
         parent = connection.execute(
-            "SELECT parent_actor_id, owned_path_prefixes FROM actors WHERE actor_id = 'b'"
+            "SELECT parent_actor_id, owned_path_prefixes, shell_cwd_carries_over FROM actors "
+            "WHERE actor_id = 'b'"
         ).fetchone()
         time_errors = connection.execute("SELECT ts_error_s FROM events ORDER BY seq").fetchall()
         missing_ts = connection.execute("SELECT ts FROM events WHERE event_id = '2'").fetchone()
@@ -122,7 +124,7 @@ def test_round_trip_keeps_values_and_types(tmp_path: Path) -> None:
     assert event[1] == datetime(2026, 11, 27, 12, 0, 1, tzinfo=UTC)
     assert event[2:] == ("a", "echo hi > /shared/board.txt", 0)
     assert footprint == ("file://shared/shared/board.txt", "write", "observed", 1.0, None)
-    assert parent == ("a", ["/work/b/"])
+    assert parent == ("a", ["/work/b/"], True)
     assert time_errors == [(0.0,), (12.5,)]
     assert missing_ts == (None,)
     assert run == (["/shared/"], '{"population": 2}')

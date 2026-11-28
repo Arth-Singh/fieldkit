@@ -345,6 +345,13 @@ class ShellAnalysis:
     first for a module, with the modules that the source of such a run imports. The key None
     stands for a directory that is not known. A run that the analysis could not read is not
     in it: it has an opaque reason of its own.
+
+    `changes_directory` is true when the shell of the command may end in another working
+    directory than the one it started in: it ran `cd`, `pushd` or `popd` outside a subshell,
+    shell text that the analysis did not read, or sourced a file whose content came from an
+    earlier command (that content can still turn out to be in doubt). A shell that keeps its
+    directory from one command to the next then starts the next command in an unknown
+    directory.
     """
 
     effects: tuple[PathEffect, ...]
@@ -355,6 +362,7 @@ class ShellAnalysis:
     doubts: tuple[ScriptDoubt, ...] = ()
     given_runs: tuple[str, ...] = ()
     module_directories: Mapping[str | None, frozenset[str]] = field(default_factory=dict)
+    changes_directory: bool = False
 
 
 def exec_reason(path: str) -> str:
@@ -415,6 +423,7 @@ def analyse(
     command: str,
     *,
     cwd: str = "/",
+    cwd_reason: str | None = None,
     launchers: Sequence[tuple[str, str]] = (),
     files: Mapping[str, str] | None = None,
     changed: Container[str] = (),
@@ -422,7 +431,9 @@ def analyse(
     """Analyse one shell command string. Never raises.
 
     `cwd` is the directory the command starts in. When it is not absolute the start directory
-    is unknown, and every relative path is reported as unresolved.
+    is unknown, and every relative path is reported as unresolved. `cwd_reason` then names
+    why: a relative path in the start directory gives that reason in place of
+    `unresolved:<path>`.
 
     `launchers` declares program files that start a known command with the same arguments.
     Each entry is a pattern for `fieldkit.resources.path_matches` and a command name. The
@@ -437,15 +448,20 @@ def analyse(
     changed since: a run of such a file is analysed with the given text and has the reason
     `changed_script_reason(path)`.
     """
-    analyser = _Analyser(_normalise_directory(cwd), tuple(launchers), files or {}, changed)
+    start = _normalise_directory(cwd)
+    analyser = _Analyser(start, tuple(launchers), files or {}, changed)
+    if start is None:
+        analyser.start_in_unknown_directory(cwd_reason)
     try:
         analyser.run_source(command, Stdin(StdinKind.INHERITED))
     except RecursionError:
         analyser.add_opaque(OPAQUE_NESTING_LIMIT)
+        analyser.stop_early()
     except Exception as error:
         # The contract is that `analyse` never raises. An unexpected error is not hidden: it
         # becomes an opaque reason, so the caller knows that the result is incomplete.
         analyser.add_opaque(f"internal-error:{type(error).__name__}")
+        analyser.stop_early()
     return analyser.result()
 
 
@@ -879,12 +895,17 @@ _Environment = Mapping[str, _Value]
 class _State:
     """What the analysis knows at one point of the command.
 
-    `cwd` is None when the directory is unknown. A variable maps to None when it is assigned
-    but its value is unknown. A variable that is not in the map was never assigned in the
-    command, so its value comes from the environment and is unknown as well.
+    `cwd` is None when the directory is unknown. `cwd_reason` is then the reason for a
+    relative path, when the directory is the unknown one the command started in.
+    `changed_directory` is true when this shell changed its directory, or may have. A
+    variable maps to None when it is assigned but its value is unknown. A variable that is
+    not in the map was never assigned in the command, so its value comes from the environment
+    and is unknown as well.
     """
 
     cwd: str | None
+    cwd_reason: str | None = None
+    changed_directory: bool = False
     variables: dict[str, _Value] = field(default_factory=dict)
     exported: set[str] = field(default_factory=set)
     functions: dict[str, _Function] = field(default_factory=dict)
@@ -892,10 +913,18 @@ class _State:
     def fork(self) -> _State:
         return _State(
             cwd=self.cwd,
+            cwd_reason=self.cwd_reason,
+            changed_directory=self.changed_directory,
             variables=dict(self.variables),
             exported=set(self.exported),
             functions=dict(self.functions),
         )
+
+    def move(self, cwd: str | None) -> None:
+        """The shell changed its directory, or may have: `cwd` is the new one, if known."""
+        self.cwd = cwd
+        self.cwd_reason = None
+        self.changed_directory = True
 
 
 def _sets_parameters(arguments: Sequence[Argument]) -> bool:
@@ -935,6 +964,9 @@ def _merge_states(states: Sequence[_State]) -> _State:
     """Keep what all the given states agree on. Everything else becomes unknown."""
     first = states[0]
     merged = _State(cwd=first.cwd if all(state.cwd == first.cwd for state in states) else None)
+    if all(state.cwd_reason == first.cwd_reason for state in states):
+        merged.cwd_reason = first.cwd_reason
+    merged.changed_directory = any(state.changed_directory for state in states)
     for state in states:
         merged.exported |= state.exported
         merged.functions.update(state.functions)
@@ -1200,6 +1232,8 @@ class _Analyser:
         self._hosts: dict[str, None] = {}
         self._calls: dict[ProgramCall, None] = {}
         self._state = _State(cwd=cwd)
+        # True when the analysis stopped before the end of the command.
+        self._stopped_early = False
         self._source = _Source(b"")
         self._depth = 0
         self._shell_depth = 0
@@ -1264,6 +1298,7 @@ class _Analyser:
         for name in self._shadowed_modules():
             opaque.setdefault(import_shadowed_reason(name))
         return ShellAnalysis(
+            changes_directory=self._state.changed_directory or self._stopped_early,
             effects=tuple(self._effects),
             opaque=tuple(opaque),
             hosts=tuple(self._hosts),
@@ -1341,8 +1376,25 @@ class _Analyser:
             return None
         path = self._absolute(argument.value)
         if path is None:
-            self.add_opaque(f"unresolved:{brief(argument.value)}")
+            self.add_opaque(self._state.cwd_reason or f"unresolved:{brief(argument.value)}")
         return path
+
+    def start_in_unknown_directory(self, reason: str | None) -> None:
+        """The command starts in an unknown directory, for `reason` (see `analyse`)."""
+        self._state.cwd = None
+        self._state.cwd_reason = reason
+
+    def _skip(self, reason: str) -> None:
+        """Report a part of the shell text that the analysis does not read.
+
+        The part runs in the current shell, so it may change the directory.
+        """
+        self.add_opaque(reason)
+        self._state.changed_directory = True
+
+    def stop_early(self) -> None:
+        """The analysis ends before the end of the command: the rest can change anything."""
+        self._stopped_early = True
 
     def _absolute(self, value: str) -> str | None:
         """Return the absolute path that `value` names, or None when the directory is unknown."""
@@ -1477,8 +1529,16 @@ class _Analyser:
                 part.used.setdefault(part.element, set()).add(path)
         if causes:
             self._doubt_script(path, causes)
+        if interpreter is Interpreter.SOURCED and (causes or path not in self._files.written):
+            # The file runs in the current shell. Its content came from an earlier command or
+            # is in doubt, and a later check can still find the content in doubt (see
+            # `fieldkit.enrich`), so the real file may change the directory.
+            self._state.changed_directory = True
         if self._shell_depth >= _MAX_SHELL_DEPTH:
-            self.add_opaque(OPAQUE_NESTING_LIMIT)
+            if interpreter is Interpreter.SOURCED:
+                self._skip(OPAQUE_NESTING_LIMIT)
+            else:
+                self.add_opaque(OPAQUE_NESTING_LIMIT)
         elif interpreter is Interpreter.PYTHON:
             words_of_call = None if arguments is None else _call_words([program, *arguments])
             self._shell_depth += 1
@@ -1576,12 +1636,12 @@ class _Analyser:
 
     def change_directory(self, target: Argument | None) -> None:
         if target is None:
-            self._state.cwd = None
+            self._state.move(None)
         elif target.is_glob:
             self.add_opaque(f"unresolved:{brief(target.source)}")
-            self._state.cwd = None
+            self._state.move(None)
         elif target.value != "":
-            self._state.cwd = self.resolve(target)
+            self._state.move(self.resolve(target))
 
     def forget_variables(self, names: Iterable[str] | None) -> None:
         for name in self._state.variables if names is None else names:
@@ -1599,7 +1659,7 @@ class _Analyser:
         self._shell_depth += 1
         try:
             if has_lost_text:
-                self.add_opaque(OPAQUE_PARSE_ERROR)
+                self._skip(OPAQUE_PARSE_ERROR)
             self._block(root.children, stdin)
         finally:
             self._source, self._has_lost_text = saved
@@ -1620,7 +1680,10 @@ class _Analyser:
                 self._weaken(_Mutations(all_variables=True, directory=True))
             return
         if self._shell_depth >= _MAX_SHELL_DEPTH:
-            self.add_opaque(OPAQUE_NESTING_LIMIT)
+            if isolated:
+                self.add_opaque(OPAQUE_NESTING_LIMIT)
+            else:
+                self._skip(OPAQUE_NESTING_LIMIT)
             return
         if not isolated:
             self.run_source(text, stdin)
@@ -1723,6 +1786,7 @@ class _Analyser:
         if command.inherits_environment:
             child = self._child_state(environment)
         child.cwd = directory
+        child.cwd_reason = None if command.has_unknown_cwd else saved.cwd_reason
         self._state = child
         try:
             if command.form is CommandForm.SCRIPT:
@@ -1752,7 +1816,12 @@ class _Analyser:
         """Return the state a child shell starts with: only exported variables are passed on."""
         variables = {name: self._state.variables.get(name) for name in self._state.exported}
         variables.update(environment)
-        return _State(cwd=self._state.cwd, variables=variables, exported=set(variables))
+        return _State(
+            cwd=self._state.cwd,
+            cwd_reason=self._state.cwd_reason,
+            variables=variables,
+            exported=set(variables),
+        )
 
     # -- text ---------------------------------------------------------------------------
 
@@ -1806,14 +1875,14 @@ class _Analyser:
             return
         handler = self._handlers.get(node.type)
         if handler is None:
-            self.add_opaque(f"unmodelled:{node.type}")
+            self._skip(f"unmodelled:{node.type}")
             return
         self._statements += 1
         if self._statements > _MAX_STATEMENTS:
-            self.add_opaque(OPAQUE_ANALYSIS_LIMIT)
+            self._skip(OPAQUE_ANALYSIS_LIMIT)
             return
         if self._depth >= _MAX_DEPTH:
-            self.add_opaque(OPAQUE_NESTING_LIMIT)
+            self._skip(OPAQUE_NESTING_LIMIT)
             return
         self._depth += 1
         try:
@@ -2010,7 +2079,7 @@ class _Analyser:
 
     def _call_function(self, name: str, function: _Function, stdin: Stdin) -> None:
         if name in self._active_functions:
-            self.add_opaque(OPAQUE_RECURSION)
+            self._skip(OPAQUE_RECURSION)
             return
         saved = self._source
         self._source = function.source
@@ -2531,7 +2600,7 @@ class _Analyser:
         """Mark what `mutations` names as unknown."""
         self.forget_variables(None if mutations.all_variables else mutations.names)
         if mutations.directory:
-            self._state.cwd = None
+            self._state.move(None)
 
     # -- redirections -------------------------------------------------------------------
 

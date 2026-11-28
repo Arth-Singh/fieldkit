@@ -27,6 +27,7 @@ from fieldkit.footprint import (
     WrittenFile,
     analyse,
 )
+from fieldkit.footprint import shell as shell_module
 from fieldkit.footprint.inline_python import (
     LOADED_AT_START,
     module_of_entry,
@@ -3548,6 +3549,113 @@ def test_glob_sources_give_glob_destinations() -> None:
         PathEffect("/work/src/*.py", R, "cmd.cp.source", is_glob=True),
         PathEffect("/backup/*.py", W, "cmd.cp.dest", is_glob=True),
     )
+
+
+@pytest.mark.parametrize(
+    ("command", "changes"),
+    [
+        ("cd sub", True),
+        ("pushd sub", True),
+        ("popd", True),
+        ("cd sub; cd ..", True),
+        ("builtin cd sub", True),
+        ("if [ -d sub ]; then cd sub; fi", True),
+        ("cd sub; if true; then ls; else ls -a; fi", True),
+        ("f() { cd sub; }; f", True),
+        ("for d in a b; do ls; done; cd sub", True),
+        ('eval "$STEP"', True),
+        (". ./env.sh", True),
+        ("f() { f; }; f", True),
+        ("echo $((", True),
+        ("ls; cat a", False),
+        ("( cd sub; ls )", False),
+        ("ls $(cd sub; pwd)", False),
+        ("cd sub | cat", False),
+        ("bash -c 'cd sub'", False),
+        ("f() { cd sub; }", False),
+        ("cat <(cd sub; ls)", False),
+        ("python3 -c 'import os; os.chdir(\"/srv\")'", False),
+    ],
+)
+def test_a_command_says_when_its_shell_may_end_in_another_directory(
+    command: str, changes: bool
+) -> None:
+    assert run(command).changes_directory is changes
+
+
+def _calls(depth: int) -> str:
+    """Return functions whose last one runs 10 ** `depth` statements."""
+    calls = "".join(f"f{level}() {{ {f'f{level - 1}; ' * 10}}}; " for level in range(1, depth + 1))
+    return "f0() { :; }; " + calls + f"f{depth}"
+
+
+def _sourced_chain(last: str) -> str:
+    """Return a command that sources files 7 deep, the deepest at the nesting limit, which runs
+    `last` there."""
+    chain = "".join(f"echo 'source s{level + 1}.sh' > s{level}.sh; " for level in range(1, 7))
+    return chain + f"echo '{last}' > s7.sh; echo ls > a.sh; source s1.sh"
+
+
+@pytest.mark.parametrize(
+    ("command", "files", "changes"),
+    [
+        ("source a.sh", {"/work/a.sh": "ls"}, True),
+        ("echo ls > a.sh; source a.sh", {}, False),
+        ("echo ls > a.sh; python3 x.py; source a.sh", {}, True),
+        ("echo 'source a.sh' > a.sh; source a.sh", {}, True),
+        ("echo 'bash a.sh' > a.sh; bash a.sh", {}, False),
+        ("bash a.sh", {"/work/a.sh": "cd /srv"}, False),
+        ("{ " * 60 + "ls; " + "}; " * 60, {}, True),
+        ("( " * 60 + "ls" + " )" * 60, {}, False),
+        (_calls(6) + "; ls", {}, True),
+        (_sourced_chain("eval ls"), {}, True),
+        (_sourced_chain("bash -c ls"), {}, False),
+        (_sourced_chain("bash a.sh"), {}, False),
+    ],
+)
+def test_shell_text_that_runs_here_and_is_not_read_may_change_the_directory(
+    command: str, files: dict[str, str], changes: bool
+) -> None:
+    result = analyse(command, cwd="/work", launchers=[], files=files)
+    assert result.changes_directory is changes
+
+
+def test_a_relative_path_in_an_unknown_start_directory_gives_the_reason_of_the_caller() -> None:
+    command = (
+        "cat x; ( cat y ); bash -c 'cat v'; python3 -c \"open('u').read()\"; "
+        'cd /srv; cat z; cd "$D"; cat w'
+    )
+    result = analyse(command, cwd="", cwd_reason="moved", launchers=[])
+    assert effects_of(result) == {(R, "/srv/z")}
+    assert result.opaque == ("moved", "unresolved:$D", "unresolved:w")
+    without_reason = analyse("cat x", cwd="", launchers=[])
+    assert without_reason.opaque == ("unresolved:x",)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "if [ -f /a ]; then ls /; fi; cat x",
+        python_heredoc("import subprocess\nsubprocess.run('cat x', shell=True)"),
+        python_heredoc("import subprocess\nsubprocess.run('cat x', shell=True, env={})"),
+    ],
+)
+def test_the_reason_of_an_unknown_start_directory_reaches_every_part_that_starts_there(
+    command: str,
+) -> None:
+    assert analyse(command, cwd="", cwd_reason="moved", launchers=[]).opaque == ("moved",)
+
+
+def test_an_analysis_that_stops_early_may_have_changed_the_directory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail(*_: object) -> None:
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(shell_module._Analyser, "run_source", fail)
+    result = run("ls")
+    assert result.opaque == ("internal-error:RuntimeError",)
+    assert result.changes_directory
 
 
 def test_directories_above_are_made_from_the_top_and_removed_from_the_bottom() -> None:

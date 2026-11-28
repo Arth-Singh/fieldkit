@@ -66,6 +66,11 @@ EXTRACTOR = "shell.static"
 PROFILE_EXTRACTOR = "profile"
 OPAQUE_LABEL = "shell.opaque"
 CHANGE_EFFECTS = (Effect.WRITE.value, Effect.DELETE.value)
+# The reason for a relative path of a command that starts where an earlier command of the same
+# shell may have moved it (see `Actor.shell_cwd_carries_over`).
+CWD_MAY_HAVE_CHANGED = "cwd-may-have-changed"
+# A start directory that `analyse` reads as unknown: it is not absolute.
+_UNKNOWN_DIRECTORY = ""
 
 
 def modified_program_reason(path: str) -> str:
@@ -119,6 +124,12 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
     the profile declares reaches the file. The contents live only during this call: no
     footprint or annotation holds one.
 
+    When the shell of an actor keeps its directory from one command to the next
+    (`Actor.shell_cwd_carries_over`), each event of the actor after one that may have changed
+    the directory (see `ShellAnalysis.changes_directory`) starts in an unknown directory: a
+    relative path in it gives the reason `CWD_MAY_HAVE_CHANGED`. The new directory is never
+    guessed, also when the command named it.
+
     The walk takes `seq` as the order of the events. `seq` is exact between the events of
     one actor. Between two actors only the time spans say which event came first (see
     `fieldkit.model.Event`). So a pass after the walk looks again at each run of a file
@@ -142,6 +153,9 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
     """
     run = bundle.run
     cwd = run.shell_cwd or "/"
+    carries_over = {actor.actor_id for actor in bundle.actors if actor.shell_cwd_carries_over}
+    # The actors whose shell may have left the directory it started in.
+    moved: set[str] = set()
     footprints: list[Footprint] = []
     # `seq` of an event -> its opaque reasons.
     opaque: dict[int, list[str]] = {}
@@ -166,13 +180,17 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
         changes.advance(event.seq)
         contents.advance(event.seq)
         namespaces = _reachable_namespaces(event.actor_id)
+        has_moved = event.actor_id in moved
         analysis = analyse(
             event.command,
-            cwd=cwd,
+            cwd=_UNKNOWN_DIRECTORY if has_moved else cwd,
+            cwd_reason=CWD_MAY_HAVE_CHANGED if has_moved else None,
             launchers=launchers,
             files=contents.known(namespaces),
             changed=contents.doubted(namespaces),
         )
+        if event.actor_id in carries_over and analysis.changes_directory:
+            moved.add(event.actor_id)
         for path in analysis.given_runs:
             resource, _ = file_resource(path, event.actor_id, run.shared_path_prefixes)
             known_runs.append(_KnownRun(event.seq, path, resource, contents.written_at(resource)))

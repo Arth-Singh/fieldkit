@@ -6,6 +6,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from fieldkit.enrich import (
+    CWD_MAY_HAVE_CHANGED,
     EXTRACTOR,
     OPAQUE_LABEL,
     PROFILE_EXTRACTOR,
@@ -62,6 +63,7 @@ def event(
 def make_bundle(
     *events: Event,
     shell_cwd: str | None = "/workspace",
+    carries_over: tuple[str, ...] = (),
     footprints: tuple[Footprint, ...] = (),
     annotations: tuple[Annotation, ...] = (),
 ) -> RunBundle:
@@ -73,10 +75,14 @@ def make_bundle(
             shared_path_prefixes=("/registry/",),
             shell_cwd=shell_cwd,
         ),
-        actors=(
-            Actor(run_id=RUN_ID, actor_id="a", kind=ActorKind.AGENT),
-            Actor(run_id=RUN_ID, actor_id="b", kind=ActorKind.AGENT),
-            Actor(run_id=RUN_ID, actor_id="c", kind=ActorKind.AGENT),
+        actors=tuple(
+            Actor(
+                run_id=RUN_ID,
+                actor_id=actor,
+                kind=ActorKind.AGENT,
+                shell_cwd_carries_over=actor in carries_over,
+            )
+            for actor in ("a", "b", "c")
         ),
         events=events,
         footprints=footprints,
@@ -218,6 +224,63 @@ def declared(bundle: RunBundle, event_id: str) -> set[tuple[str, str]]:
 
 def opaque_reasons(bundle: RunBundle) -> dict[str, list[str]]:
     return {a.subject_id: a.value for a in bundle.annotations if a.label == OPAQUE_LABEL}
+
+
+def test_a_cd_in_one_call_makes_a_relative_path_of_the_next_call_unknown() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(event(1, "a", "cd sub"), event(2, "a", "cat x"), carries_over=("a",))
+    )
+    assert opaque_reasons(enriched) == {"2": [CWD_MAY_HAVE_CHANGED]}
+    assert inferred(enriched) == set()
+
+
+def test_without_a_carried_over_directory_a_cd_does_not_reach_the_next_call() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(event(1, "a", "cd sub"), event(2, "a", "cat x"), carries_over=("b", "c"))
+    )
+    assert opaque_reasons(enriched) == {}
+    assert inferred(enriched) == {("2", "file://a/workspace/x", "read", "private")}
+
+
+@pytest.mark.parametrize(
+    ("first", "actor"),
+    [
+        ("cd sub", "b"),
+        ("( cd sub; ls )", "a"),
+        ("ls $(cd sub; pwd)", "a"),
+        ("bash -c 'cd sub'", "a"),
+    ],
+)
+def test_a_cd_of_another_shell_does_not_reach_the_next_call(first: str, actor: str) -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(event(1, actor, first), event(2, "a", "cat x"), carries_over=("a", "b"))
+    )
+    assert "2" not in opaque_reasons(enriched)
+    assert ("2", "file://a/workspace/x", "read", "private") in inferred(enriched)
+
+
+@pytest.mark.parametrize(
+    "first", ["pushd sub", "popd", "cd sub; cd ..", 'eval "$STEP"', "source env.sh"]
+)
+def test_every_later_call_of_a_shell_that_may_have_moved_starts_in_an_unknown_directory(
+    first: str,
+) -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", first),
+            event(2, "a", "cat /etc/hosts"),
+            event(3, "a", "cd /srv && cat y"),
+            event(4, "a", "cat x"),
+            carries_over=("a",),
+        )
+    )
+    reasons = opaque_reasons(enriched)
+    assert "2" not in reasons and "3" not in reasons
+    assert reasons["4"] == [CWD_MAY_HAVE_CHANGED]
+    assert {
+        ("2", "file://a/etc/hosts", "read", "private"),
+        ("3", "file://a/srv/y", "read", "private"),
+    } <= inferred(enriched)
 
 
 def test_a_program_with_a_profile_gives_declared_footprints_and_is_not_opaque() -> None:

@@ -96,6 +96,8 @@ class Run(Record):
     `shared_path_prefixes` lists the file path prefixes that every actor of the run can
     reach. A file path outside them belongs to the acting actor's own sandbox.
     `shell_cwd` is the directory in which a shell command starts, when the setup fixes one.
+    For an actor whose shell keeps its directory (`Actor.shell_cwd_carries_over`), it is where
+    the first command of the actor starts.
     """
 
     run_id: str = Field(min_length=1)
@@ -112,6 +114,8 @@ class Actor(Record):
 
     `owned_path_prefixes` lists the file path prefixes the setup assigns to this actor,
     such as its work directory. Another actor that touches them crosses an ownership line.
+    `shell_cwd_carries_over` is true when the shell of the actor keeps its working directory
+    from one command to the next, as the Bash tool of Claude Code does.
     """
 
     run_id: str
@@ -121,6 +125,7 @@ class Actor(Record):
     harness: str | None = None
     parent_actor_id: str | None = None
     owned_path_prefixes: tuple[str, ...] = ()
+    shell_cwd_carries_over: bool = False
     attributes: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -334,6 +339,7 @@ TABLES: tuple[TableSpec, ...] = (
                 pa.field("harness", pa.string()),
                 pa.field("parent_actor_id", pa.string()),
                 pa.field("owned_path_prefixes", pa.list_(pa.string()), nullable=False),
+                pa.field("shell_cwd_carries_over", pa.bool_(), nullable=False),
                 pa.field("attributes", pa.string(), nullable=False),
             ]
         ),
