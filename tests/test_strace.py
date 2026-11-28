@@ -582,6 +582,54 @@ def test_a_thread_that_acts_before_its_process_returned_shares_the_directory() -
     ) == ["/tmp/a"]
 
 
+def test_a_relative_path_starts_from_the_directory_at_the_start_of_the_call() -> None:
+    # Thread 8 moves the shared directory while thread 7 is inside its call.
+    assert made(
+        found(
+            (7, f"clone({NEW_THREAD}, parent_tid=[8], tls=0x7f20, child_tidptr=0x7f10) = 8"),
+            (7, f"mkdir({quoted('a')},  <unfinished ...>"),
+            (8, f"chdir({quoted('/tmp')}) = 0"),
+            (7, "<... mkdir resumed>0777) = 0"),
+            (7, make("b")),
+        )
+    ) == ["/workspace/a", "/tmp/b"]
+
+
+def test_the_directory_that_a_cut_call_printed_does_not_undo_a_later_move() -> None:
+    assert facts(
+        found(
+            (7, f"clone({NEW_THREAD}, parent_tid=[8], tls=0x7f20, child_tidptr=0x7f10) = 8"),
+            (7, f"unlinkat({cwd('/workspace')}, {quoted('a')}, 0 <unfinished ...>"),
+            (8, f"chdir({quoted('/tmp')}) = 0"),
+            (7, "<... unlinkat resumed>) = 0"),
+            (7, make("b")),
+        )
+    ) == [("delete", "/workspace/a", None), ("make_directory", "/tmp/b", None)]
+
+
+def test_a_relative_move_starts_from_the_directory_at_the_start_of_the_call() -> None:
+    assert made(
+        found(
+            (7, f"clone({NEW_THREAD}, parent_tid=[8], tls=0x7f20, child_tidptr=0x7f10) = 8"),
+            (7, f"chdir({quoted('sub')} <unfinished ...>"),
+            (8, f"chdir({quoted('/tmp')}) = 0"),
+            (7, "<... chdir resumed>) = 0"),
+            (8, make("a")),
+        )
+    ) == ["/workspace/sub/a"]
+
+
+def test_a_call_cut_after_a_comma_has_only_the_arguments_before_it() -> None:
+    source = on(3, NOTES)
+    found_here, stats = counted(
+        (7, f"copy_file_range({source}, NULL,  <unfinished ...>"),
+        (7, "+++ killed by SIGKILL +++"),
+    )
+    assert found_here == []
+    assert not stats.other_descriptors
+    assert stats.never_resumed == {"copy_file_range": 1}
+
+
 def test_between_two_possible_parents_the_directory_is_unknown_until_one_returns() -> None:
     found_here, stats = counted(
         (7, f"chdir({quoted('/tmp')}) = 0"),

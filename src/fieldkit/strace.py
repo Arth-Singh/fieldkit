@@ -34,8 +34,8 @@ What an operation states, and what it does not:
   `truncate` means that the file is empty after the open, whether it was there or not.
 - A path that the kernel printed (a descriptor, or the result of an open) is the real
   path. A path that only the call names (`rename`, `unlink`, `mkdir`, `execve`, `chmod`)
-  is made absolute with the working directory of the process and normalized by its text,
-  so symbolic links are not followed there.
+  is made absolute with the working directory that the process had when the call
+  started, and normalized by its text, so symbolic links are not followed there.
 - A mapping is reported when it is made. A later `mprotect` has no descriptor and is not
   seen.
 """
@@ -231,6 +231,8 @@ class _Waiting:
     name: bytes
     # The text up to the cut, without content. None for a call that gives nothing.
     head: bytes | None
+    # The working directory of the process when the call started.
+    directory: str | None
 
 
 @dataclass(slots=True)
@@ -247,6 +249,10 @@ class _Call:
     start_us: int
     end_us: int
     name: str
+    # The working directory of the process when the call started.
+    directory: str | None
+    # False for a call that another process cut.
+    one_line: bool = False
     text: bytes = b""
     # The arguments are text[begin:end].
     begin: int = 0
@@ -318,7 +324,7 @@ def _arguments(text: bytes, begin: int, end: int, count: int) -> list[bytes]:
         match = _BREAK.search(text, position, end)
         if match is None:
             last = text[start:end].strip()
-            if last or found:
+            if last:
                 found.append(last)
             break
         position = match.end()
@@ -465,7 +471,9 @@ class _Parser:
             rule = self.rules.get(name)
             if rule is None or waiting.head is None:
                 return self._returned(name)
-            call = _Call(waiting.line, pid, process, waiting.start_us, at, name.decode())
+            call = _Call(
+                waiting.line, pid, process, waiting.start_us, at, name.decode(), waiting.directory
+            )
             return self._run(rule, call, waiting.head + line[resumed.end() :], 0)
         named = _CALL.match(line, start)
         if named is None:
@@ -478,13 +486,14 @@ class _Parser:
             kept = None
             if rule is not None:
                 kept = _without_content(line, start, len(line) - len(_UNFINISHED))
-            process.waiting = _Waiting(number, at, name, kept)
+            process.waiting = _Waiting(number, at, name, kept, process.directory.path)
             if name in _CLONES:
                 self.cloning[pid] = b"CLONE_FS" in line
             return ()
         if rule is None:
             return self._returned(name)
-        return self._run(rule, _Call(number, pid, process, at, at, name.decode()), line, start)
+        call = _Call(number, pid, process, at, at, name.decode(), process.directory.path, True)
+        return self._run(rule, call, line, start)
 
     def finish(self) -> Iterator[Operation]:
         """The calls that the log ended in."""
@@ -537,7 +546,7 @@ class _Parser:
         rule = self.rules.get(waiting.name)
         if rule is None or waiting.head is None:
             return ()
-        call = _Call(waiting.line, pid, process, waiting.start_us, at, title)
+        call = _Call(waiting.line, pid, process, waiting.start_us, at, title, waiting.directory)
         call.text = waiting.head
         call.begin = len(waiting.name) + 1
         call.end = len(waiting.head)
@@ -685,16 +694,25 @@ class _Parser:
         return printed.decode("ascii", "replace")
 
     def _base(self, call: _Call, directory: bytes | None) -> str | None:
-        """The directory that a relative path of the call starts from."""
+        """The directory that a relative path of the call starts from.
+
+        Without a directory descriptor it is the working directory that the process had
+        when the call started. `AT_FDCWD<PATH>` is that directory in the words of the
+        kernel. It also corrects what is known of the process, unless the call was cut:
+        then another thread can have changed the directory since.
+        """
         process = call.process
+        known = call.directory if call.directory is not None else process.directory.path
         if directory is None:
-            return process.directory.path
+            return known
         place, path = self._place(_annotation(directory))
-        if directory.startswith(b"AT_FDCWD"):
-            if place == _FILE:
-                process.directory.path = path
-            return process.directory.path
-        return path if place == _FILE else None
+        if not directory.startswith(b"AT_FDCWD"):
+            return path if place == _FILE else None
+        if place != _FILE:
+            return known
+        if call.one_line:
+            process.directory.path = path
+        return path
 
     def _resolved(self, call: _Call, directory: bytes | None, path: str) -> str:
         """The absolute path that a path argument names.
@@ -996,11 +1014,11 @@ class _Parser:
             return ()
         (name,) = call.arguments(1)
         path = _string(name)
-        directory = call.process.directory
+        base = self._base(call, None)
         if path.startswith("/"):
-            directory.path = _normal(path)
-        elif directory.path is not None:
-            directory.path = _normal(f"{directory.path}/{path}")
+            call.process.directory.path = _normal(path)
+        elif base is not None:
+            call.process.directory.path = _normal(f"{base}/{path}")
         return ()
 
     def _change_directory_by_descriptor(self, call: _Call) -> Sequence[Operation]:
