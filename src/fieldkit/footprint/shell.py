@@ -79,6 +79,19 @@ File contents:
   changes the file or has an opaque reason, the command has the reason
   `script-may-have-changed:<path>`: the other content can be the one that ran. A change by a
   later command, while a job of this command still runs the file, is not followed.
+
+The import path of Python. A Python run looks for a module first in one directory: the
+directory of the program file, or the working directory for `-c`, `-m` and source from
+standard input. With `-I` or `-P` it has no such directory. A file in that directory with
+the name of a module takes the place of the module (see `fieldkit.footprint.inline_python`
+for the rule and its limits). When the command itself writes or deletes such a file, before
+or after the run, it has the reason `python:import-shadowed:<name>`. The directory is not
+known when the working directory is not known, or when the source of a run with `-c` or from
+standard input changes the working directory or runs another program file inside the
+interpreter. Then a changed file with the name of a module in any directory counts. A change
+through a pattern, or of a directory as a whole, is not counted. The result names the
+directories (`module_directories`), so that a caller can do the same test with the changes
+of earlier commands.
 """
 
 from __future__ import annotations
@@ -104,6 +117,7 @@ from fieldkit.footprint.commands import (
     RULE_UNKNOWN_COMMAND_ARGUMENT,
     SYSTEM_BINARY_DIRECTORIES,
     Argument,
+    ImportDirectory,
     Interpreter,
     PathList,
     Stdin,
@@ -118,6 +132,9 @@ from fieldkit.footprint.inline_python import (
     CommandForm,
     PythonCommand,
     analyse_python,
+    import_shadowed_reason,
+    module_of_entry,
+    shadowed_modules,
     url_host,
 )
 from fieldkit.model import Effect
@@ -320,6 +337,11 @@ class ShellAnalysis:
     `CONTENT_KEEPING_RULES`. `doubts` has one entry for each cause of a reason
     `changed_script_reason(path)` in `opaque`. `given_runs` names each path of the given
     contents that the command ran with the given text, each one time, in first-seen order.
+
+    `module_directories` has each directory in which a Python run of the command looks
+    first for a module, with the modules that the source of such a run imports. The key None
+    stands for a directory that is not known. A run that the analysis could not read is not
+    in it: it has an opaque reason of its own.
     """
 
     effects: tuple[PathEffect, ...]
@@ -329,6 +351,7 @@ class ShellAnalysis:
     files: Mapping[str, WrittenFile] = field(default_factory=dict)
     doubts: tuple[ScriptDoubt, ...] = ()
     given_runs: tuple[str, ...] = ()
+    module_directories: Mapping[str | None, frozenset[str]] = field(default_factory=dict)
 
 
 def exec_reason(path: str) -> str:
@@ -358,6 +381,21 @@ def change_reaches(changed: str, is_pattern: bool, path: str) -> bool:
         return False
     parts = path.split("/")
     return any(path_matches(changed, "/".join(parts[:end])) for end in range(len(parts), 1, -1))
+
+
+def _entries_below(directory: str | None, paths: Iterable[str]) -> Iterator[str]:
+    """Yield the entry of `directory` through which each path below the directory goes.
+
+    For a directory that is not known, every name on a path can be such an entry.
+    """
+    if directory is None:
+        for path in paths:
+            yield from filter(None, path.split("/"))
+        return
+    prefix = directory.rstrip("/") + "/"
+    for path in paths:
+        if path.startswith(prefix) and len(path) > len(prefix):
+            yield path[len(prefix) :].partition("/")[0]
 
 
 def pattern_start(pattern: str) -> str:
@@ -1011,6 +1049,18 @@ class _Files:
         return self._written
 
 
+@dataclass(frozen=True)
+class _ModuleSearch:
+    """The directory in which one Python run looks first for a module.
+
+    `directory` is None when it is not known. `is_current` is set when the entry is the
+    working directory at the time of each import, which the source can change.
+    """
+
+    directory: str | None
+    is_current: bool = False
+
+
 class _PartKind(Enum):
     """Why a part of the command does not run exactly one time, in sequence."""
 
@@ -1161,6 +1211,9 @@ class _Analyser:
         self._doubts: dict[ScriptDoubt, None] = {}
         # The files that ran with a content from the caller.
         self._given_runs: dict[str, None] = {}
+        # Directory in which a Python run looks first for a module -> the modules that the
+        # source of such a run imports. None is a directory that is not known.
+        self._module_directories: dict[str | None, dict[str, None]] = {}
         # The parts that are analysed now, the outer one first.
         self._parts: list[_Part] = []
         # False from the point after which a write is not certain to run in sequence.
@@ -1204,9 +1257,12 @@ class _Analyser:
         return self._clock
 
     def result(self) -> ShellAnalysis:
+        opaque = dict(self._opaque)
+        for name in self._shadowed_modules():
+            opaque.setdefault(import_shadowed_reason(name))
         return ShellAnalysis(
             effects=tuple(self._effects),
-            opaque=tuple(self._opaque),
+            opaque=tuple(opaque),
             hosts=tuple(self._hosts),
             calls=tuple(self._calls),
             files={
@@ -1215,7 +1271,30 @@ class _Analyser:
             },
             doubts=tuple(self._doubts),
             given_runs=tuple(self._given_runs),
+            module_directories={
+                directory: frozenset(modules)
+                for directory, modules in self._module_directories.items()
+            },
         )
+
+    def _shadowed_modules(self) -> list[str]:
+        """Return the modules of which a file that the command changed can take the place."""
+        changed = [
+            effect.path
+            for effect in self._effects
+            if effect.effect in _CHANGE_EFFECTS
+            and not effect.is_glob
+            and effect.rule not in CONTENT_KEEPING_RULES
+        ]
+        shadowed: dict[str, None] = {}
+        for directory, imported in self._module_directories.items():
+            found = {
+                module
+                for entry in _entries_below(directory, changed)
+                if (module := module_of_entry(entry)) is not None
+            }
+            shadowed.update(dict.fromkeys(shadowed_modules(found, imported)))
+        return list(shadowed)
 
     # -- recording ----------------------------------------------------------------------
 
@@ -1351,11 +1430,13 @@ class _Analyser:
         interpreter: Interpreter | None,
         stdin: Stdin,
         environment: _Environment,
+        imports: ImportDirectory | _ModuleSearch | None = ImportDirectory.OF_SCRIPT,
     ) -> bool:
         """Analyse a program file as the program it is, when its content is known.
 
-        Returns False when the content is not known or the way it runs is not modelled.
-        Nothing is recorded then.
+        `imports` says where a Python run of the file looks first for a module (see
+        `_module_search`). Returns False when the content is not known or the way it runs
+        is not modelled. Nothing is recorded then.
         """
         if program.is_glob or program.text is None:
             return False
@@ -1397,7 +1478,7 @@ class _Analyser:
             words_of_call = None if arguments is None else _call_words([program, *arguments])
             self._shell_depth += 1
             try:
-                self._run_python_text(content.text, environment, words_of_call, path)
+                self._run_python_text(content.text, environment, words_of_call, path, imports)
             finally:
                 self._shell_depth -= 1
         elif interpreter is Interpreter.SHELL:
@@ -1546,10 +1627,34 @@ class _Analyser:
         finally:
             self._state = saved
 
-    def run_python(self, source: Argument, environment: _Environment) -> None:
+    def run_python(
+        self, source: Argument, environment: _Environment, imports: ImportDirectory
+    ) -> None:
         text = self.text(source)
         if text is not None:
-            self._run_python_text(text, environment, None, None)
+            self._run_python_text(text, environment, None, None, imports)
+
+    def load_modules(self, imports: ImportDirectory) -> None:
+        """Record a Python run that loads modules and has no source for the analysis."""
+        search = self._module_search(imports, None)
+        if search is not None:
+            self._module_directories.setdefault(search.directory, {})
+
+    def _module_search(
+        self, imports: ImportDirectory | _ModuleSearch | None, file: str | None
+    ) -> _ModuleSearch | None:
+        """Return where a Python run looks first for a module, or None for no directory.
+
+        `imports` names the kind of directory. For a file that runs inside another Python
+        run, it is the search of that run. `file` is the path of the program file.
+        """
+        if not isinstance(imports, ImportDirectory):
+            return imports
+        if imports is ImportDirectory.NONE:
+            return None
+        if imports is ImportDirectory.OF_SCRIPT:
+            return _ModuleSearch(None if file is None else posixpath.dirname(file))
+        return _ModuleSearch(self._state.cwd, is_current=imports is ImportDirectory.CURRENT)
 
     def _run_python_text(
         self,
@@ -1557,9 +1662,24 @@ class _Analyser:
         environment: _Environment,
         argv: Sequence[str | None] | None,
         file: str | None,
+        imports: ImportDirectory | _ModuleSearch | None,
     ) -> None:
-        """Analyse Python source. `argv` and `file` are those of `analyse_python`."""
+        """Analyse Python source.
+
+        `argv` and `file` are those of `analyse_python`. `imports` is that of
+        `_module_search`.
+        """
         analysis = analyse_python(text, argv=argv, file=file)
+        search = self._module_search(imports, file)
+        if search is not None:
+            runs_files = any(command.form is CommandForm.SCRIPT for command in analysis.commands)
+            if search.is_current and (analysis.changes_directory or runs_files):
+                # The source, or a file that it runs, can change the directory before an
+                # import.
+                search = _ModuleSearch(None, is_current=True)
+            self._module_directories.setdefault(search.directory, {}).update(
+                dict.fromkeys(analysis.modules)
+            )
         for effect in analysis.effects:
             argument = Argument(value=effect.path, source=effect.path, is_glob=effect.is_glob)
             self.record(argument, effect.effect, effect.rule)
@@ -1573,14 +1693,19 @@ class _Analyser:
         try:
             for index, command in enumerate(analysis.commands):
                 part.element = index
-                self._run_python_command(command, environment)
+                self._run_python_command(command, environment, search)
         finally:
             self._end_part(part)
             # The source can start a program and not wait for it.
             self._ran_beside.update(dict.fromkeys(sorted(part.ran)))
 
-    def _run_python_command(self, command: PythonCommand, environment: _Environment) -> None:
-        """Analyse a program that inline Python starts, in the state of a child process."""
+    def _run_python_command(
+        self, command: PythonCommand, environment: _Environment, search: _ModuleSearch | None
+    ) -> None:
+        """Analyse a program that Python source starts, in the state of a child process.
+
+        `search` is where the Python run of the source looks first for a module.
+        """
         saved = self._state
         if command.has_unknown_cwd:
             directory = None
@@ -1599,8 +1724,9 @@ class _Analyser:
                 # The file runs in the interpreter. It sees the words of the interpreter.
                 program = Argument.literal(command.words[0])
                 stdin = Stdin(StdinKind.INHERITED)
+                # It also finds its modules where the interpreter looks for them.
                 if not self.run_script(
-                    program, None, RULE_RUN_PATH, Interpreter.PYTHON, stdin, environment
+                    program, None, RULE_RUN_PATH, Interpreter.PYTHON, stdin, environment, search
                 ):
                     self.record_execution(program, None, RULE_RUN_PATH)
             elif self._shell_depth >= _MAX_SHELL_DEPTH:
@@ -2895,11 +3021,12 @@ class _Context:
         arguments: Sequence[Argument] | None,
         rule: str,
         interpreter: Interpreter | None = None,
+        imports: ImportDirectory = ImportDirectory.OF_SCRIPT,
     ) -> bool:
         analyser = self._analyser
         clock = analyser.clock
         is_known = analyser.run_script(
-            program, arguments, rule, interpreter, self._stdin, self._environment
+            program, arguments, rule, interpreter, self._stdin, self._environment, imports
         )
         if is_known and analyser.clock == clock:
             # The content says all that the program does with its arguments.
@@ -2948,5 +3075,8 @@ class _Context:
                 script, isolated=isolated, environment=self._environment, stdin=self._stdin
             )
 
-    def run_python(self, source: Argument) -> None:
-        self._analyser.run_python(source, self._environment)
+    def run_python(self, source: Argument, imports: ImportDirectory) -> None:
+        self._analyser.run_python(source, self._environment, imports)
+
+    def load_modules(self, imports: ImportDirectory) -> None:
+        self._analyser.load_modules(imports)

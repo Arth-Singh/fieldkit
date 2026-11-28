@@ -34,6 +34,30 @@ The caller can give the words of the command line and the path of the program fi
 `sys.argv[N]` and `__file__` are constants, as long as the source only reads them: an index
 or a slice of `sys.argv` and `len(sys.argv)` are the only uses that keep the list known.
 `__file__` is the absolute path of the file, as Python 3.9 and later set it.
+
+The import path. A module that the source imports without a reason is taken to be the module
+that its name stands for. Python looks for a module first in one directory of the run: the
+directory of the program file, or the working directory for `-c`, `-m` and source from
+standard input. A file with the name of the module in that directory takes its place. Python
+also loads modules that the source does not name: `import csv` loads `re`, the text of an
+error that nothing catches comes from `traceback` (Python 3.13 and later), and
+`"x".encode("idna")` loads `stringprep`. So every Python run has this doubt, also a run of
+source without an import. The analysis of the source cannot settle it. The caller knows the
+directory and the files that the run changed, and gives the reason
+`python:import-shadowed:<name>` (see `shadowed_modules`). For that, the analysis returns the
+modules that the source imports without a reason, and whether the source changes its working
+directory.
+
+Limits of the import path:
+
+- Only a file that a known write or delete of the run names by its path is seen. A file that
+  was in the directory before the run is not seen. Nor is a file from an event with an opaque
+  reason, or one that came with a change through a pattern or of a whole directory, as a
+  copy of a directory or an archive does.
+- `PYTHONPATH`, a `.pth` file and a change of `sys.path` by the source put other directories
+  in front of the standard library. They are not followed.
+- The names of the standard library are those of the Python that runs the analysis
+  (`sys.stdlib_module_names`). The run can use another version, with other names.
 """
 
 from __future__ import annotations
@@ -41,8 +65,10 @@ from __future__ import annotations
 import ast
 import posixpath
 import re
+import sys
 import warnings
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, replace
 from enum import Enum
 from urllib.parse import urlsplit
@@ -106,10 +132,79 @@ class PythonCommand:
 
 @dataclass(frozen=True)
 class PythonAnalysis:
+    """The result of `analyse_python`.
+
+    `modules` are the top-level names of the modules that the source imports without a
+    reason, each one time. `changes_directory` is true when the source can change its
+    working directory.
+    """
+
     effects: tuple[PythonEffect, ...]
     opaque: tuple[str, ...]
     hosts: tuple[str, ...]
     commands: tuple[PythonCommand, ...]
+    modules: tuple[str, ...] = ()
+    changes_directory: bool = False
+
+
+# The modules that Python has loaded before it puts a directory of the run on its import path.
+# A file with such a name cannot take the place of the module. These are the names that
+# CPython 3.9, 3.11, 3.12 and 3.14 on macOS all had in `sys.modules` after a start with
+# `-S -E`. With `site`, and from Python 3.11 on, more modules are loaded or frozen. They are
+# not left out, because a run can use `-S` or an earlier Python.
+LOADED_AT_START = frozenset(
+    {
+        "_codecs",
+        "_frozen_importlib",
+        "_frozen_importlib_external",
+        "_imp",
+        "_io",
+        "_signal",
+        "_thread",
+        "_warnings",
+        "_weakref",
+        "builtins",
+        "codecs",
+        "encodings",
+        "marshal",
+        "posix",
+        "sys",
+        "time",
+        "zipimport",
+    }
+)
+# The names that Python can load without a word of the source: every module of the standard
+# library that is not loaded at the start.
+_LOADED_UNASKED = frozenset(sys.stdlib_module_names) - LOADED_AT_START
+
+
+def import_shadowed_reason(name: str) -> str:
+    """Return the opaque reason for a module of which a file of the run can take the place."""
+    return f"python:import-shadowed:{name}"
+
+
+def module_of_entry(entry: str) -> str | None:
+    """Return the module that Python can load from a directory entry with this name, or None.
+
+    That is a source file, a compiled file, an extension module, or a directory, which can be
+    a package.
+    """
+    name, dot, suffix = entry.partition(".")
+    if not dot or suffix in ("py", "pyc", "so") or suffix.endswith(".so"):
+        return name
+    return None
+
+
+def shadowed_modules(found: AbstractSet[str], imported: Iterable[str]) -> list[str]:
+    """Return the modules that a Python run can load from its first directory, in order.
+
+    `found` are the modules that the entries of the directory can stand for (see
+    `module_of_entry`), for the entries that the run changed. `imported` are the modules that
+    the source of the run imports. A module counts when Python has not loaded it at the
+    start, and it is a module of the standard library or the source imports it.
+    """
+    asked = (name for name in imported if name in found and name not in LOADED_AT_START)
+    return sorted({*(_LOADED_UNASKED & found), *asked})
 
 
 def url_host(url: str) -> str | None:
@@ -531,6 +626,8 @@ class _Bindings:
     imports: dict[str, str]
     bound: frozenset[str]
     opaque: list[str]
+    # The top-level names of the modules that the source imports without a reason.
+    modules: tuple[str, ...]
 
 
 def _collect_bindings(tree: ast.Module) -> _Bindings:
@@ -538,6 +635,7 @@ def _collect_bindings(tree: ast.Module) -> _Bindings:
     imported: dict[str, set[str]] = {}
     other: set[str] = set()
     opaque: list[str] = []
+    modules: dict[str, None] = {}
     plain_targets: set[int] = set()
 
     # `ast.walk` yields a parent before its children, so the target of a plain assignment is
@@ -558,7 +656,7 @@ def _collect_bindings(tree: ast.Module) -> _Bindings:
         elif isinstance(node, ast.Import):
             for alias in node.names:
                 top_level = alias.name.split(".")[0]
-                _check_module(top_level, opaque)
+                _check_module(top_level, opaque, modules)
                 if alias.asname is None:
                     imported.setdefault(top_level, set()).add(top_level)
                 else:
@@ -568,7 +666,7 @@ def _collect_bindings(tree: ast.Module) -> _Bindings:
                 opaque.append("python:import:.")
                 other.update(alias.asname or alias.name for alias in node.names)
                 continue
-            _check_module(node.module.split(".")[0], opaque)
+            _check_module(node.module.split(".")[0], opaque, modules)
             for alias in node.names:
                 if alias.name == "*":
                     opaque.append(OPAQUE_IMPORT_STAR)
@@ -600,11 +698,15 @@ def _collect_bindings(tree: ast.Module) -> _Bindings:
         imports=imports,
         bound=frozenset(assigned) | frozenset(imported) | frozenset(other),
         opaque=opaque,
+        modules=tuple(modules),
     )
 
 
-def _check_module(top_level: str, opaque: list[str]) -> None:
-    if top_level not in _PURE_MODULES and top_level not in _MODELLED_MODULES:
+def _check_module(top_level: str, opaque: list[str], modules: dict[str, None]) -> None:
+    """Add the module to `modules` when the analysis knows it, or its reason to `opaque`."""
+    if top_level in _PURE_MODULES or top_level in _MODELLED_MODULES:
+        modules.setdefault(top_level)
+    else:
         opaque.append(f"python:import:{top_level}")
 
 
@@ -785,6 +887,8 @@ class _Analyser:
             opaque=tuple(self._opaque),
             hosts=tuple(self._hosts),
             commands=tuple(commands),
+            modules=self._bindings.modules,
+            changes_directory=self._changes_directory,
         )
 
     # -- names and values ---------------------------------------------------------------

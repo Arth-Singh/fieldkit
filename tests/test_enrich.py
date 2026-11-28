@@ -1478,3 +1478,124 @@ def test_the_doubts_of_a_random_run_are_those_of_the_rule(
         if SHARED_MAY_HAVE_CHANGED in reasons
     }
     assert in_doubt == reference_doubts(events, [kind for _, kind, _, _ in rows])
+
+
+# -- the import path of Python runs -----------------------------------------------------------
+
+IMPORTS_JSON = "python3 -c 'import json'"
+JSON_SHADOWED = "python:import-shadowed:json"
+
+
+def test_a_module_file_that_an_earlier_event_wrote_can_take_the_place_of_a_module() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(event(1, "a", "echo x > json.py"), event(2, "a", IMPORTS_JSON))
+    )
+    assert opaque_reasons(enriched) == {"2": [JSON_SHADOWED]}
+
+
+def test_a_module_file_in_the_directory_of_the_program_file_counts() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", "echo x > tool/re.py"),
+            event(2, "a", write_tool("tool/run.py", "import csv")),
+            event(3, "a", "python3 tool/run.py"),
+        )
+    )
+    assert opaque_reasons(enriched) == {"3": ["python:import-shadowed:re"]}
+
+
+@pytest.mark.parametrize(
+    "earlier",
+    [
+        "echo x > helper.py",
+        "echo x > json.txt",
+        "echo x > tool/json.py",
+        "touch json.py",
+        "cat json.py",
+        "cp /lib/*.py .",
+    ],
+)
+def test_a_change_that_gives_python_no_module_file_in_its_directory_is_no_reason(
+    earlier: str,
+) -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(event(1, "a", earlier), event(2, "a", IMPORTS_JSON))
+    )
+    assert opaque_reasons(enriched) == {}
+
+
+def test_a_new_content_for_a_file_that_an_earlier_event_only_touched_counts() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", "touch json.py"),
+            event(2, "a", IMPORTS_JSON),
+            event(3, "a", "echo x > json.py"),
+            event(4, "a", IMPORTS_JSON),
+        )
+    )
+    assert opaque_reasons(enriched) == {"4": [JSON_SHADOWED]}
+
+
+def test_a_python_run_without_a_directory_on_its_import_path_has_no_reason() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(event(1, "a", "echo x > json.py"), event(2, "a", "python3 -I -c 'import json'"))
+    )
+    assert opaque_reasons(enriched) == {}
+
+
+def test_a_module_file_that_a_later_event_writes_is_no_reason() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(event(1, "a", IMPORTS_JSON), event(2, "a", "echo x > json.py"))
+    )
+    assert opaque_reasons(enriched) == {}
+
+
+def test_a_module_file_in_the_sandbox_of_another_actor_is_no_reason() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(event(1, "b", "echo x > json.py"), event(2, "a", IMPORTS_JSON))
+    )
+    assert opaque_reasons(enriched) == {}
+
+
+def test_a_module_file_that_another_actor_wrote_to_a_shared_directory_counts() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "b", "echo x > /registry/json.py"),
+            event(2, "a", f"cd /registry && {IMPORTS_JSON}"),
+        )
+    )
+    assert opaque_reasons(enriched) == {"2": [JSON_SHADOWED]}
+
+
+def test_a_module_file_that_the_environment_recorded_counts() -> None:
+    change = recorded_write(1, "file://a/workspace/json/__init__.py")
+    enriched = infer_shell_footprints(
+        make_bundle(event(1, "a", None), event(2, "a", IMPORTS_JSON), footprints=(change,))
+    )
+    assert opaque_reasons(enriched) == {"2": [JSON_SHADOWED]}
+
+
+def test_a_python_run_in_a_directory_that_is_not_known_looks_in_every_directory() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", "echo x > /srv/lib/json.py"),
+            event(2, "a", f"cd $WHERE; {IMPORTS_JSON}"),
+            event(3, "b", f"cd $WHERE; {IMPORTS_JSON}"),
+        )
+    )
+    assert opaque_reasons(enriched) == {
+        "2": ["unresolved:$WHERE", JSON_SHADOWED],
+        "3": ["unresolved:$WHERE"],
+    }
+
+
+def test_the_reason_for_a_module_file_stands_beside_the_other_reasons_of_the_event() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", "echo x > json.py"),
+            event(2, "a", f"frobnicate; {RUN_BUILD}; {IMPORTS_JSON}; {IMPORTS_JSON}"),
+        ),
+        PROFILES,
+    )
+    assert opaque_reasons(enriched) == {"2": ["unknown-command:frobnicate", JSON_SHADOWED]}
+    assert declared(enriched, "2") == DECLARED_BY_PROFILE

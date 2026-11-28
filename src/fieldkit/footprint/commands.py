@@ -145,6 +145,19 @@ class Interpreter(Enum):
     SOURCED = "sourced"
 
 
+class ImportDirectory(Enum):
+    """The directory in which a Python run looks first for a module."""
+
+    # The directory of the program file.
+    OF_SCRIPT = "script"
+    # The working directory at the time of each import: `-c` and source from standard input.
+    CURRENT = "current"
+    # The working directory at the start: `-m`.
+    AT_START = "start"
+    # No directory of the run: `-I` and `-P`.
+    NONE = "none"
+
+
 @dataclass(frozen=True)
 class PathList:
     """A list of paths that a command prints: one in each line, or each one ended by NUL."""
@@ -181,12 +194,14 @@ class CommandContext(Protocol):
         arguments: Sequence[Argument] | None,
         rule: str,
         interpreter: Interpreter | None = None,
+        imports: ImportDirectory = ImportDirectory.OF_SCRIPT,
     ) -> bool:
         """Record that a program file runs with these arguments.
 
         `arguments` is None when the words that the program gets are not known.
         `interpreter` says how the command runs the file. None means that the system starts
-        the file as a program. Returns True when the content of the file is known and was
+        the file as a program. `imports` says where Python looks first for a module, for
+        `Interpreter.PYTHON`. Returns True when the content of the file is known and was
         analysed as the program, in the state of the caller for `Interpreter.SOURCED`.
         """
 
@@ -232,8 +247,11 @@ class CommandContext(Protocol):
         `beside` is true when the source can run at any time after this point.
         """
 
-    def run_python(self, source: Argument) -> None:
-        """Analyse Python source."""
+    def run_python(self, source: Argument, imports: ImportDirectory) -> None:
+        """Analyse Python source. `imports` says where Python looks first for a module."""
+
+    def load_modules(self, imports: ImportDirectory) -> None:
+        """Record a Python run that loads modules and has no source for the analysis."""
 
 
 CommandModel = Callable[[CommandContext, Sequence[Argument]], None]
@@ -2031,29 +2049,42 @@ _PYTHON_FLAGS = frozenset("bBdEhiIOPqRsSuvVx")
 _PYTHON_VALUE_OPTIONS = frozenset("WX")
 
 
-def _script_from_stdin(context: CommandContext, name: str, *, python: bool) -> None:
-    """Model an interpreter that reads its program from standard input."""
+def _script_from_stdin(
+    context: CommandContext, name: str, *, python_imports: ImportDirectory | None
+) -> None:
+    """Model an interpreter that reads its program from standard input.
+
+    `python_imports` is None for a shell. For Python it says where the run looks first for a
+    module.
+    """
     stdin = context.stdin
     if stdin.kind is StdinKind.TEXT and stdin.content is not None:
-        if python:
-            context.run_python(stdin.content)
-        else:
+        if python_imports is None:
             context.run_shell(stdin.content, isolated=True)
+        else:
+            context.run_python(stdin.content, python_imports)
     elif stdin.kind is StdinKind.FILE and stdin.content is not None:
         # The words that a script from standard input gets are not modelled.
-        interpreter = Interpreter.PYTHON if python else Interpreter.SHELL
-        context.execute(stdin.content, None, f"cmd.{name}.script", interpreter)
+        rule = f"cmd.{name}.script"
+        if python_imports is None:
+            context.execute(stdin.content, None, rule, Interpreter.SHELL)
+        else:
+            context.execute(stdin.content, None, rule, Interpreter.PYTHON, python_imports)
     else:
         context.opaque("exec:stdin")
 
 
 def _python_module(
-    context: CommandContext, module: Argument, arguments: Sequence[Argument]
+    context: CommandContext,
+    module: Argument,
+    arguments: Sequence[Argument],
+    imports: ImportDirectory,
 ) -> None:
     if module.value is None:
         context.unresolved(module)
         return
     if module.value == "json.tool":
+        context.load_modules(imports)
         operands = [argument for argument in arguments if argument.value != "-"]
         paths = [
             operand
@@ -2073,6 +2104,12 @@ def _python(context: CommandContext, arguments: Sequence[Argument]) -> None:
     index = 0
     # With `-i` the interpreter reads more source from standard input after the script.
     reads_more = False
+    # With `-I` or `-P` no directory of the run is on the import path.
+    has_safe_path = False
+
+    def imports(directory: ImportDirectory) -> ImportDirectory:
+        return ImportDirectory.NONE if has_safe_path else directory
+
     while index < len(arguments):
         argument = arguments[index]
         index += 1
@@ -2081,7 +2118,7 @@ def _python(context: CommandContext, arguments: Sequence[Argument]) -> None:
             context.unresolved(argument)
             return
         if text == "-":
-            _script_from_stdin(context, "python", python=True)
+            _script_from_stdin(context, "python", python_imports=imports(ImportDirectory.CURRENT))
             return
         if text.startswith("--"):
             if text not in {"--version", "--help"}:
@@ -2089,7 +2126,13 @@ def _python(context: CommandContext, arguments: Sequence[Argument]) -> None:
             return
         if not text.startswith("-"):
             interpreter = None if reads_more else Interpreter.PYTHON
-            context.execute(argument, arguments[index:], "cmd.python.script", interpreter)
+            context.execute(
+                argument,
+                arguments[index:],
+                "cmd.python.script",
+                interpreter,
+                imports(ImportDirectory.OF_SCRIPT),
+            )
             return
         for position in range(1, len(text)):
             letter = text[position]
@@ -2103,16 +2146,19 @@ def _python(context: CommandContext, arguments: Sequence[Argument]) -> None:
                 else:
                     value = None
                 if letter == "c" and value is not None:
-                    context.run_python(value)
+                    context.run_python(value, imports(ImportDirectory.CURRENT))
                 if letter == "m" and value is not None:
-                    _python_module(context, value, arguments[index:])
+                    _python_module(
+                        context, value, arguments[index:], imports(ImportDirectory.AT_START)
+                    )
                 if letter in "cm":
                     return
                 break
             if letter not in _PYTHON_FLAGS:
                 _unmodelled_option(context, "python", f"-{letter}")
             reads_more |= letter == "i"
-    _script_from_stdin(context, "python", python=True)
+            has_safe_path |= letter in "IP"
+    _script_from_stdin(context, "python", python_imports=imports(ImportDirectory.CURRENT))
 
 
 _SHELL_FLAGS = frozenset("abefhiklmnprtuvxBCDEHPT")
@@ -2159,7 +2205,7 @@ def _shell(context: CommandContext, arguments: Sequence[Argument]) -> None:
             interpreter = None if runs_nothing else Interpreter.SHELL
             context.execute(argument, arguments[index:], "cmd.sh.script", interpreter)
             return
-    _script_from_stdin(context, "sh", python=False)
+    _script_from_stdin(context, "sh", python_imports=None)
 
 
 # -- shell builtins and commands that run other commands --------------------------------------

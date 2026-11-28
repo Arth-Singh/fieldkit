@@ -23,6 +23,11 @@ from itertools import accumulate
 from pydantic import Field, ValidationError
 
 from fieldkit.footprint.commands import CONTENT_KEEPING_RULES
+from fieldkit.footprint.inline_python import (
+    import_shadowed_reason,
+    module_of_entry,
+    shadowed_modules,
+)
 from fieldkit.footprint.shell import (
     ShellAnalysis,
     analyse,
@@ -89,6 +94,13 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
     A file counts as changed when a footprint of the bundle, or an inferred footprint on
     a plain path, wrote or deleted it at or before the event. An inferred change through
     a pattern is not counted.
+
+    A Python run looks for a module first in one directory of the run (see
+    `fieldkit.footprint.inline_python`). The event has the reason
+    `python:import-shadowed:<name>` when a file changed, at or before the event, that
+    Python can load from that directory as a module of the standard library or as a module
+    that the source imports. A change that keeps the content of the file, as `touch` does,
+    is not counted, and a change of the directory as a whole is not counted.
 
     The walk follows the content of each file that a command wrote in full with a text
     that the command spells out (see `fieldkit.footprint.shell`). A later command that runs
@@ -206,7 +218,7 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
                 {"rule": path_effect.rule, "is_glob": path_effect.is_glob},
             )
             if not path_effect.is_glob and path_effect.effect in CHANGE_EFFECTS:
-                changes.note(resource)
+                changes.note(resource, keeps_content=path_effect.rule in CONTENT_KEEPING_RULES)
         for host in analysis.hosts:
             add(network_resource(host), ResourceKind.NETWORK, Scope.EXTERNAL, Effect.SEND, {})
 
@@ -274,6 +286,9 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
             if not unexplained and not changed:
                 explained_reasons.add(exec_reason(program))
 
+        for directory, imported in analysis.module_directories.items():
+            for found in changes.modules(namespaces, directory):
+                reasons.extend(map(import_shadowed_reason, shadowed_modules(found, imported)))
         explained = _Explained(frozenset(explained_reasons), tuple(declared_changes))
         reasons = _without_explained_doubts(reasons, analysis, explained)
         _follow_contents(
@@ -698,24 +713,58 @@ class _Changes:
         # Changes that footprints of the bundle record, latest first: `advance` takes
         # them from the end.
         self._ahead = sorted(recorded, reverse=True)
-        self._changed: dict[str, None] = {}
+        # Changed resource -> whether a change can have given the file another content.
+        self._changed: dict[str, bool] = {}
         self._order: list[str] = []
         # Pattern resource -> how much of `_order` it has seen, and the paths that match.
         self._matches: dict[str, tuple[int, list[str]]] = {}
+        # (namespace, directory) -> the modules that Python can load from the entries of
+        # the directory at or below which a file has another content. The directory None
+        # has those of every directory of the namespace.
+        self._modules: dict[tuple[str, str | None], set[str]] = {}
 
     def advance(self, seq: int) -> None:
         """Move to the event with this `seq`: its recorded changes and all earlier ones count."""
         while self._ahead and self._ahead[-1][0] <= seq:
             self.note(self._ahead.pop()[1])
 
-    def note(self, resource: str) -> None:
-        """Record a change at the event at which the walk stands."""
+    def note(self, resource: str, *, keeps_content: bool = False) -> None:
+        """Record a change at the event at which the walk stands.
+
+        `keeps_content` is true for a change that gives a file no other content, as `touch`
+        and `mkdir` do. Such a change gives Python no module to load.
+        """
         if resource not in self._changed:
-            self._changed[resource] = None
+            self._changed[resource] = False
             self._order.append(resource)
+        if keeps_content or self._changed[resource]:
+            return
+        self._changed[resource] = True
+        namespace = file_namespace(resource)
+        names = file_path(resource).split("/")
+        for depth in range(1, len(names)):
+            module = module_of_entry(names[depth])
+            if module:
+                directory = "/".join(names[:depth])
+                self._modules.setdefault((namespace, directory), set()).add(module)
+                self._modules.setdefault((namespace, None), set()).add(module)
 
     def has(self, resource: str) -> bool:
         return resource in self._changed
+
+    def modules(self, namespaces: Sequence[str], directory: str | None) -> list[set[str]]:
+        """Return the modules that Python can load from the changed entries of a directory.
+
+        `namespaces` are those of the actor that looks, and the result has one set for each
+        of them that has such an entry. A directory of None stands for a directory that is
+        not known: every directory counts.
+        """
+        place = None if directory is None else directory.rstrip("/")
+        return [
+            self._modules[namespace, place]
+            for namespace in namespaces
+            if (namespace, place) in self._modules
+        ]
 
     def matching(self, pattern_resource: str) -> list[str]:
         """Return the paths of the changed files that the pattern resource matches."""

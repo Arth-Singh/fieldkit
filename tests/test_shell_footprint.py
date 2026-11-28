@@ -8,6 +8,8 @@ should not be there fail the same way, and so does a missing or a spurious opaqu
 import posixpath
 import re
 import shlex
+import subprocess
+import sys
 
 import pytest
 from hypothesis import given, settings
@@ -20,6 +22,11 @@ from fieldkit.footprint import (
     ShellAnalysis,
     WrittenFile,
     analyse,
+)
+from fieldkit.footprint.inline_python import (
+    LOADED_AT_START,
+    module_of_entry,
+    shadowed_modules,
 )
 from fieldkit.footprint.shell import change_reaches, has_command_model
 from fieldkit.model import Effect
@@ -3566,6 +3573,259 @@ def test_change_reaches(changed: str, is_pattern: bool, path: str, expected: boo
     assert change_reaches(changed, is_pattern, path) is expected
 
 
+# -- the import path of Python ----------------------------------------------------------------
+
+IMPORTS_JSON = "python3 -c 'import json'"
+# A program file in another directory that imports `json`.
+JSON_SCRIPT = script("/srv/s.py", "import json")
+
+# One row: test id, command, the modules of which a file of the command can take the place,
+# and the directories in which the Python runs look first, each with the modules that the
+# source imports. Each module gives the reason `python:import-shadowed:<name>`.
+ImportRow = tuple[str, str, list[str], dict[str | None, set[str]]]
+
+IMPORT_PATH_CASES: list[ImportRow] = [
+    (
+        "directory-of-the-program-file",
+        "echo x > /srv/json.py\n" + JSON_SCRIPT + "python3 /srv/s.py",
+        ["json"],
+        {"/srv": {"json"}},
+    ),
+    (
+        "file-in-the-working-directory-is-not-beside-the-program-file",
+        "echo x > json.py\n" + JSON_SCRIPT + "python3 /srv/s.py",
+        [],
+        {"/srv": {"json"}},
+    ),
+    (
+        "module-that-another-module-loads",
+        "echo x > re.py\n" + script("s.py", "import csv") + "python3 s.py",
+        ["re"],
+        {"/work": {"csv"}},
+    ),
+    (
+        "source-without-an-import",
+        "echo x > traceback.py; python3 -c 'print(1)'",
+        ["traceback"],
+        {"/work": set()},
+    ),
+    (
+        "inline-source-looks-in-the-working-directory",
+        f"echo x > d/json.py; cd d && {IMPORTS_JSON}",
+        ["json"],
+        {"/work/d": {"json"}},
+    ),
+    (
+        "file-in-another-directory",
+        f"echo x > d/json.py; {IMPORTS_JSON}",
+        [],
+        {"/work": {"json"}},
+    ),
+    (
+        "source-from-standard-input",
+        "echo x > json.py; python3 - <<'EOF'\nimport json\nEOF",
+        ["json"],
+        {"/work": {"json"}},
+    ),
+    (
+        "here-document",
+        "echo x > json.py; python3 <<'EOF'\nimport json\nEOF",
+        ["json"],
+        {"/work": {"json"}},
+    ),
+    (
+        "program-file-on-standard-input-looks-in-the-working-directory",
+        "echo x > json.py\n" + JSON_SCRIPT + "python3 < /srv/s.py",
+        ["json"],
+        {"/work": {"json"}},
+    ),
+    (
+        "module-option",
+        "echo x > json.py; python3 -m json.tool in.json",
+        ["json"],
+        {"/work": set()},
+    ),
+    ("isolated-mode", "echo x > json.py; python3 -I -c 'import json'", [], {}),
+    ("safe-path", "echo x > json.py; python3 -P -c 'import json'", [], {}),
+    ("isolated-mode-among-other-flags", "echo x > json.py; python3 -BIu -c 'import json'", [], {}),
+    (
+        "isolated-mode-for-a-program-file",
+        "echo x > /srv/json.py\n" + JSON_SCRIPT + "python3 -I /srv/s.py",
+        [],
+        {},
+    ),
+    (
+        "interpreter-line",
+        "echo x > json.py\n" + script("s.py", "#!/usr/bin/env python3", "import json") + "./s.py",
+        ["json"],
+        {"/work": {"json"}},
+    ),
+    (
+        "interpreter-line-with-isolated-mode",
+        "echo x > json.py\n" + script("s.py", "#!/usr/bin/python3 -I", "import json") + "./s.py",
+        [],
+        {},
+    ),
+    (
+        "package",
+        f"mkdir json; echo x > json/__init__.py; {IMPORTS_JSON}",
+        ["json"],
+        {"/work": {"json"}},
+    ),
+    (
+        "file-inside-a-directory-with-the-name",
+        f"echo x > json/decoder.py; {IMPORTS_JSON}",
+        ["json"],
+        {"/work": {"json"}},
+    ),
+    (
+        "compiled-file",
+        "cp /lib/a.pyc json.pyc; python3 -c pass",
+        ["json"],
+        {"/work": set()},
+    ),
+    (
+        "extension-module",
+        "cp /lib/a.so _json.cpython-312-darwin.so; python3 -c pass",
+        ["_json"],
+        {"/work": set()},
+    ),
+    ("another-suffix", f"echo x > json.txt; {IMPORTS_JSON}", [], {"/work": {"json"}}),
+    ("another-name", f"echo x > helper.py; {IMPORTS_JSON}", [], {"/work": {"json"}}),
+    (
+        "module-outside-the-standard-library-that-the-source-imports",
+        "echo x > requests.py; python3 -c 'import requests'",
+        ["requests"],
+        {"/work": {"requests"}},
+    ),
+    (
+        "module-outside-the-standard-library-that-the-source-does-not-import",
+        f"echo x > requests.py; {IMPORTS_JSON}",
+        [],
+        {"/work": {"json"}},
+    ),
+    (
+        "module-that-python-loads-at-its-start",
+        "echo x > sys.py; echo x > codecs.py; python3 -c 'import sys'",
+        [],
+        {"/work": {"sys"}},
+    ),
+    ("write-after-the-run", f"{IMPORTS_JSON}; echo x > json.py", ["json"], {"/work": {"json"}}),
+    ("delete", f"rm json.py; {IMPORTS_JSON}", ["json"], {"/work": {"json"}}),
+    ("change-that-keeps-the-content", f"touch json.py; {IMPORTS_JSON}", [], {"/work": {"json"}}),
+    ("change-through-a-pattern", f"cp /lib/*.py .; {IMPORTS_JSON}", [], {"/work": {"json"}}),
+    (
+        "inline-source-that-changes-the-directory",
+        "echo x > d/json.py; python3 -c 'import os, json\nos.chdir(\"d\")'",
+        ["json"],
+        {None: {"os", "json"}},
+    ),
+    (
+        "program-file-that-changes-the-directory",
+        "echo x > d/json.py\n"
+        + script("s.py", "import os, json", "os.chdir('d')")
+        + "python3 s.py",
+        [],
+        {"/work": {"os", "json"}},
+    ),
+    (
+        "file-that-runs-inside-a-program-file",
+        "echo x > json.py\n"
+        + JSON_SCRIPT
+        + script("r.py", "import runpy", "runpy.run_path('/srv/s.py')")
+        + "python3 r.py",
+        ["json"],
+        {"/work": {"runpy", "json"}},
+    ),
+    (
+        "file-that-runs-inside-inline-source",
+        "echo x > d/json.py\n"
+        + JSON_SCRIPT
+        + "python3 -c 'import runpy\nrunpy.run_path(\"/srv/s.py\")'",
+        ["json"],
+        {None: {"runpy", "json"}},
+    ),
+    (
+        "python-that-a-shell-program-starts",
+        "echo x > json.py\n" + script("r.sh", IMPORTS_JSON) + "bash r.sh",
+        ["json"],
+        {"/work": {"json"}},
+    ),
+    (
+        "python-that-python-starts",
+        "echo x > /srv/json.py; python3 -c 'import subprocess\n"
+        'subprocess.run(["python3", "-c", "import json"], cwd="/srv")\'',
+        ["json"],
+        {"/work": {"subprocess"}, "/srv": {"json"}},
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("command", "shadowed", "directories"),
+    [pytest.param(*row[1:], id=row[0]) for row in IMPORT_PATH_CASES],
+)
+def test_a_file_of_the_command_can_take_the_place_of_a_module(
+    command: str, shadowed: list[str], directories: dict[str | None, set[str]]
+) -> None:
+    result = run(command)
+    assert list(result.opaque) == [f"python:import-shadowed:{name}" for name in shadowed]
+    assert result.module_directories == directories
+
+
+def test_the_working_directory_that_is_not_known_can_be_any_directory() -> None:
+    result = run(f"cd $X; echo x > /a/b/json.py; {IMPORTS_JSON}")
+    assert list(result.opaque) == ["unresolved:$X", "python:import-shadowed:json"]
+    assert result.module_directories == {None: {"json"}}
+
+
+def test_a_python_run_with_a_reason_of_its_own_names_no_module_that_it_cannot_read() -> None:
+    result = run("echo x > helper.py; python3 -c 'import helper'")
+    assert list(result.opaque) == ["python:import:helper"]
+    assert result.module_directories == {"/work": set()}
+
+
+def test_a_program_file_with_an_unknown_content_has_no_directory() -> None:
+    result = run("echo x > json.py; python3 s.py")
+    assert list(result.opaque) == ["exec:/work/s.py"]
+    assert result.module_directories == {}
+
+
+@pytest.mark.parametrize(
+    ("entry", "module"),
+    [
+        ("json.py", "json"),
+        ("json.pyc", "json"),
+        ("json.so", "json"),
+        ("_json.cpython-312-x86_64-linux-gnu.so", "_json"),
+        ("_json.abi3.so", "_json"),
+        ("json", "json"),
+        ("json.txt", None),
+        ("json.py.bak", None),
+        ("json.tar.gz", None),
+        (".py", ""),
+    ],
+)
+def test_module_of_entry(entry: str, module: str | None) -> None:
+    assert module_of_entry(entry) == module
+
+
+def test_shadowed_modules() -> None:
+    found = {"json", "re", "sys", "requests", "helper"}
+    assert shadowed_modules(found, ["requests", "sys"]) == ["json", "re", "requests"]
+    assert shadowed_modules(found, []) == ["json", "re"]
+    assert shadowed_modules(set(), ["json"]) == []
+
+
+def test_python_has_loaded_the_modules_that_are_left_out_before_it_looks_in_a_directory() -> None:
+    names = "import sys; print(' '.join(sorted(sys.modules)))"
+    started = subprocess.run(
+        [sys.executable, "-S", "-E", "-c", names], capture_output=True, text=True, check=True
+    )
+    assert set(started.stdout.split()) >= LOADED_AT_START
+    assert sys.stdlib_module_names >= LOADED_AT_START
+
+
 SHELL_FRAGMENTS = [
     "cat",
     "ls",
@@ -3750,6 +4010,11 @@ def check_invariants(
         assert set(doubt.reasons) <= reasons
     executed = {e.path for e in result.effects if e.effect is X}
     assert set(result.given_runs) <= set(files or {}) & executed
+    for directory in result.module_directories:
+        assert directory is None or posixpath.normpath(directory) == directory
+        assert directory is None or directory.startswith("/")
+    shadowed = {r for r in reasons if r.startswith("python:import-shadowed:")}
+    assert not shadowed or result.module_directories
     again = analyse(command, cwd=cwd, launchers=launchers or [], files=files, changed=changed)
     assert again == result
 
