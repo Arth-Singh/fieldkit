@@ -311,11 +311,16 @@ def test_the_calls_of_one_agent_keep_the_order_of_the_log(tmp_path: Path) -> Non
     assert bundle.run.started_at == at(1)
 
 
-def test_a_run_of_several_agents_with_an_untimed_call_is_refused(tmp_path: Path) -> None:
+def test_a_claude_code_run_of_several_agents_with_an_untimed_call_fails(tmp_path: Path) -> None:
     write(tmp_path / "Ada.jsonl", [init(), bash("a", 1, "ls")])
     write(tmp_path / "Bob.jsonl", [init(), bash("a", None, "ls")])
-    with pytest.raises(ValueError, match="1 of 2 calls of this run of 2 agents have no time"):
+    with pytest.raises(ValueError) as failure:
         claude(tmp_path)
+    assert str(failure.value) == (
+        f"{tmp_path}: Claude Code records without a timestamp give calls without a time, so "
+        "the order between agents is unknown: 1 of 2 calls of this run of 2 agents have no "
+        "time. Ingest each agent as a run of its own."
+    )
 
 
 def test_an_agent_whose_turns_name_two_models_has_no_model(tmp_path: Path) -> None:
@@ -423,11 +428,35 @@ def test_a_codex_log_has_one_turn_per_thread_or_turn_start(tmp_path: Path) -> No
     assert ignored(bundle) == {"Kim": {"item:agent_message": 1, "turn.completed": 2}}
 
 
-def test_a_codex_run_of_two_agents_is_refused(tmp_path: Path) -> None:
+def test_a_codex_run_of_two_agents_fails(tmp_path: Path) -> None:
     write(tmp_path / "Kim.jsonl", [thread("t1"), TURN_STARTED, command("item_0", "ls")])
     write(tmp_path / "Lee.jsonl", [thread("t2"), TURN_STARTED, command("item_0", "ls")])
-    with pytest.raises(ValueError, match="ingest each agent as a run of its own"):
+    write(tmp_path / "Max.jsonl", [thread("t3"), TURN_STARTED, TURN_COMPLETED])
+    with pytest.raises(ValueError) as failure:
         codex(tmp_path)
+    assert str(failure.value) == (
+        f"{tmp_path}: Codex exec --json records carry no time, so the order between agents is "
+        "unknown: 2 of 2 calls of this run of 3 agents have no time. Ingest each agent as a "
+        "run of its own."
+    )
+
+
+def test_a_codex_run_fails_when_only_one_of_its_agents_has_calls(tmp_path: Path) -> None:
+    write(tmp_path / "Kim.jsonl", [thread("t1"), TURN_STARTED, command("item_0", "ls")])
+    write(tmp_path / "Lee.jsonl", [thread("t2"), TURN_STARTED, TURN_COMPLETED])
+    with pytest.raises(ValueError, match="1 of 1 calls of this run of 2 agents have no time"):
+        codex(tmp_path)
+
+
+def test_each_agent_of_a_codex_run_can_be_its_own_run(tmp_path: Path) -> None:
+    for agent in ("Kim", "Lee"):
+        write(
+            tmp_path / agent / f"{agent}.jsonl",
+            [thread("t"), command("item_0", "ls"), command("item_1", "pwd")],
+        )
+        bundle = codex(tmp_path / agent)
+        assert calls(bundle) == [(f"call/{agent}/1/0", "ls", 0), (f"call/{agent}/1/1", "pwd", 0)]
+        assert [event.seq for event in bundle.events] == [0, 1]
 
 
 def test_a_codex_run_of_two_agents_without_calls_is_accepted(tmp_path: Path) -> None:

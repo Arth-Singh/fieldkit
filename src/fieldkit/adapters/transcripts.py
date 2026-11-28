@@ -38,12 +38,14 @@ holds its result: `ts` is the middle of the two and `ts_error_s` half of the len
 without a result can have run to the latest time that its turn logged, and its span goes
 that far. A Codex call has no time.
 
-Order. The events of a run with one agent keep the order of the log. The events of a run
-with more agents are ordered by time, and then every call must have a time. An analysis
-orders all events of a run by `seq` when one event has no time (see
-`fieldkit.crossrun.flow`). Between agents that order would be the order of the files, which
-the logs do not state. So the adapter refuses a run of two or more agents in which a call
-has no time: ingest each agent as a run of its own.
+Order. The events of a run with one agent keep the order of the log, which is a true
+order. The events of a run with more agents are ordered by time. An analysis orders all
+events of a run by `seq` when one event has no time (see `fieldkit.crossrun.flow`), and
+between agents that order would be the order of the files, which the logs do not state. So
+a run of two or more agents in which an event has no time fails at load: ingest each agent
+as a run of its own. This is a limit of the Codex format: `codex exec --json` records carry
+no time, so a Codex run holds one agent. A Claude Code run of several agents needs a
+`timestamp` on the record of every call.
 
 Working directory. The run has a `shell_cwd` when the logs name exactly one directory: the
 `cwd` of the Claude Code `init` records, or the output of the Codex commands whose first
@@ -105,6 +107,8 @@ class TranscriptAdapter:
 
     name: str
     stream_format: StreamFormat
+    # Why a call of the format can lack a time, for the error on a run of several agents.
+    untimed_reason: str
 
     def load(self, location: Path, *, run_id: str, source_uri: str) -> RunBundle:
         extractor = f"{self.name}.transcript"
@@ -130,9 +134,9 @@ class TranscriptAdapter:
         untimed = sum(1 for item in pending if item.ts is None)
         if len(actors) > 1 and untimed:
             raise ValueError(
-                f"{location}: {untimed} of {len(pending)} calls of this run of {len(actors)} "
-                "agents have no time, so the logs do not order the calls of different agents; "
-                "ingest each agent as a run of its own"
+                f"{location}: {self.untimed_reason}, so the order between agents is unknown: "
+                f"{untimed} of {len(pending)} calls of this run of {len(actors)} agents have no "
+                "time. Ingest each agent as a run of its own."
             )
         ordered = in_time_order(pending) if len(actors) > 1 else pending
         events, footprints = records(ordered, run_id, source_uri)
@@ -240,11 +244,13 @@ class TranscriptAdapter:
 class ClaudeCodeAdapter(TranscriptAdapter):
     name = claude_code.FORMAT.name
     stream_format = claude_code.FORMAT
+    untimed_reason = "Claude Code records without a timestamp give calls without a time"
 
 
 class CodexAdapter(TranscriptAdapter):
     name = codex_exec.FORMAT.name
     stream_format = codex_exec.FORMAT
+    untimed_reason = "Codex exec --json records carry no time"
 
 
 def _agent_logs(location: Path) -> dict[str, list[Path]]:
