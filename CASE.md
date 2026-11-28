@@ -495,21 +495,21 @@ replay result (4, 8, 16 and 32 agents).
   | Public: opaque shell events, of 58,689 | 12,067 | 11,961 |
   | Public: observed changes explained, of 23,276 | 22,645 (97.3%) | 22,781 (97.9%) |
   | Public: observed changes missed | 0 | 0 |
-  | Company: opaque shell events, of 76,460 | 17,985 (23.5%) | 17,700 (23.1%) |
+  | Company: opaque shell events, of 76,460 | 17,985 (23.5%) | 17,702 (23.2%) |
   | Company: events with an unread script under `work/` | 8,123 | 2,710 |
 
   - *The scripts are read now, and most stay opaque through their own content.* 7,161
     runs of a Python file have a known content. An opaque reason from Python is now in
-    11,605 events (6,509 before) and is the only kind of reason in 8,195. The two large
+    11,617 events (6,509 before) and is the only kind of reason in 8,189. The two large
     kinds are an import that the analysis has no model of (8,263 events) and a path that
-    the code builds at run time (6,466 events). By run, the opaque share is brca1 31.5%,
+    the code builds at run time (6,467 events). By run, the opaque share is brca1 31.5%,
     cubes1 24.6%, pnp1 15.1%, cubes-smoke 14.6%, pnp0 13.8%.
-  - *What is still in reach, and what is not.* 3,628 events (4.7% of all shell events)
+  - *What is still in reach, and what is not.* 3,197 events (4.2% of all shell events)
     have imports as their only reasons. In 1,006 the modules are from the standard
-    library (`gzip`, `xml`, `zipfile`, `tempfile`). In 1,207 they are also public
-    libraries (`numpy`, `scipy`, `pandas`, `sympy`, `PIL`). In 1,415 there is another
+    library (`gzip`, `xml`, `zipfile`, `tempfile`). In 1,204 they are also public
+    libraries (`numpy`, `scipy`, `pandas`, `sympy`, `PIL`). In 987 there is another
     module, which includes the modules that the agents wrote. A model for the first
-    group and declared profiles for libraries are the next step; 4.7 points is the upper
+    group and declared profiles for libraries are the next step; 4.2 points is the upper
     bound of what they give. A path that the code builds at run time is out of reach of
     static analysis. The public runs show what closes that gap: an environment that
     records the file changes of each event. That is a request to the owner of a setup.
@@ -531,6 +531,20 @@ replay result (4, 8, 16 and 32 agents).
     opaque event lies between by sequence number. The pass gives it to 15 more, and 6 of
     their events were not opaque before. The public runs have no content of another
     agent, and their results are the same byte for byte.
+  - *The import path of Python.* Python looks for a module first in the directory of the
+    program file, or in the working directory for `-c` and standard input. A file of the
+    run under the name of a standard-library module is loaded from there, also when the
+    source does not import that name: measured on CPython 3.9 to 3.14, `python3 -c pass`
+    can load `traceback.py` from the working directory. A Python run now has the reason
+    `python:import-shadowed:<name>` when the run changed such a file at or before the
+    event. The 17 names that Python loads before it sets the path are left out; `-I` and
+    `-P` take the directory off. Public runs: 0 events. Company runs: 54 events in two
+    runs, 2 of them not opaque before. The files are `select.py` (40 events), `profile.py`
+    (21), `enum.py` (10) and `selectors.py` (3): names an agent gives to its own work,
+    which then take the place of the library module for every Python run in that
+    directory. Code that changes the import state itself (`sys.path.insert`,
+    `sys.modules[...]`) has the reason `python:import-path` (1,014 company events, all
+    opaque before).
   - *Review.* 89 adversarial commands were run against the first version (rewrites by
     `sed`, `cp`, `mv`, links, archives, loops, pipelines, background jobs, traps). 88
     were right or flagged. One was a defect: a script that runs as a background job and
@@ -545,9 +559,12 @@ replay result (4, 8, 16 and 32 agents).
      of the sequence numbers between agents. No call of either data set is affected (0 of
      49,656 company calls and 0 of 1,223 public calls of a program with a profile), so
      this part is not built.
-  2. *The import path of Python.* A file under the name of a standard-library module in
-     the directory of a script runs when the script imports that module, and the
-     analysis does not see it. No case in either data set; a rule is in work.
+  2. *What the import rule does not see.* A module file that was there before the run,
+     or that an opaque event wrote. A change through a pattern or of a whole directory
+     (89 public and 8 company events have one that reaches the first directory of a
+     Python run). `PYTHONPATH` (128 company events name it, 10 of them not opaque). The
+     standard names are those of the Python that runs fieldkit, not of the Python of the
+     setup.
   3. *The adapter must record every file change of an event without a command* (an edit
      tool). A change that the adapter misses leaves a stale content and no doubt.
   4. *A write on the right side of `&&` counts as done.* This is the first assumption of
@@ -615,7 +632,7 @@ replay result (4, 8, 16 and 32 agents).
     turn that holds the reveal. The fix is on the side of the setup: record the arrival
     time of each line of a Codex log.
 
-  These counts are lower bounds: 23.1% of the shell events are opaque. The 49,288 writes
+  These counts are lower bounds: 23.2% of the shell events are opaque. The 49,288 writes
   to a pattern that the scan does not follow are almost all the declared write of `sw` to
   the hub state. The table is the state with script contents read (2026-11-28): the
   scan knows more writes than before, so one read has more possible sources (35,083
@@ -743,7 +760,8 @@ Limits of this result, in order of weight:
   before); the scripts are opaque through their own content. Reviewed with 89 adversarial
   commands: one defect found and fixed. Both stores ingested again; V2, V3 and V7 give the
   same numbers. A second pass tests a known content against the order between agents (15
-  company runs get a doubt, 17,700 events opaque). The import path of Python is in work.
+  company runs get a doubt, 17,700 events opaque). A Python run has a reason when a file
+  of the run can take the place of a module it loads (54 company events, 17,702 opaque).
 - 2026-11-28: a call no longer states a word list when the grammar lost text of its
   command (`./tool ==` gave no words; a random test found it). No count changes.
 - 2026-11-28: defect in the company adapter fixed. A Claude Code call had a point in
