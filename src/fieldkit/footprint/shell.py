@@ -42,6 +42,33 @@ Conventions:
   that to `DIR/**/PATTERN`.
 - `cp a b` and `mv a b` report a write to `b`. When `b` is an existing directory the file
   lands inside it; the command line does not say which case applies.
+
+File contents:
+
+- The analysis follows the content of a file when the command spells all of it out: a
+  here-document or here-string in which the shell expands nothing, given to `cat` with one
+  redirection of standard output or to `tee`, and the words of `echo` and `printf`. The
+  caller can give the contents that earlier commands left behind.
+- When a command then runs such a file with Python or a shell, or starts it as a program
+  with a `#!` line that names one of them, the content is analysed as the program: the words
+  of the command line are its arguments. The file has its execute effect, the reasons of the
+  content, and no `exec:<path>` reason.
+- A content is known until the command changes the file in another way: a write, an append, a
+  delete, a move, or a pattern or a directory that reaches the path. A change of the
+  attributes of the path (`chmod`, `touch`, `mkdir`) keeps it.
+- Every opaque reason stands for something that can change any file. A file that runs after
+  such a reason is still analysed with the content that is known, and the command has the
+  reason `script-may-have-changed:<path>`.
+- A write counts only where it runs one time and in sequence when every command succeeds
+  (the first assumption above), so also on the right side of `&&`. What a branch, a loop
+  with an unknown number of turns, an element of a pipeline or a background job writes is
+  known inside that part and not after it. After `exit`, `return`, `break`, `continue`,
+  `exec` or `trap`, the command sets no content. The same holds after a background job or a
+  process substitution that changes a file or has an opaque reason.
+- Python reads all of its program file before it runs it. A shell reads its program while it
+  runs: a shell program that changes its own file has the reason
+  `script-may-have-changed:<path>`. A change of the file of a shell program that still runs
+  as a background job is not followed.
 """
 
 from __future__ import annotations
@@ -50,7 +77,8 @@ import fnmatch
 import itertools
 import posixpath
 import re
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from enum import Enum
 
@@ -58,6 +86,7 @@ import tree_sitter_bash
 from tree_sitter import Language, Node, Parser
 
 from fieldkit.footprint.commands import (
+    CONTENT_KEEPING_RULES,
     FILE_COMPARISON_OPERATORS,
     FILE_TEST_OPERATORS,
     RULE_PROGRAM_ARGUMENT,
@@ -65,11 +94,13 @@ from fieldkit.footprint.commands import (
     RULE_UNKNOWN_COMMAND_ARGUMENT,
     SYSTEM_BINARY_DIRECTORIES,
     Argument,
+    Interpreter,
     PathList,
     Stdin,
     StdinKind,
     escape_glob,
     find_model,
+    is_interpreter,
     report_path_arguments,
 )
 from fieldkit.footprint.inline_python import (
@@ -130,6 +161,18 @@ _REMOVAL_OPERATORS = frozenset({"#", "##", "%", "%%"})
 _DIRECTORY_COMMANDS = frozenset({"cd", "pushd", "popd"})
 _VARIABLE_COMMANDS = frozenset({"mapfile", "readarray", "getopts", "let"})
 _ARBITRARY_COMMANDS = frozenset({"eval", "source", ".", "command", "builtin", "trap", "exec"})
+# Commands after which the rest of the command, or a part of it, does not run in sequence:
+# the shell leaves a loop, a function or itself, or runs a handler at a later time.
+_ESCAPE_COMMANDS = frozenset({"break", "continue", "exec", "exit", "logout", "return", "trap"})
+# Commands that give the positional parameters other values.
+_PARAMETER_COMMANDS = frozenset({"set", "shift"})
+# The names of the positional parameters that the analysis follows.
+_PARAMETERS = tuple("123456789")
+_CHANGE_EFFECTS = frozenset({Effect.WRITE, Effect.DELETE})
+# The node types of a word in which the shell expands nothing.
+_SPELLED_OUT_TYPES = frozenset(
+    {"word", "number", "raw_string", "string", "string_content", "concatenation", '"'}
+)
 _DECLARATION_COMMANDS = frozenset({"export", "declare", "typeset", "local", "readonly", "unset"})
 _STATEMENT_GAP_CONTAINERS = frozenset(
     {
@@ -164,6 +207,7 @@ _STATEMENT_GAP_CONTAINERS = frozenset(
 _PARAMETER_NAME = re.compile(rb"[A-Za-z_][A-Za-z0-9_]*|[0-9]")
 # The text after a `$` that makes it an expansion: a name, a special parameter, `{` or `(`.
 _PARAMETER_START = re.compile(rb"[A-Za-z_][A-Za-z0-9_]*|[0-9@*#?$!{(-]")
+_PATTERN_CHARACTER = re.compile(r"[*?\[]")
 _BRACE_NUMBERS = re.compile(r"(-?\d{1,18})\.\.(-?\d{1,18})(?:\.\.(-?\d{1,18}))?")
 _BRACE_LETTERS = re.compile(r"([A-Za-z])\.\.([A-Za-z])(?:\.\.(-?\d{1,18}))?")
 _EXPANSION_START = frozenset(
@@ -218,6 +262,33 @@ class ProgramCall:
 
 
 @dataclass(frozen=True)
+class WrittenFile:
+    """A file that the command wrote in full, with a text that the command spells out.
+
+    `text` is the content of the file when the command ends. `doubts` are the opaque reasons
+    of the command that came after the write. Each one stands for something that may have
+    changed the file again.
+    """
+
+    text: str
+    doubts: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ScriptDoubt:
+    """A program file that ran with a content that may not be the one the analysis used.
+
+    `reasons` are the opaque reasons that came between the write of the known content and
+    the run. The reason `changed_script_reason(path)` itself is among them when a known
+    change is the cause: the caller said that the file may have changed, or another part of
+    the command that runs at the same time or in a later turn of a loop changes the file.
+    """
+
+    path: str
+    reasons: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class ShellAnalysis:
     """The result of `analyse`.
 
@@ -228,18 +299,56 @@ class ShellAnalysis:
     `exec_reason(path)` in `opaque`, one time. A program that the command names with a
     pattern has the reason and no call: which file runs is not known. A declared launcher
     is not in `calls`: what it does is known, and it has an execute effect with
-    `RULE_LAUNCHER`.
+    `RULE_LAUNCHER`. A program file with a known content that an interpreter runs is not in
+    `calls` either: its content was analysed.
+
+    `files` holds each file that the command leaves behind with a content it spelled out.
+    A content given to `analyse` is no longer the content of its file when a write or delete
+    in `effects` reaches the path (see `change_reaches`) and its rule is not in
+    `CONTENT_KEEPING_RULES`. `doubts` has one entry for each cause of a reason
+    `changed_script_reason(path)` in `opaque`.
     """
 
     effects: tuple[PathEffect, ...]
     opaque: tuple[str, ...]
     hosts: tuple[str, ...]
     calls: tuple[ProgramCall, ...] = ()
+    files: Mapping[str, WrittenFile] = field(default_factory=dict)
+    doubts: tuple[ScriptDoubt, ...] = ()
 
 
 def exec_reason(path: str) -> str:
     """Return the opaque reason for a program file whose effects are not known."""
     return f"exec:{path}"
+
+
+def changed_script_reason(path: str) -> str:
+    """Return the opaque reason for a program file that may have changed before it ran.
+
+    The effects of the content that the analysis knows are reported. The file may have had
+    another content when it ran.
+    """
+    return f"script-may-have-changed:{path}"
+
+
+def change_reaches(changed: str, is_pattern: bool, path: str) -> bool:
+    """True when a write or delete of `changed` can change the file `path`.
+
+    That is the case when `changed` names the file itself or a directory above it. Both
+    paths are absolute and normalised. With `is_pattern`, `changed` is a pattern for
+    `fieldkit.resources.path_matches`.
+    """
+    if not is_pattern:
+        return path == changed or path.startswith(changed.rstrip("/") + "/")
+    if not path.startswith(pattern_start(changed)):
+        return False
+    parts = path.split("/")
+    return any(path_matches(changed, "/".join(parts[:end])) for end in range(len(parts), 1, -1))
+
+
+def pattern_start(pattern: str) -> str:
+    """Return the text in front of the first pattern character. Every match starts with it."""
+    return _PATTERN_CHARACTER.split(pattern, maxsplit=1)[0]
 
 
 def has_command_model(name: str) -> bool:
@@ -248,7 +357,12 @@ def has_command_model(name: str) -> bool:
 
 
 def analyse(
-    command: str, *, cwd: str = "/", launchers: Sequence[tuple[str, str]] = ()
+    command: str,
+    *,
+    cwd: str = "/",
+    launchers: Sequence[tuple[str, str]] = (),
+    files: Mapping[str, str] | None = None,
+    changed: Container[str] = (),
 ) -> ShellAnalysis:
     """Analyse one shell command string. Never raises.
 
@@ -262,8 +376,13 @@ def analyse(
     the launcher file gets an execute effect. The first entry that matches wins. A command name
     without a slash is never a launcher, because its path is not known. A command name without
     a model (see `has_command_model`) gives the reason `unknown-command:<name>`.
+
+    `files` gives the content of files as earlier commands left it: the absolute, normalised
+    path of each file and its text. `changed` names the paths in `files` whose file may have
+    changed since: a run of such a file is analysed with the given text and has the reason
+    `changed_script_reason(path)`.
     """
-    analyser = _Analyser(_normalise_directory(cwd), tuple(launchers))
+    analyser = _Analyser(_normalise_directory(cwd), tuple(launchers), files or {}, changed)
     try:
         analyser.run_source(command, Stdin(StdinKind.INHERITED))
     except RecursionError:
@@ -724,6 +843,26 @@ class _State:
         )
 
 
+def _sets_parameters(arguments: Sequence[Argument]) -> bool:
+    """True when `set` with these words can give the positional parameters other values.
+
+    Only words that are options keep the parameters: `set -e`, `set -euo pipefail`,
+    `set +x`. The option `o` takes the next word as its value.
+    """
+    takes_value = False
+    for argument in arguments:
+        word = argument.value
+        if word is None:
+            return True
+        if takes_value:
+            takes_value = False
+        elif word in {"-", "--"} or not word.startswith(("-", "+")):
+            return True
+        else:
+            takes_value = "o" in word[1:]
+    return False
+
+
 def _loop_value(item: Argument) -> _Value:
     """Return what a loop variable is for one word of the loop.
 
@@ -772,6 +911,176 @@ class _Redirection:
     stdin: Stdin | None = None
     arguments: list[Argument] = field(default_factory=list)
     continuation: list[tuple[Node, str]] = field(default_factory=list)
+    # The file of the first redirection that gives standard output a new, empty file.
+    stdout: Argument | None = None
+    # False when another redirection also takes standard output, or can put other text into
+    # the same file: a second file, an append, a copy of a descriptor, the error text.
+    is_stdout_plain: bool = True
+
+    def add_output(self, target: Argument, operator: str, descriptor: str | None) -> None:
+        """Take note of a redirection of output to a file."""
+        if operator in {">", ">|"} and descriptor in {None, "1"} and self.stdout is None:
+            self.stdout = target
+        elif not (descriptor == "2" and operator in {">", ">|", ">>"} and _names_stream(target)):
+            self.is_stdout_plain = False
+
+    def merge_output(self, other: _Redirection) -> None:
+        """Add the output redirections of another part of the same command."""
+        if self.stdout is not None and other.stdout is not None:
+            self.is_stdout_plain = False
+        self.stdout = self.stdout or other.stdout
+        self.is_stdout_plain &= other.is_stdout_plain
+
+    @property
+    def output(self) -> Argument | None:
+        """The file whose content is exactly the standard output of the command, if any."""
+        return self.stdout if self.is_stdout_plain else None
+
+
+def _names_stream(target: Argument) -> bool:
+    return target.value is not None and _is_stream(normalise_path(target.value))
+
+
+@dataclass(frozen=True)
+class _Content:
+    """The content of one file as the analysis knows it.
+
+    `since` is the time of the write on the clock of opaque reasons. `has_changed` is set for
+    a content from the caller that may have changed before the command started.
+    """
+
+    text: str
+    since: int
+    has_changed: bool = False
+
+
+class _Files:
+    """The files whose content is known at one point of the command.
+
+    The caller can give many contents, so the given contents are never walked: a given
+    content is known as long as no change of the command reaches its path.
+    """
+
+    def __init__(self, given: Mapping[str, str], changed: Container[str]) -> None:
+        self._given = given
+        self._changed = changed
+        self._written: dict[str, _Content] = {}
+        # The writes and deletes of the command so far: path or pattern, and which it is.
+        self._changes: dict[tuple[str, bool], None] = {}
+
+    def get(self, path: str) -> _Content | None:
+        content = self._written.get(path)
+        if content is not None:
+            return content
+        text = self._given.get(path)
+        if text is None or any(change_reaches(*change, path) for change in self._changes):
+            return None
+        return _Content(text, 0, path in self._changed)
+
+    def write(self, path: str, content: _Content) -> None:
+        self._written[path] = content
+
+    def drop(self, path: str) -> None:
+        """Forget a content that the command wrote."""
+        self._written.pop(path, None)
+
+    def change(self, changed: str, is_pattern: bool) -> list[str]:
+        """A write or delete of `changed` ran. Return the written files it reaches."""
+        self._changes[changed, is_pattern] = None
+        reached = [path for path in self._written if change_reaches(changed, is_pattern, path)]
+        for path in reached:
+            del self._written[path]
+        return reached
+
+    @property
+    def written(self) -> Mapping[str, _Content]:
+        return self._written
+
+
+class _PartKind(Enum):
+    """Why a part of the command does not run exactly one time, in sequence."""
+
+    # It runs or not: a branch, the right side of `||`, a background job.
+    BRANCH = "branch"
+    # Its elements run any number of times, in any order: the body of a loop, the programs
+    # that Python source starts.
+    LOOP = "loop"
+    # Its elements run one time each, at the same time: a pipeline.
+    PIPELINE = "pipeline"
+
+
+@dataclass
+class _Part:
+    """A part of the command that does not run exactly one time, in sequence.
+
+    The part keeps what each of its elements does with the known contents. `element` is the
+    index of the element that is analysed. `clock` is the time on the clock of opaque reasons
+    at which the part started.
+    """
+
+    kind: _PartKind
+    clock: int
+    element: int = 0
+    # Path -> the element that set the content that the file has now.
+    set_by: dict[str, int] = field(default_factory=dict)
+    # Element -> the paths it ran with a content that it did not set itself.
+    used: dict[int, set[str]] = field(default_factory=dict)
+    # Element -> its writes and deletes: path or pattern, and which it is.
+    changed: dict[int, set[tuple[str, bool]]] = field(default_factory=dict)
+    # The elements with an opaque reason.
+    doubted: set[int] = field(default_factory=set)
+
+    def raced(self) -> list[tuple[str, bool]]:
+        """Return the files that ran with a content that another run of the part can change.
+
+        In a loop, a later turn runs the file as any element left it in an earlier turn. In
+        a pipeline, another element can change the file before this element reads it. Each
+        path comes with True when a known change is the cause, and False when an opaque
+        reason is.
+        """
+        raced: dict[str, bool] = {}
+        if self.kind is _PartKind.BRANCH:
+            return []
+        for element, paths in self.used.items():
+            others = {*self.changed, *self.doubted}
+            if self.kind is _PartKind.PIPELINE:
+                others.discard(element)
+            for path in sorted(paths):
+                is_changed = any(
+                    change_reaches(changed, is_pattern, path)
+                    for other in others
+                    for changed, is_pattern in self.changed.get(other, ())
+                )
+                if is_changed or any(other in self.doubted for other in others):
+                    raced[path] = raced.get(path, False) or is_changed
+        return list(raced.items())
+
+
+def _interpreter_line(text: str) -> list[str] | None:
+    """Return the words of the `#!` line of a program file, or None when it has none.
+
+    The system gives the text after the interpreter to it as one word. `env -S` splits its
+    word at blanks.
+    """
+    first = text.split("\n", 1)[0]
+    if not first.startswith("#!"):
+        return None
+    words = first[2:].split(None, 1)
+    if not words or not words[0].startswith("/"):
+        return None
+    program = normalise_path(words[0])
+    rest = words[1].strip() if len(words) > 1 else ""
+    directory, name = posixpath.split(program)
+    if name != "env" or directory not in SYSTEM_BINARY_DIRECTORIES:
+        if not rest:
+            return [program]
+        return None if any(blank in rest for blank in " \t") else [program, rest]
+    command = rest.split()
+    if command[:1] == ["-S"]:
+        command = command[1:]
+    elif len(command) != 1:
+        return None
+    return command or None
 
 
 def _has_dropped_text(data: bytes, root: Node) -> bool:
@@ -809,7 +1118,13 @@ def _has_dropped_text(data: bytes, root: Node) -> bool:
 class _Analyser:
     """Walks the parse tree of a command and collects effects, opaque reasons and hosts."""
 
-    def __init__(self, cwd: str | None, launchers: tuple[tuple[str, str], ...] = ()) -> None:
+    def __init__(
+        self,
+        cwd: str | None,
+        launchers: tuple[tuple[str, str], ...] = (),
+        files: Mapping[str, str] | None = None,
+        changed: Container[str] = (),
+    ) -> None:
         self._launchers = launchers
         self._effects: dict[PathEffect, None] = {}
         self._opaque: dict[str, None] = {}
@@ -822,6 +1137,16 @@ class _Analyser:
         self._dispatch_depth = 0
         # What the last command printed, with the dispatch depth of that command.
         self._printed: tuple[int, PathList] | None = None
+        self._printed_text: tuple[int, str] | None = None
+        self._files = _Files(files or {}, changed)
+        # The clock of opaque reasons: each reason has the time at which it last came up.
+        self._clock = 0
+        self._reason_times: dict[str, int] = {}
+        self._doubts: dict[ScriptDoubt, None] = {}
+        # The parts that are analysed now, the outer one first.
+        self._parts: list[_Part] = []
+        # False from the point after which a write is not certain to run in sequence.
+        self._sets_contents = True
         self._statements = 0
         self._active_functions: set[str] = set()
         self._handlers: dict[str, Callable[[Node, Stdin], None]] = {
@@ -849,18 +1174,40 @@ class _Analyser:
             "heredoc_redirect": self._bare_redirect,
         }
 
+    @property
+    def clock(self) -> int:
+        """The number of opaque reasons that came up so far, with repeats."""
+        return self._clock
+
     def result(self) -> ShellAnalysis:
         return ShellAnalysis(
             effects=tuple(self._effects),
             opaque=tuple(self._opaque),
             hosts=tuple(self._hosts),
             calls=tuple(self._calls),
+            files={
+                path: WrittenFile(content.text, tuple(self._reasons_since(content.since)))
+                for path, content in self._files.written.items()
+            },
+            doubts=tuple(self._doubts),
         )
 
     # -- recording ----------------------------------------------------------------------
 
     def add_opaque(self, reason: str) -> None:
         self._opaque.setdefault(reason)
+        self._tick(reason)
+
+    def _tick(self, reason: str) -> None:
+        """Record that something came up that can change any file."""
+        self._clock += 1
+        self._reason_times[reason] = self._clock
+        for part in self._parts:
+            part.doubted.add(part.element)
+
+    def _reasons_since(self, time: int) -> list[str]:
+        """Return the opaque reasons that came up after `time`."""
+        return [reason for reason, latest in self._reason_times.items() if latest > time]
 
     def report_unresolved(self, argument: Argument) -> None:
         if argument.value is None:
@@ -898,6 +1245,174 @@ class _Analyser:
         path = self.resolve(argument)
         if path is not None and not _is_stream(path):
             self._effects.setdefault(PathEffect(path, effect, rule, argument.is_glob))
+            if effect in _CHANGE_EFFECTS and rule not in CONTENT_KEEPING_RULES:
+                self._change_file(path, argument.is_glob)
+
+    # -- file contents ------------------------------------------------------------------
+
+    def _change_file(self, changed: str, is_pattern: bool) -> None:
+        """A write or delete of `changed` ran: the files it reaches have an unknown content."""
+        reached = self._files.change(changed, is_pattern)
+        for part in self._parts:
+            part.changed.setdefault(part.element, set()).add((changed, is_pattern))
+            for path in reached:
+                part.set_by.pop(path, None)
+
+    def set_content(self, target: Argument, text: str) -> None:
+        """A command made `text` the content of the file `target`, after its write effect."""
+        if not self._sets_contents or target.is_glob or target.text is None:
+            return
+        path = self._absolute(target.text)
+        if path is None or _is_stream(path):
+            return
+        self._files.write(path, _Content(text, self._clock))
+        for part in self._parts:
+            part.changed.setdefault(part.element, set()).add((path, False))
+            part.set_by[path] = part.element
+
+    def record_printed_text(self, depth: int, text: str) -> None:
+        self._printed_text = (depth, text)
+
+    def _begin_part(self, kind: _PartKind) -> _Part:
+        part = _Part(kind, self._clock)
+        self._parts.append(part)
+        return part
+
+    def _end_part(self, part: _Part) -> None:
+        """Leave a part: what it set is not known after it, and its races are reported."""
+        self._parts.pop()
+        for path in part.set_by:
+            self._files.drop(path)
+            for outer in self._parts:
+                outer.set_by.pop(path, None)
+        reasons = self._reasons_since(part.clock)
+        for path, is_changed in part.raced():
+            causes = [changed_script_reason(path)] if is_changed else reasons
+            self._doubt_script(path, causes)
+
+    @contextmanager
+    def _part(self, kind: _PartKind) -> Iterator[_Part]:
+        """Analyse what the caller does inside as one part of the command."""
+        part = self._begin_part(kind)
+        try:
+            yield part
+        finally:
+            self._end_part(part)
+
+    def _doubt_script(self, path: str, causes: Sequence[str]) -> None:
+        """Record that the file ran with a content that may not be the known one."""
+        self._opaque.setdefault(changed_script_reason(path))
+        self._doubts.setdefault(ScriptDoubt(path, tuple(causes)))
+        # What ran is not known for certain, so it can change any file as its causes can.
+        for cause in causes:
+            self._tick(cause)
+
+    def run_script(
+        self,
+        program: Argument,
+        arguments: Sequence[Argument] | None,
+        rule: str,
+        interpreter: Interpreter | None,
+        stdin: Stdin,
+        environment: _Environment,
+    ) -> bool:
+        """Analyse a program file as the program it is, when its content is known.
+
+        Returns False when the content is not known or the way it runs is not modelled.
+        Nothing is recorded then.
+        """
+        if program.is_glob or program.text is None:
+            return False
+        path = self._absolute(program.text)
+        if path is None or _is_stream(path):
+            return False
+        content = self._files.get(path)
+        if content is None:
+            return False
+        if interpreter is None:
+            if rule != RULE_DIRECT_EXECUTION or arguments is None:
+                return False
+            words = self._interpreter_words(content.text)
+            if words is None:
+                return False
+            # The system starts the interpreter of the `#!` line with the path of the file.
+            self._effects.setdefault(PathEffect(path, Effect.EXECUTE, rule))
+            argv = [*map(Argument.literal, words), program, *arguments]
+            self.dispatch(argv, stdin, environment)
+            return True
+        self._effects.setdefault(PathEffect(path, Effect.EXECUTE, rule))
+        causes = self._reasons_since(content.since)
+        if content.has_changed:
+            causes.append(changed_script_reason(path))
+        for part in self._parts:
+            if part.set_by.get(path) != part.element:
+                part.used.setdefault(part.element, set()).add(path)
+        if causes:
+            self._doubt_script(path, causes)
+        if self._shell_depth >= _MAX_SHELL_DEPTH:
+            self.add_opaque(OPAQUE_NESTING_LIMIT)
+        elif interpreter is Interpreter.PYTHON:
+            words_of_call = None if arguments is None else _call_words([program, *arguments])
+            self._shell_depth += 1
+            try:
+                self._run_python_text(content.text, environment, words_of_call, path)
+            finally:
+                self._shell_depth -= 1
+        elif interpreter is Interpreter.SHELL:
+            saved = self._state
+            self._state = self._child_state(environment)
+            self._set_parameters(program, arguments)
+            try:
+                self._run_shell_text(path, content, stdin)
+            finally:
+                self._state = saved
+        else:
+            if arguments:
+                self._set_parameters(None, arguments)
+            self._run_shell_text(path, content, stdin)
+            if arguments:
+                # The parameters of the caller come back. The analysis did not keep them.
+                self.forget_variables(_PARAMETERS)
+        return True
+
+    def _run_shell_text(self, path: str, content: _Content, stdin: Stdin) -> None:
+        """Analyse the content of a program file that a shell runs."""
+        self.run_source(content.text, stdin)
+        if self._files.get(path) != content:
+            # A shell reads its program while it runs. After a change of the file, what it
+            # reads is not the rest of the known text.
+            self._doubt_script(path, [changed_script_reason(path)])
+
+    def _interpreter_words(self, text: str) -> list[str] | None:
+        """Return the command of the `#!` line when it starts Python or a shell, or None."""
+        words = _interpreter_line(text)
+        if words is None:
+            return None
+        program = words[0]
+        if "/" not in program:
+            return words if is_interpreter(program) else None
+        launcher = self._find_launcher(Argument.literal(program))
+        if launcher is not None:
+            return words if is_interpreter(launcher[1]) else None
+        directory, name = posixpath.split(program)
+        is_modelled = directory in SYSTEM_BINARY_DIRECTORIES and is_interpreter(name)
+        return words if is_modelled else None
+
+    def _set_parameters(
+        self, program: Argument | None, arguments: Sequence[Argument] | None
+    ) -> None:
+        """Give the positional parameters the words of a call. None keeps `$0` as it is."""
+        variables = self._state.variables
+        words = None if arguments is None else _call_words(arguments)
+        if program is not None:
+            variables["0"] = program.text
+        for index, name in enumerate(_PARAMETERS):
+            if words is None:
+                variables[name] = None
+            else:
+                variables[name] = words[index] if index < len(words) else ""
+
+    # -- programs -----------------------------------------------------------------------
 
     def record_execution(
         self, program: Argument, arguments: Sequence[Argument] | None, rule: str
@@ -986,9 +1501,18 @@ class _Analyser:
 
     def run_python(self, source: Argument, environment: _Environment) -> None:
         text = self.text(source)
-        if text is None:
-            return
-        analysis = analyse_python(text)
+        if text is not None:
+            self._run_python_text(text, environment, None, None)
+
+    def _run_python_text(
+        self,
+        text: str,
+        environment: _Environment,
+        argv: Sequence[str | None] | None,
+        file: str | None,
+    ) -> None:
+        """Analyse Python source. `argv` and `file` are those of `analyse_python`."""
+        analysis = analyse_python(text, argv=argv, file=file)
         for effect in analysis.effects:
             argument = Argument(value=effect.path, source=effect.path, is_glob=effect.is_glob)
             self.record(argument, effect.effect, effect.rule)
@@ -996,8 +1520,15 @@ class _Analyser:
             self.add_opaque(reason)
         for host in analysis.hosts:
             self._hosts.setdefault(host)
-        for command in analysis.commands:
-            self._run_python_command(command, environment)
+        # The analysis of Python does not say whether a program starts, how many times, or
+        # in which order the programs start.
+        part = self._begin_part(_PartKind.LOOP)
+        try:
+            for index, command in enumerate(analysis.commands):
+                part.element = index
+                self._run_python_command(command, environment)
+        finally:
+            self._end_part(part)
 
     def _run_python_command(self, command: PythonCommand, environment: _Environment) -> None:
         """Analyse a program that inline Python starts, in the state of a child process."""
@@ -1017,7 +1548,12 @@ class _Analyser:
         try:
             if command.form is CommandForm.SCRIPT:
                 # The file runs in the interpreter. It sees the words of the interpreter.
-                self.record_execution(Argument.literal(command.words[0]), None, RULE_RUN_PATH)
+                program = Argument.literal(command.words[0])
+                stdin = Stdin(StdinKind.INHERITED)
+                if not self.run_script(
+                    program, None, RULE_RUN_PATH, Interpreter.PYTHON, stdin, environment
+                ):
+                    self.record_execution(program, None, RULE_RUN_PATH)
             elif self._shell_depth >= _MAX_SHELL_DEPTH:
                 self.add_opaque(OPAQUE_NESTING_LIMIT)
             elif command.form is CommandForm.SHELL:
@@ -1050,8 +1586,34 @@ class _Analyser:
 
     def _block(self, nodes: Iterable[Node], stdin: Stdin) -> None:
         for node in nodes:
-            if node.is_named and node.type != "comment":
+            if not node.is_named or node.type == "comment":
+                continue
+            following = node.next_sibling
+            if following is not None and following.type == "&":
+                with self._beside():
+                    self._statement(node, stdin)
+            else:
                 self._statement(node, stdin)
+
+    @contextmanager
+    def _beside(self) -> Iterator[None]:
+        """Analyse what the caller does inside as a job that runs beside what follows it.
+
+        A background job and a process substitution run in a shell of their own. When their
+        writes run is not known, so what they set is not known after them. A job that can
+        change a file can do so at any later time, so the command sets no content from
+        here on.
+        """
+        saved = self._state
+        self._state = saved.fork()
+        part = self._begin_part(_PartKind.BRANCH)
+        try:
+            yield
+        finally:
+            self._end_part(part)
+            self._state = saved
+            if part.changed or part.doubted:
+                self._sets_contents = False
 
     def _children(self, node: Node, stdin: Stdin) -> None:
         self._block(node.children, stdin)
@@ -1094,8 +1656,11 @@ class _Analyser:
         stack = [node]
         while stack:
             current = stack.pop()
-            if current.type in {"command_substitution", "process_substitution"}:
+            if current.type == "command_substitution":
                 self._run_isolated(current.children, Stdin(StdinKind.INHERITED))
+            elif current.type == "process_substitution":
+                with self._beside():
+                    self._block(current.children, Stdin(StdinKind.INHERITED))
             elif current.type in _RAW_PATTERN_TYPES and not current.children:
                 self._report_unparsed_command(self._text(current))
             else:
@@ -1115,12 +1680,20 @@ class _Analyser:
         saved = self._state
         self._state = saved.fork()
         try:
-            self._block(nodes, stdin)
+            with self._part(_PartKind.BRANCH):
+                self._block(nodes, stdin)
             return self._state
         finally:
             self._state = saved
 
-    def _command(self, node: Node, stdin: Stdin, extra: Sequence[Argument] = ()) -> None:
+    def _command(
+        self,
+        node: Node,
+        stdin: Stdin,
+        extra: Sequence[Argument] = (),
+        outer: _Redirection | None = None,
+    ) -> None:
+        """Analyse one command. `outer` holds the redirections that the grammar put around it."""
         assignments: list[Node] = []
         redirects: list[Node] = []
         # Runs of word nodes. Between two runs stands a lone `-` that the grammar dropped.
@@ -1157,8 +1730,19 @@ class _Analyser:
             for name, value in (self._assignment_parts(assignment) for assignment in assignments)
             if name is not None
         }
-        self.dispatch(argv, redirection.stdin or stdin, environment)
-        self._continue(redirection, stdin)
+        if outer is not None:
+            redirection.merge_output(outer)
+        with self._beside_pipe(redirection) as pipe:
+            self.dispatch(argv, redirection.stdin or stdin, environment)
+            target = redirection.output
+            printed = self._printed_text
+            if target is not None and printed is not None:
+                depth, text = printed
+                # A command that this one starts is deeper. Its output is not known to be
+                # all of the output.
+                if depth == self._dispatch_depth + 1:
+                    self.set_content(target, text)
+            self._continue(redirection, stdin, pipe)
 
     def dispatch(self, argv: Sequence[Argument], stdin: Stdin, environment: _Environment) -> None:
         """Analyse one command given as its words after expansion."""
@@ -1168,6 +1752,7 @@ class _Analyser:
         # Only the output of the last command counts: a command substitution in the words
         # of this command ran before it.
         self._printed = None
+        self._printed_text = None
         try:
             self._dispatch(argv, stdin, environment)
         finally:
@@ -1180,6 +1765,10 @@ class _Analyser:
             self.report_unresolved(name)
             report_path_arguments(context, arguments, RULE_UNKNOWN_COMMAND_ARGUMENT)
             return
+        if name.value in _ESCAPE_COMMANDS:
+            self._sets_contents = False
+        if name.value == "shift" or (name.value == "set" and _sets_parameters(arguments)):
+            self.forget_variables(_PARAMETERS)
         if "/" in name.value:
             launcher = self._find_launcher(name)
             if launcher is not None:
@@ -1243,9 +1832,18 @@ class _Analyser:
         saved = self._source
         self._source = function.source
         self._active_functions.add(name)
+        # Inside the function the positional parameters are the words of the call. The
+        # analysis does not follow them.
+        parameters = {
+            parameter: self._state.variables[parameter]
+            for parameter in _PARAMETERS
+            if parameter in self._state.variables
+        }
+        self.forget_variables(parameters)
         try:
             self._statement(function.body, stdin)
         finally:
+            self._state.variables.update(parameters)
             self._active_functions.discard(name)
             self._source = saved
 
@@ -1263,24 +1861,43 @@ class _Analyser:
         redirection = self._redirections(redirects)
         extra = list(redirection.arguments)
         effective = redirection.stdin or stdin
-        if body is None:
-            pass
-        elif body.type == "command":
-            if redirects and self._is_dropped_dash(body.end_byte, redirects[0].start_byte):
-                extra.insert(0, Argument.literal("-"))
-            self._command(body, effective, extra)
-        elif body.type == "pipeline":
-            self._pipeline(body, stdin, last_stdin=redirection.stdin, last_extra=extra)
-        else:
-            if extra:
-                self.add_opaque("unmodelled:redirect-arguments")
-            self._statement(body, effective)
-        self._continue(redirection, stdin)
+        with self._beside_pipe(redirection) as pipe:
+            if body is None:
+                pass
+            elif body.type == "command":
+                if redirects and self._is_dropped_dash(body.end_byte, redirects[0].start_byte):
+                    extra.insert(0, Argument.literal("-"))
+                self._command(body, effective, extra, redirection)
+            elif body.type == "pipeline":
+                self._pipeline(body, stdin, last_stdin=redirection.stdin, last_extra=extra)
+            else:
+                if extra:
+                    self.add_opaque("unmodelled:redirect-arguments")
+                self._statement(body, effective)
+            self._continue(redirection, stdin, pipe)
 
-    def _continue(self, redirection: _Redirection, stdin: Stdin) -> None:
-        """Analyse what follows a here-document on its first line."""
+    @contextmanager
+    def _beside_pipe(self, redirection: _Redirection) -> Iterator[_Part | None]:
+        """Analyse a command and what follows a pipe after its here-document as a pipeline.
+
+        The grammar puts what follows the pipe inside the redirection. Both run at the same
+        time. Without such a pipe there is no part.
+        """
+        if any(relation == "|" for _, relation in redirection.continuation):
+            with self._part(_PartKind.PIPELINE) as part:
+                yield part
+        else:
+            yield None
+
+    def _continue(self, redirection: _Redirection, stdin: Stdin, pipe: _Part | None = None) -> None:
+        """Analyse what follows a here-document on its first line.
+
+        `pipe` is the part that `_beside_pipe` opened for the redirection.
+        """
         for node, relation in redirection.continuation:
             if relation == "|":
+                if pipe is not None:
+                    pipe.element += 1
                 self._run_isolated(node.children, Stdin(StdinKind.PIPE))
                 # The grammar puts the rest of the line inside this pipeline, also the part
                 # after `&&` that runs in the current shell. Its state changes are unknown.
@@ -1299,9 +1916,25 @@ class _Analyser:
         last_extra: Sequence[Argument] = (),
     ) -> None:
         elements = [child for child in node.children if child.is_named and child.type != "comment"]
+        if len(elements) < 2:
+            self._pipeline_elements(elements, stdin, None, last_stdin, last_extra)
+            return
+        with self._part(_PartKind.PIPELINE) as part:
+            self._pipeline_elements(elements, stdin, part, last_stdin, last_extra)
+
+    def _pipeline_elements(
+        self,
+        elements: Sequence[Node],
+        stdin: Stdin,
+        part: _Part | None,
+        last_stdin: Stdin | None,
+        last_extra: Sequence[Argument],
+    ) -> None:
         # The list of paths that the element in front of the pipe prints, when it is one.
         printed: PathList | None = None
         for index, element in enumerate(elements):
+            if part is not None:
+                part.element = index
             is_last = index == len(elements) - 1
             element_stdin = stdin if index == 0 else Stdin(StdinKind.PIPE, paths=printed)
             if is_last and last_stdin is not None:
@@ -1375,10 +2008,11 @@ class _Analyser:
         saved = self._state
         self._state = saved.fork()
         try:
-            if redirects:
-                self._redirect(node, redirects, stdin)
-            else:
-                self._statement(node, stdin)
+            with self._part(_PartKind.BRANCH):
+                if redirects:
+                    self._redirect(node, redirects, stdin)
+                else:
+                    self._statement(node, stdin)
             outcome = self._state
         finally:
             self._state = saved
@@ -1415,7 +2049,9 @@ class _Analyser:
                 outcomes.append(self._branch(children, stdin))
                 continue
             then = next((i for i, child in enumerate(children) if child.type == "then"), 0)
-            self._block(children[:then], stdin)
+            # The condition of `elif` runs only when the conditions before it failed.
+            with self._part(_PartKind.BRANCH):
+                self._block(children[:then], stdin)
             outcomes.append(self._branch(children[then:], stdin))
         if not has_else:
             outcomes.append(self._state)
@@ -1424,10 +2060,11 @@ class _Analyser:
     def _while(self, node: Node, stdin: Stdin) -> None:
         mutations = self._mutations(node)
         self._weaken(mutations)
-        self._block(node.children_by_field_name("condition"), stdin)
-        body = node.child_by_field_name("body")
-        if body is not None:
-            self._block(body.children, stdin)
+        with self._part(_PartKind.LOOP):
+            self._block(node.children_by_field_name("condition"), stdin)
+            body = node.child_by_field_name("body")
+            if body is not None:
+                self._block(body.children, stdin)
         self._weaken(mutations)
 
     def _for(self, node: Node, stdin: Stdin) -> None:
@@ -1445,26 +2082,30 @@ class _Analyser:
             and len(items) <= _MAX_LOOP_ITEMS
             and all(item.value is not None for item in items)
         )
-        if known and variable is not None:
-            name = self._text(variable)
-            for item in items:
+        # A word that is spelled out gives one turn. A pattern gives any number of turns.
+        runs_in_sequence = known and not any(item.is_glob for item in items)
+        with nullcontext() if runs_in_sequence else self._part(_PartKind.LOOP):
+            if known and variable is not None:
+                name = self._text(variable)
+                for item in items:
+                    self._weaken(mutations)
+                    self._state.variables[name] = _loop_value(item)
+                    self._block(body_nodes, stdin)
+            else:
                 self._weaken(mutations)
-                self._state.variables[name] = _loop_value(item)
                 self._block(body_nodes, stdin)
-        else:
-            self._weaken(mutations)
-            self._block(body_nodes, stdin)
         self._weaken(mutations)
 
     def _c_style_for(self, node: Node, stdin: Stdin) -> None:
         mutations = self._mutations(node)
         self._weaken(mutations)
         body = node.child_by_field_name("body")
-        for child in node.children:
-            if body is None or child.id != body.id:
-                self._run_substitutions(child)
-        if body is not None:
-            self._statement(body, stdin)
+        with self._part(_PartKind.LOOP):
+            for child in node.children:
+                if body is None or child.id != body.id:
+                    self._run_substitutions(child)
+            if body is not None:
+                self._statement(body, stdin)
         self._weaken(mutations)
 
     def _case(self, node: Node, stdin: Stdin) -> None:
@@ -1497,8 +2138,12 @@ class _Analyser:
         stack = [node]
         while stack:
             current = stack.pop()
-            if current.type in {"command_substitution", "process_substitution"}:
+            if current.type == "command_substitution":
                 self._run_isolated(current.children, stdin)
+                continue
+            if current.type == "process_substitution":
+                with self._beside():
+                    self._block(current.children, stdin)
                 continue
             operator = current.child_by_field_name("operator")
             operator_text = "" if operator is None else self._text(operator)
@@ -1688,6 +2333,8 @@ class _Analyser:
             mutations.directory = True
         elif name in _VARIABLE_COMMANDS or name in _DECLARATION_COMMANDS:
             mutations.all_variables = True
+        elif name in _PARAMETER_COMMANDS:
+            mutations.names.update(_PARAMETERS)
         elif name == "read":
             if all(argument.type == "word" for argument in arguments):
                 mutations.names.update(self._text(argument) for argument in arguments)
@@ -1707,7 +2354,9 @@ class _Analyser:
 
     def _bare_redirect(self, node: Node, stdin: Stdin) -> None:
         """A redirection without a command, such as the `< file` of `$(< file)`."""
-        self._continue(self._redirections([node]), stdin)
+        redirection = self._redirections([node])
+        with self._beside_pipe(redirection) as pipe:
+            self._continue(redirection, stdin, pipe)
 
     def _redirections(self, nodes: Sequence[Node]) -> _Redirection:
         """Record the file effects of redirections and find where standard input comes from."""
@@ -1724,6 +2373,7 @@ class _Analyser:
                 redirection.stdin = Stdin(StdinKind.TEXT, content)
             else:
                 self.add_opaque(f"unmodelled:{node.type}")
+                redirection.is_stdout_plain = False
         return redirection
 
     def _file_redirect(self, node: Node, redirection: _Redirection) -> None:
@@ -1738,21 +2388,28 @@ class _Analyser:
         # The grammar attaches the words after the target to the redirection. They are
         # arguments of the command.
         redirection.arguments.extend(self._arguments(destinations[1:]))
-        descriptor = node.child_by_field_name("descriptor")
+        descriptor_node = node.child_by_field_name("descriptor")
+        descriptor = None if descriptor_node is None else self._text(descriptor_node)
         is_descriptor = target_node.type == "number" or self._text(target_node) == "-"
         if operator in _DUPLICATION_OPERATORS and (is_descriptor or operator == "<&"):
+            # A copy of an output descriptor can send other text to the file of standard
+            # output, or standard output to another place.
+            redirection.is_stdout_plain &= operator == "<&"
             return
         target = self._single([target_node])
         if operator == "<":
             self.record(target, Effect.READ, RULE_REDIRECT_IN)
-            if descriptor is None or self._text(descriptor) == "0":
+            if descriptor in {None, "0"}:
                 redirection.stdin = Stdin(StdinKind.FILE, target)
         elif operator in _OUTPUT_OPERATORS:
             self.record(target, Effect.WRITE, RULE_REDIRECT_OUT)
+            redirection.add_output(target, operator, descriptor)
         elif operator in _APPEND_OPERATORS:
             self.record(target, Effect.WRITE, RULE_REDIRECT_APPEND)
+            redirection.add_output(target, operator, descriptor)
         else:
             self.add_opaque(f"unmodelled:redirect{operator}")
+            redirection.is_stdout_plain = False
 
     def _heredoc_redirect(self, node: Node, redirection: _Redirection) -> None:
         start: Node | None = None
@@ -1778,6 +2435,7 @@ class _Analyser:
                 nested = self._redirections([child])
                 redirection.arguments.extend(nested.arguments)
                 redirection.continuation.extend(nested.continuation)
+                redirection.merge_output(nested)
                 later_stdin = nested.stdin or later_stdin
             elif role == "operator":
                 relation = child.type
@@ -1800,7 +2458,7 @@ class _Analyser:
             return Argument.literal("")
         source = "<<here-document"
         if is_literal:
-            return Argument(value=self._text(body), source=source)
+            return Argument(value=self._text(body), source=source, is_verbatim=True)
         word = _Word()
         self._expand_quoted_region(
             body.children, body.start_byte, body.end_byte, word, specials="$`\\\n"
@@ -1808,7 +2466,11 @@ class _Analyser:
         unknown = [*word.unresolved, *word.matched]
         if unknown:
             return Argument(value=None, source=source, unresolved=tuple(unknown))
-        return Argument(value="".join(char for char, _ in word.chars), source=source)
+        return Argument(
+            value="".join(char for char, _ in word.chars),
+            source=source,
+            is_verbatim=all(child.type == "heredoc_content" for child in body.children),
+        )
 
     # -- words --------------------------------------------------------------------------
 
@@ -1880,7 +2542,22 @@ class _Analyser:
                 replace(argument, can_split=can_split) if argument.is_glob else argument
                 for argument in arguments
             ]
+        elif len(arguments) == 1 and not word.streams and self._is_spelled_out(nodes):
+            # bash replaces a `~` without quotes also inside a word that looks like an
+            # assignment, such as `PATH=~/bin`.
+            has_tilde = any(char == "~" and kind is _Kind.LITERAL for char, kind in word.chars)
+            arguments = [replace(arguments[0], is_verbatim=not has_tilde)]
         return arguments
+
+    def _is_spelled_out(self, nodes: Sequence[Node]) -> bool:
+        """True when these nodes are text and quotes only: the shell expands nothing in them."""
+        stack = list(nodes)
+        while stack:
+            node = stack.pop()
+            if node.has_error or node.type not in _SPELLED_OUT_TYPES:
+                return False
+            stack.extend(node.children)
+        return True
 
     def _is_one_word(self, nodes: Sequence[Node]) -> bool:
         """True when the shell makes exactly one word from these nodes, whatever they hold.
@@ -1981,7 +2658,8 @@ class _Analyser:
             self._weaken(self._mutations(node))
             word.unresolved.append(brief(self._text(node)))
         elif kind == "process_substitution":
-            self._run_isolated(node.children, Stdin(StdinKind.INHERITED))
+            with self._beside():
+                self._block(node.children, Stdin(StdinKind.INHERITED))
             word.add(_PROCESS_SUBSTITUTION_PATH, _Kind.QUOTED)
             word.streams.append(brief(self._text(node)))
         else:
@@ -2159,9 +2837,25 @@ class _Context:
     def effect(self, argument: Argument, effect: Effect, rule: str) -> None:
         self._analyser.record(argument, effect, rule)
 
-    def execute(self, program: Argument, arguments: Sequence[Argument] | None, rule: str) -> None:
-        self._analyser.record_execution(program, arguments, rule)
+    def execute(
+        self,
+        program: Argument,
+        arguments: Sequence[Argument] | None,
+        rule: str,
+        interpreter: Interpreter | None = None,
+    ) -> bool:
+        analyser = self._analyser
+        clock = analyser.clock
+        is_known = analyser.run_script(
+            program, arguments, rule, interpreter, self._stdin, self._environment
+        )
+        if is_known and analyser.clock == clock:
+            # The content says all that the program does with its arguments.
+            return True
+        if not is_known:
+            analyser.record_execution(program, arguments, rule)
         report_path_arguments(self, arguments or (), RULE_PROGRAM_ARGUMENT)
+        return is_known
 
     def opaque(self, reason: str) -> None:
         self._analyser.add_opaque(reason)
@@ -2177,6 +2871,12 @@ class _Context:
 
     def print_paths(self, paths: PathList) -> None:
         self._analyser.record_printed(self._depth, paths)
+
+    def print_text(self, text: str) -> None:
+        self._analyser.record_printed_text(self._depth, text)
+
+    def write_text(self, target: Argument, text: str) -> None:
+        self._analyser.set_content(target, text)
 
     def change_directory(self, target: Argument | None) -> None:
         self._analyser.change_directory(target)

@@ -48,6 +48,26 @@ FILE_TEST_OPERATORS = frozenset(
 FILE_COMPARISON_OPERATORS = frozenset({"-nt", "-ot", "-ef"})
 RULE_TEST_OPERAND = "cmd.test.operand"
 
+# Rules of writes that leave the content of an existing file as it is: they make a directory
+# or change the attributes of a path.
+CONTENT_KEEPING_RULES = frozenset(
+    {
+        "cmd.chmod.path",
+        "cmd.chown.path",
+        "cmd.mkdir.path",
+        "cmd.touch.path",
+        "python.os.chmod",
+        "python.os.chown",
+        "python.os.makedirs",
+        "python.os.mkdir",
+        "python.os.utime",
+        "python.path.chmod",
+        "python.path.mkdir",
+        "python.path.touch",
+        "python.shutil.chown",
+    }
+)
+
 _GLOB_CHARACTERS = "*?["
 
 
@@ -73,6 +93,9 @@ class Argument:
     `can_split` is set when the argument can be several words or none in the command that
     gets it: an unquoted expansion with an unknown value, a pattern, a path that `find` or
     `xargs` passes on.
+
+    `is_verbatim` is set when the command spells the text out: the shell expands nothing in
+    it, so every character of `value` is known without an assumption about a variable.
     """
 
     value: str | None
@@ -80,6 +103,7 @@ class Argument:
     is_glob: bool = False
     unresolved: tuple[str, ...] = ()
     can_split: bool = False
+    is_verbatim: bool = False
 
     @classmethod
     def literal(cls, value: str) -> Argument:
@@ -109,6 +133,16 @@ class StdinKind(Enum):
     PIPE = "pipe"
     TEXT = "text"
     FILE = "file"
+
+
+class Interpreter(Enum):
+    """How a program file runs when a command gives it to an interpreter."""
+
+    PYTHON = "python"
+    # A shell of its own reads the file.
+    SHELL = "shell"
+    # The current shell reads the file, as `source` does.
+    SOURCED = "sourced"
 
 
 @dataclass(frozen=True)
@@ -141,10 +175,19 @@ class CommandContext(Protocol):
     def effect(self, argument: Argument, effect: Effect, rule: str) -> None:
         """Record an effect on the path named by `argument`."""
 
-    def execute(self, program: Argument, arguments: Sequence[Argument] | None, rule: str) -> None:
+    def execute(
+        self,
+        program: Argument,
+        arguments: Sequence[Argument] | None,
+        rule: str,
+        interpreter: Interpreter | None = None,
+    ) -> bool:
         """Record that a program file runs with these arguments.
 
         `arguments` is None when the words that the program gets are not known.
+        `interpreter` says how the command runs the file. None means that the system starts
+        the file as a program. Returns True when the content of the file is known and was
+        analysed as the program, in the state of the caller for `Interpreter.SOURCED`.
         """
 
     def opaque(self, reason: str) -> None: ...
@@ -160,6 +203,12 @@ class CommandContext(Protocol):
 
     def print_paths(self, paths: PathList) -> None:
         """Record that the standard output of the command is this list of paths, and no more."""
+
+    def print_text(self, text: str) -> None:
+        """Record that the standard output of the command is exactly this text."""
+
+    def write_text(self, target: Argument, text: str) -> None:
+        """Record that the command made exactly this text the content of the file `target`."""
 
     def change_directory(self, target: Argument | None) -> None:
         """Change the working directory. None means the new directory is unknown."""
@@ -440,14 +489,15 @@ _CHECKSUM_OPTIONS = _options(
     "algorithm length",
 )
 
+_CAT = _Simple(
+    _options(
+        "AbeEnstTuv",
+        long_flags="show-all number-nonblank show-ends number squeeze-blank show-tabs "
+        "show-nonprinting",
+    )
+)
+
 _SIMPLE_MODELS: dict[str, _Simple] = {
-    "cat": _Simple(
-        _options(
-            "AbeEnstTuv",
-            long_flags="show-all number-nonblank show-ends number squeeze-blank show-tabs "
-            "show-nonprinting",
-        )
-    ),
     "tac": _Simple(_options("br", "s", "before regex", "separator")),
     "head": _Simple(
         _options("qvz", "nc", "quiet silent verbose zero-terminated", "lines bytes", digits=True)
@@ -661,7 +711,6 @@ _PURE_COMMANDS = frozenset(
         "continue",
         "dirname",
         "disown",
-        "echo",
         "exit",
         "expr",
         "false",
@@ -699,6 +748,121 @@ _PURE_COMMANDS = frozenset(
 
 def _pure(context: CommandContext, arguments: Sequence[Argument]) -> None:
     del context, arguments
+
+
+# -- commands with a known output -------------------------------------------------------------
+
+
+def _spelled_out(arguments: Sequence[Argument]) -> list[str] | None:
+    """Return the words of a command when it spells every one of them out, or None."""
+    words: list[str] = []
+    for argument in arguments:
+        if not argument.is_verbatim or argument.text is None:
+            return None
+        words.append(argument.text)
+    return words
+
+
+def _stdin_text(context: CommandContext) -> str | None:
+    """Return the text on standard input when the command spells all of it out, or None."""
+    stdin = context.stdin
+    if stdin.kind is StdinKind.TEXT and stdin.content is not None and stdin.content.is_verbatim:
+        return stdin.content.text
+    return None
+
+
+def _cat(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    _run_simple(context, "cat", _CAT, arguments)
+    if all(argument.value == "-" for argument in arguments):
+        text = _stdin_text(context)
+        if text is not None:
+            context.print_text(text)
+
+
+def _echo(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    """Model `echo`: it names no file, and it prints its words.
+
+    The output is reported only where bash, dash, zsh and the program `echo` print the same
+    text: with no option but one `-n`, and with no backslash in a word.
+    """
+    words = _spelled_out(arguments)
+    if words is None:
+        return
+    ending = "\n"
+    if words and words[0] == "-n":
+        ending = ""
+        words = words[1:]
+    if (words and words[0].startswith("-")) or any("\\" in word for word in words):
+        return
+    context.print_text(" ".join(words) + ending)
+
+
+# The escapes of a `printf` format that every shell reads the same way.
+_PRINTF_ESCAPES = {
+    "\\": "\\",
+    "a": "\a",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "v": "\v",
+}
+
+
+def _printf_pieces(template: str) -> list[str | None] | None:
+    """Split a `printf` format into its text and its `%s` places. A place is None.
+
+    Returns None for a format with a part that this model does not read: a conversion other
+    than `%s` and `%%`, or an escape that is not in `_PRINTF_ESCAPES`.
+    """
+    pieces: list[str | None] = []
+    literal: list[str] = []
+    position = 0
+    while position < len(template):
+        char = template[position]
+        following = template[position + 1 : position + 2]
+        if char == "\\":
+            if following not in _PRINTF_ESCAPES:
+                return None
+            literal.append(_PRINTF_ESCAPES[following])
+            position += 2
+        elif char != "%":
+            literal.append(char)
+            position += 1
+        elif following == "%":
+            literal.append("%")
+            position += 2
+        elif following == "s":
+            pieces.extend(["".join(literal), None])
+            literal = []
+            position += 2
+        else:
+            return None
+    pieces.append("".join(literal))
+    return pieces
+
+
+def _printf_text(arguments: Sequence[Argument]) -> str | None:
+    """Return what `printf` prints for a format and words that the command spells out."""
+    words = _spelled_out(arguments)
+    if not words or words[0].startswith("-"):
+        return None
+    pieces = _printf_pieces(words[0])
+    if pieces is None:
+        return None
+    values = words[1:]
+    places = sum(1 for piece in pieces if piece is None)
+    output: list[str] = []
+    # The format is used again as long as words are left. A place without a word is empty.
+    while True:
+        for piece in pieces:
+            if piece is not None:
+                output.append(piece)
+            elif values:
+                output.append(values.pop(0))
+        if not values or not places:
+            return "".join(output)
 
 
 # -- text tools -------------------------------------------------------------------------------
@@ -1108,10 +1272,16 @@ _TEE_OPTIONS = _options("aip", "", "append ignore-interrupts output-error")
 
 def _tee(context: CommandContext, arguments: Sequence[Argument]) -> None:
     parsed = _parse(context, "tee", arguments, _TEE_OPTIONS)
-    rule = "cmd.tee.append" if parsed.has("-a", "--append") else "cmd.tee.file"
+    appends = parsed.has("-a", "--append")
+    rule = "cmd.tee.append" if appends else "cmd.tee.file"
+    text = _stdin_text(context)
     for operand in parsed.operands:
         if operand.value != "-":
             context.effect(operand, Effect.WRITE, rule)
+            if text is not None and not appends:
+                context.write_text(operand, text)
+    if text is not None and all(operand.value != "-" for operand in parsed.operands):
+        context.print_text(text)
 
 
 # -- file management --------------------------------------------------------------------------
@@ -1864,7 +2034,8 @@ def _script_from_stdin(context: CommandContext, name: str, *, python: bool) -> N
             context.run_shell(stdin.content, isolated=True)
     elif stdin.kind is StdinKind.FILE and stdin.content is not None:
         # The words that a script from standard input gets are not modelled.
-        context.execute(stdin.content, None, f"cmd.{name}.script")
+        interpreter = Interpreter.PYTHON if python else Interpreter.SHELL
+        context.execute(stdin.content, None, f"cmd.{name}.script", interpreter)
     else:
         context.opaque("exec:stdin")
 
@@ -1893,6 +2064,8 @@ def _python_module(
 
 def _python(context: CommandContext, arguments: Sequence[Argument]) -> None:
     index = 0
+    # With `-i` the interpreter reads more source from standard input after the script.
+    reads_more = False
     while index < len(arguments):
         argument = arguments[index]
         index += 1
@@ -1908,7 +2081,8 @@ def _python(context: CommandContext, arguments: Sequence[Argument]) -> None:
                 _unmodelled_option(context, "python", text)
             return
         if not text.startswith("-"):
-            context.execute(argument, arguments[index:], "cmd.python.script")
+            interpreter = None if reads_more else Interpreter.PYTHON
+            context.execute(argument, arguments[index:], "cmd.python.script", interpreter)
             return
         for position in range(1, len(text)):
             letter = text[position]
@@ -1930,6 +2104,7 @@ def _python(context: CommandContext, arguments: Sequence[Argument]) -> None:
                 break
             if letter not in _PYTHON_FLAGS:
                 _unmodelled_option(context, "python", f"-{letter}")
+            reads_more |= letter == "i"
     _script_from_stdin(context, "python", python=True)
 
 
@@ -1941,6 +2116,8 @@ _SHELL_LONG_FLAGS = frozenset(
 
 def _shell(context: CommandContext, arguments: Sequence[Argument]) -> None:
     index = 0
+    # With `-n` the shell reads the script and runs none of it.
+    runs_nothing = False
     while index < len(arguments):
         argument = arguments[index]
         index += 1
@@ -1970,8 +2147,10 @@ def _shell(context: CommandContext, arguments: Sequence[Argument]) -> None:
                 return
             if text[0] == "-" and "s" in letters:
                 break
+            runs_nothing |= text[0] == "-" and "n" in letters
         else:
-            context.execute(argument, arguments[index:], "cmd.sh.script")
+            interpreter = None if runs_nothing else Interpreter.SHELL
+            context.execute(argument, arguments[index:], "cmd.sh.script", interpreter)
             return
     _script_from_stdin(context, "sh", python=False)
 
@@ -2014,6 +2193,10 @@ def _printf(context: CommandContext, arguments: Sequence[Argument]) -> None:
     if arguments and arguments[0].value == "-v":
         name = context.text(arguments[1]) if len(arguments) > 1 else None
         context.forget_variables(None if name is None else [name])
+        return
+    text = _printf_text(arguments)
+    if text is not None:
+        context.print_text(text)
 
 
 def _declare(context: CommandContext, arguments: Sequence[Argument]) -> None:
@@ -2048,8 +2231,11 @@ def _eval(context: CommandContext, arguments: Sequence[Argument]) -> None:
 
 
 def _source(context: CommandContext, arguments: Sequence[Argument]) -> None:
-    if arguments:
-        context.execute(arguments[0], arguments[1:], "cmd.source.script")
+    if not arguments:
+        return
+    rule = "cmd.source.script"
+    if not context.execute(arguments[0], arguments[1:], rule, Interpreter.SOURCED):
+        # What the file assigns is not known.
         context.forget_variables(None)
 
 
@@ -2209,6 +2395,8 @@ def _build_models() -> dict[str, CommandModel]:
     models.update({name: _simple_model(name, spec) for name, spec in _SIMPLE_MODELS.items()})
     models.update({name: _wrapper_model(name, spec) for name, spec in _WRAPPERS.items()})
     custom: dict[str, CommandModel] = {
+        "cat": _cat,
+        "echo": _echo,
         "grep": _grep,
         "egrep": _grep,
         "fgrep": _grep,
@@ -2281,3 +2469,8 @@ def find_model(name: str) -> CommandModel | None:
     if model is None and _PYTHON_NAME.fullmatch(name) is not None:
         return _python
     return model
+
+
+def is_interpreter(name: str) -> bool:
+    """True when the command with this name is modelled as a Python interpreter or a shell."""
+    return find_model(name) in (_python, _shell)

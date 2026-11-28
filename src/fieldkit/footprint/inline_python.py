@@ -29,6 +29,11 @@ The source can change its own working directory and environment. The analyser do
 the order of such changes. After an `os.chdir` call anywhere in the source, every relative
 path is unknown. When the source uses `os.environ`, `os.putenv` or `os.unsetenv`, or passes
 `env=`, the environment of a program it starts is unknown.
+
+The caller can give the words of the command line and the path of the program file. Then
+`sys.argv[N]` and `__file__` are constants, as long as the source only reads them: an index
+or a slice of `sys.argv` and `len(sys.argv)` are the only uses that keep the list known.
+`__file__` is the absolute path of the file, as Python 3.9 and later set it.
 """
 
 from __future__ import annotations
@@ -37,6 +42,7 @@ import ast
 import posixpath
 import re
 import warnings
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from enum import Enum
 from urllib.parse import urlsplit
@@ -122,15 +128,23 @@ def url_host(url: str) -> str | None:
     return host or None
 
 
-def analyse_python(source: str) -> PythonAnalysis:
-    """Analyse Python source text. Never raises."""
+def analyse_python(
+    source: str, *, argv: Sequence[str | None] | None = None, file: str | None = None
+) -> PythonAnalysis:
+    """Analyse Python source text. Never raises.
+
+    `argv` holds the words that the source finds in `sys.argv`. A word is None when its text
+    is not known. `argv` is None when the number of words is not known. `file` is the
+    absolute path of the file that holds the source, or None when no file does or its path
+    is not known.
+    """
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             tree = ast.parse(source)
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         return PythonAnalysis((), (OPAQUE_SYNTAX_ERROR,), (), ())
-    analyser = _Analyser(tree)
+    analyser = _Analyser(tree, argv, file)
     analyser.run()
     return analyser.result()
 
@@ -432,6 +446,8 @@ _ENVIRONMENT_NAMES = frozenset({"os.environ", "os.environb", "os.putenv", "os.un
 # modelled as this command.
 _INTERPRETER_NAME = "sys.executable"
 _INTERPRETER_COMMAND = "python3"
+_ARGUMENTS_NAME = "sys.argv"
+_FILE_NAME = "__file__"
 _HTTP_VERBS = frozenset({"get", "post", "put", "patch", "delete", "head", "options"})
 _HTTP_CLIENTS = frozenset({"requests", "httpx"})
 _HTTP_CONNECTIONS = frozenset({"http.client.HTTPConnection", "http.client.HTTPSConnection"})
@@ -629,6 +645,18 @@ def _without_known_directory(command: PythonCommand) -> PythonCommand:
     return replace(command, cwd=None, has_unknown_cwd=True)
 
 
+def _constant_index(node: ast.Subscript) -> int | None:
+    """Return the index of `value[N]` when N is an integer constant, also a negative one."""
+    index = node.slice
+    sign = 1
+    if isinstance(index, ast.UnaryOp) and isinstance(index.op, ast.USub):
+        index = index.operand
+        sign = -1
+    if isinstance(index, ast.Constant) and type(index.value) is int:
+        return sign * index.value
+    return None
+
+
 def _argument(call: ast.Call, index: int, name: str | None) -> ast.expr | None:
     if index < len(call.args):
         return call.args[index]
@@ -640,9 +668,15 @@ def _argument(call: ast.Call, index: int, name: str | None) -> ast.expr | None:
 
 
 class _Analyser:
-    def __init__(self, tree: ast.Module) -> None:
+    def __init__(
+        self, tree: ast.Module, argv: Sequence[str | None] | None = None, file: str | None = None
+    ) -> None:
         self._tree = tree
         self._bindings = _collect_bindings(tree)
+        # The words of the command line. `_survey` sets this to None when the source can
+        # change `sys.argv`.
+        self._arguments = argv
+        self._file = file
         self._effects: dict[PythonEffect, None] = {}
         self._opaque: dict[str, None] = dict.fromkeys(self._bindings.opaque)
         self._hosts: dict[str, None] = {}
@@ -666,18 +700,31 @@ class _Analyser:
 
     def _survey(self, nodes: list[ast.AST], calls: list[ast.Call]) -> None:
         """Collect the facts about the whole source that the model of a process call needs."""
+        # The nodes whose use cannot change a list: the list of `value[...]` that is read,
+        # and the argument of `len`.
+        only_read: set[int] = set()
+        for node in nodes:
+            if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
+                only_read.add(id(node.value))
+        for call in calls:
+            qualified = self._qualified_name(call.func)
+            if qualified in _PROCESS_CALLS:
+                command = _argument(call, 0, "args")
+                if command is not None:
+                    self._process_commands.add(id(command))
+            if qualified == "len" and len(call.args) == 1 and not call.keywords:
+                only_read.add(id(call.args[0]))
         for node in nodes:
             if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
                 self._reads.setdefault(node.id, set()).add(id(node))
             if isinstance(node, ast.Attribute) and node.attr == "executable":
                 self._rebinds_interpreter |= not isinstance(node.ctx, ast.Load)
             if isinstance(node, ast.Name | ast.Attribute):
-                self._changes_environment |= self._qualified_name(node) in _ENVIRONMENT_NAMES
-        for call in calls:
-            if self._qualified_name(call.func) in _PROCESS_CALLS:
-                command = _argument(call, 0, "args")
-                if command is not None:
-                    self._process_commands.add(id(command))
+                qualified = self._qualified_name(node)
+                self._changes_environment |= qualified in _ENVIRONMENT_NAMES
+                if qualified == _ARGUMENTS_NAME and id(node) not in only_read:
+                    # Any other use can change the list or give it another name.
+                    self._arguments = None
 
     def _indirect_references(self, nodes: list[ast.AST], calls: list[ast.Call]) -> None:
         """Report a function with an effect that is used as a value instead of being called.
@@ -766,8 +813,12 @@ class _Analyser:
         if isinstance(node, ast.Constant):
             return _Text(node.value) if isinstance(node.value, str) else None
         if isinstance(node, ast.Name):
+            if node.id == _FILE_NAME and node.id not in self._bindings.bound:
+                return None if self._file is None else _Text(self._file)
             bound = self._bindings.constants.get(node.id)
             return None if bound is None else self._evaluate(bound, depth + 1)
+        if isinstance(node, ast.Subscript):
+            return self._evaluate_argument(node, depth)
         if isinstance(node, ast.JoinedStr):
             return self._evaluate_fstring(node, depth)
         if isinstance(node, ast.BinOp):
@@ -777,6 +828,18 @@ class _Analyser:
         if isinstance(node, ast.Attribute):
             return self._evaluate_attribute(node, depth)
         return None
+
+    def _evaluate_argument(self, node: ast.Subscript, depth: int) -> _Value:
+        """Return the value of `sys.argv[N]` when the caller gave that word."""
+        index = _constant_index(node)
+        if index is None or self._arguments is None:
+            return None
+        if self._qualified_name(node.value, depth + 1) != _ARGUMENTS_NAME:
+            return None
+        if not -len(self._arguments) <= index < len(self._arguments):
+            return None
+        word = self._arguments[index]
+        return None if word is None else _Text(word)
 
     def _evaluate_text(self, node: ast.expr, depth: int = 0) -> str | None:
         """Return the text of a constant string or path expression."""

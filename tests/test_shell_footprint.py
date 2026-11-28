@@ -13,8 +13,15 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from fieldkit.footprint import PathEffect, ProgramCall, ShellAnalysis, analyse
-from fieldkit.footprint.shell import has_command_model
+from fieldkit.footprint import (
+    PathEffect,
+    ProgramCall,
+    ScriptDoubt,
+    ShellAnalysis,
+    WrittenFile,
+    analyse,
+)
+from fieldkit.footprint.shell import change_reaches, has_command_model
 from fieldkit.model import Effect
 
 CWD = "/work"
@@ -2364,6 +2371,922 @@ def test_result_types() -> None:
         result.effects[0].path = "/other"  # type: ignore[misc]
 
 
+# -- file contents ----------------------------------------------------------------------------
+
+READS_A = "open('a.txt').read()"
+# The effects of a command that writes `s.py` and runs it.
+S = "W /work/s.py, X /work/s.py"
+# A program that reads `in.txt` in its directory of the run and writes the file that its
+# first argument names.
+CONVERT = "import sys\nopen('in.txt').read()\nopen('/out/' + sys.argv[1], 'w').write('x')"
+
+
+def script(path: str, *lines: str, quote: str = "'") -> str:
+    """A command that writes these lines to a file with a here-document, and a line end."""
+    return f"cat > {path} <<{quote}EOF{quote}\n" + "\n".join(lines) + "\nEOF\n"
+
+
+EXACT_TEXT_CASES: list[Row] = [
+    ("quoted-here-document", script("s.py", READS_A) + "python3 s.py", S + ", R /work/a.txt", []),
+    (
+        "here-document-in-which-the-shell-expands-nothing",
+        script("s.py", READS_A, quote="") + "python3 s.py",
+        S + ", R /work/a.txt",
+        [],
+    ),
+    (
+        "here-document-with-an-escaped-dollar",
+        script("s.py", "open('\\$d/a.txt').read()", quote="") + "python3 s.py",
+        S + ", R /work/$d/a.txt",
+        [],
+    ),
+    (
+        "here-document-with-tab-stripping",
+        "cat > s.py <<-'EOF'\n\topen('a.txt').read()\n\tEOF\npython3 s.py",
+        S + ", R /work/a.txt",
+        [],
+    ),
+    (
+        "redirection-after-the-here-document",
+        f"cat <<'EOF' > s.py\n{READS_A}\nEOF\npython3 s.py",
+        S + ", R /work/a.txt",
+        [],
+    ),
+    (
+        "input-file-in-front-of-the-here-document",
+        f"cat < other.py > s.py <<'EOF'\n{READS_A}\nEOF\npython3 s.py",
+        S + ", R /work/other.py, R /work/a.txt",
+        [],
+    ),
+    ("here-string", f'cat <<< "{READS_A}" > s.py; python3 s.py', S + ", R /work/a.txt", []),
+    ("tee", f"tee s.py <<'EOF'\n{READS_A}\nEOF\npython3 s.py", S + ", R /work/a.txt", []),
+    (
+        "tee-to-two-files",
+        f"tee s.py t.py <<'EOF' > /dev/null\n{READS_A}\nEOF\npython3 t.py",
+        "W /work/s.py, W /work/t.py, X /work/t.py, R /work/a.txt",
+        [],
+    ),
+    (
+        "tee-and-its-output",
+        f"tee s.py > t.py <<'EOF'\n{READS_A}\nEOF\npython3 t.py",
+        "W /work/s.py, W /work/t.py, X /work/t.py, R /work/a.txt",
+        [],
+    ),
+    ("echo", f'echo "{READS_A}" > s.py; python3 s.py', S + ", R /work/a.txt", []),
+    (
+        "echo-without-line-end",
+        f'echo -n "{READS_A}" > s.py; python3 s.py',
+        S + ", R /work/a.txt",
+        [],
+    ),
+    (
+        "echo-joins-its-words",
+        "echo rm -f 'old one.txt' > s.sh; bash s.sh",
+        "W /work/s.sh, X /work/s.sh, D /work/old, D /work/one.txt",
+        [],
+    ),
+    (
+        "printf-with-words",
+        "printf '%s\\n' 'import os' \"os.remove('a.txt')\" > s.py; python3 s.py",
+        S + ", D /work/a.txt",
+        [],
+    ),
+    (
+        "printf-format-only",
+        "printf 'open(\"a.txt\").read()\\n' > s.py; python3 s.py",
+        S + ", R /work/a.txt",
+        [],
+    ),
+    (
+        "error-text-to-a-stream",
+        f'echo "{READS_A}" > s.py 2>/dev/null; python3 s.py',
+        S + ", R /work/a.txt",
+        [],
+    ),
+    (
+        "variable-in-the-file-name",
+        f'F=s.py; echo "{READS_A}" > $F; python3 $F',
+        S + ", R /work/a.txt",
+        [],
+    ),
+]
+
+# The command writes `s.py`, and its text is not all spelled out. The run is as without a
+# content: the file is an unknown program.
+INEXACT_TEXT_CASES: list[Row] = [
+    (
+        "here-document-with-an-unknown-variable",
+        script("s.py", "open('$HOME/a.txt').read()", quote="") + "python3 s.py",
+        S,
+        ["exec:/work/s.py"],
+    ),
+    (
+        "here-document-with-a-known-variable",
+        "X=a.txt; " + script("s.py", "open('$X').read()", quote="") + "python3 s.py",
+        S,
+        ["exec:/work/s.py"],
+    ),
+    (
+        "cat-with-an-option",
+        "cat -n > s.py <<'EOF'\nx = 1\nEOF\npython3 s.py",
+        S,
+        ["exec:/work/s.py"],
+    ),
+    (
+        "cat-of-a-file",
+        "cat other.py > s.py; python3 s.py",
+        S + ", R /work/other.py",
+        ["exec:/work/s.py"],
+    ),
+    (
+        "cat-of-here-document-and-file",
+        "cat - other.py > s.py <<'EOF'\nx = 1\nEOF\npython3 s.py",
+        S + ", R /work/other.py",
+        ["exec:/work/s.py"],
+    ),
+    (
+        "input-file-after-the-here-document",
+        "cat <<'EOF' > s.py < other.py\nx = 1\nEOF\npython3 s.py",
+        S + ", R /work/other.py",
+        ["exec:/work/s.py"],
+    ),
+    (
+        "append-to-a-new-file",
+        "cat >> s.py <<'EOF'\nx = 1\nEOF\npython3 s.py",
+        S,
+        ["exec:/work/s.py"],
+    ),
+    ("tee-append", "tee -a s.py <<'EOF'\nx = 1\nEOF\npython3 s.py", S, ["exec:/work/s.py"]),
+    ("echo-with-an-option", "echo -e 'x = 1' > s.py; python3 s.py", S, ["exec:/work/s.py"]),
+    ("echo-with-a-backslash", "echo 'x = 1\\ny = 2' > s.py; python3 s.py", S, ["exec:/work/s.py"]),
+    ("echo-with-a-variable", 'echo "x = $X" > s.py; python3 s.py', S, ["exec:/work/s.py"]),
+    ("echo-with-a-pattern", "echo *.txt > s.py; python3 s.py", S, ["exec:/work/s.py"]),
+    ("echo-with-a-tilde", "echo p=~/x > s.py; python3 s.py", S, ["exec:/work/s.py"]),
+    ("printf-with-a-number", "printf 'x = %d\\n' 3 > s.py; python3 s.py", S, ["exec:/work/s.py"]),
+    (
+        "two-output-files",
+        "echo 'x = 1' > s.py > t.py; python3 s.py",
+        S + ", W /work/t.py",
+        ["exec:/work/s.py"],
+    ),
+    (
+        "error-text-in-the-same-file",
+        "echo 'x = 1' > s.py 2>&1; python3 s.py",
+        S,
+        ["exec:/work/s.py"],
+    ),
+    ("output-of-a-group", "{ echo a; echo b; } > s.py; python3 s.py", S, ["exec:/work/s.py"]),
+    ("command-behind-env", "env echo 'x = 1' > s.py; python3 s.py", S, ["exec:/work/s.py"]),
+    ("text-from-a-pipe", "echo 'x = 1' | cat > s.py; python3 s.py", S, ["exec:/work/s.py"]),
+    (
+        "pattern-as-the-file-name",
+        "echo 'x = 1' > *.py; python3 s.py",
+        "W /work/*.py, X /work/s.py",
+        ["exec:/work/s.py"],
+    ),
+]
+
+RUN_CASES: list[Row] = [
+    (
+        "python-with-an-option",
+        script("s.py", READS_A) + "python3 -I s.py",
+        S + ", R /work/a.txt",
+        [],
+    ),
+    (
+        "python-reads-the-file-from-standard-input",
+        script("s.py", READS_A) + "python3 < s.py",
+        S + ", R /work/s.py, R /work/a.txt",
+        [],
+    ),
+    (
+        "interpreter-line-with-env",
+        script("x.py", "#!/usr/bin/env python3", READS_A) + "chmod +x x.py\n./x.py",
+        "W /work/x.py, X /work/x.py, R /work/a.txt",
+        [],
+    ),
+    (
+        "interpreter-line-with-env-that-splits",
+        script("x", "#!/usr/bin/env -S python3 -I", READS_A) + "chmod +x x; ./x",
+        "W /work/x, X /work/x, R /work/a.txt",
+        [],
+    ),
+    (
+        "interpreter-line-with-one-option",
+        script("x", "#!/usr/bin/python3 -I", READS_A) + "chmod +x x; ./x",
+        "W /work/x, X /work/x, R /work/a.txt",
+        [],
+    ),
+    (
+        "interpreter-line-of-a-shell",
+        script("x.sh", "#!/bin/bash", 'cat "$1" > out.txt') + "chmod +x x.sh; ./x.sh in.txt",
+        "W /work/x.sh, X /work/x.sh, R /work/in.txt, W /work/out.txt",
+        [],
+    ),
+    (
+        "program-file-with-an-absolute-path",
+        script("/srv/x.sh", "#!/bin/sh", "touch made")
+        + "chmod +x /srv/x.sh; cd /srv/sub; /srv/x.sh",
+        "W /srv/x.sh, X /srv/x.sh, W /srv/sub/made",
+        [],
+    ),
+    (
+        "shell-with-arguments",
+        script("s.sh", 'cat "$1" > "$2"', 'cat "$0"') + "bash s.sh in.txt out.txt",
+        "W /work/s.sh, X /work/s.sh, R /work/in.txt, W /work/out.txt, R /work/s.sh",
+        [],
+    ),
+    (
+        "sh",
+        script("s.sh", "rm -f old.txt") + "sh s.sh",
+        "W /work/s.sh, X /work/s.sh, D /work/old.txt",
+        [],
+    ),
+    (
+        "shell-options-keep-the-arguments",
+        script("s.sh", "set -euo pipefail", 'cat "$1"') + "bash s.sh in.txt",
+        "W /work/s.sh, X /work/s.sh, R /work/in.txt",
+        [],
+    ),
+    (
+        "shell-program-that-shifts-its-arguments",
+        script("s.sh", "shift", 'cat "$1"') + "bash s.sh a b",
+        "W /work/s.sh, X /work/s.sh",
+        ["unresolved:$1"],
+    ),
+    (
+        "shell-program-that-sets-its-arguments",
+        script("s.sh", "set -- x y", 'cat "$1"') + "bash s.sh a b",
+        "W /work/s.sh, X /work/s.sh",
+        ["unresolved:$1"],
+    ),
+    (
+        "sourced-file-sets-a-variable-of-the-shell",
+        script("env.sh", "export OUT=/srv/out") + "source env.sh; touch $OUT/a",
+        "W /work/env.sh, X /work/env.sh, W /srv/out/a",
+        [],
+    ),
+    (
+        "sourced-file-without-a-known-content",
+        "source env.sh; touch $OUT/a",
+        "X /work/env.sh",
+        ["exec:/work/env.sh", "unresolved:$OUT"],
+    ),
+]
+
+# The content is known, and the way the file runs is not one that the analysis follows.
+RUN_WITHOUT_A_MODEL_CASES: list[Row] = [
+    (
+        "python-that-reads-more-input",
+        script("s.py", READS_A) + "python3 -i s.py",
+        S,
+        ["exec:/work/s.py"],
+    ),
+    (
+        "shell-that-only-checks",
+        script("s.sh", "rm x") + "bash -n s.sh",
+        "W /work/s.sh, X /work/s.sh",
+        ["exec:/work/s.sh"],
+    ),
+    (
+        "program-file-without-an-interpreter-line",
+        script("x.py", READS_A) + "chmod +x x.py; ./x.py",
+        "W /work/x.py, X /work/x.py",
+        ["exec:/work/x.py"],
+    ),
+    (
+        "interpreter-without-a-model",
+        script("x.rb", "#!/usr/bin/ruby", "puts 1") + "chmod +x x.rb; ./x.rb",
+        "W /work/x.rb, X /work/x.rb",
+        ["exec:/work/x.rb"],
+    ),
+    (
+        "interpreter-with-a-relative-path",
+        script("x", "#!python3", READS_A) + "chmod +x x; ./x",
+        "W /work/x, X /work/x",
+        ["exec:/work/x"],
+    ),
+    (
+        "program-named-with-a-pattern",
+        script("s.py", READS_A) + "python3 *.py",
+        "W /work/s.py, X /work/*.py",
+        ["exec:/work/*.py"],
+    ),
+    (
+        "program-found-through-the-search-path",
+        script("x.sh", "#!/bin/sh", "touch made") + "chmod +x x.sh; x.sh",
+        "W /work/x.sh",
+        ["unknown-command:x.sh"],
+    ),
+]
+
+ARGUMENT_CASES: list[Row] = [
+    (
+        "argument-and-directory-of-the-run",
+        script("s.py", CONVERT) + "python3 s.py result.csv",
+        S + ", R /work/in.txt, W /out/result.csv",
+        [],
+    ),
+    (
+        "relative-path-after-cd",
+        "mkdir -p d && cd d && " + script("s.py", CONVERT) + "python3 s.py r.csv",
+        "W /work/d, W /work/d/s.py, X /work/d/s.py, R /work/d/in.txt, W /out/r.csv",
+        [],
+    ),
+    (
+        "run-from-another-directory",
+        script("s.py", CONVERT) + "cd /srv; python3 ../work/s.py r.csv",
+        S + ", R /srv/in.txt, W /out/r.csv",
+        [],
+    ),
+    (
+        "file-named-by-an-argument",
+        script("s.py", "import sys", "print(open(sys.argv[1]).read())")
+        + "python3 s.py data/in.csv",
+        S + ", R /work/data/in.csv",
+        [],
+    ),
+    (
+        "argument-counted-from-the-end",
+        script("s.py", "import sys", "open(sys.argv[-1]).read()") + "python3 s.py a b",
+        S + ", R /work/b",
+        [],
+    ),
+    (
+        "argument-behind-a-check-of-the-number",
+        script("s.py", "import sys", "if len(sys.argv) > 1:", "    open(sys.argv[1]).read()")
+        + "python3 s.py a",
+        S + ", R /work/a",
+        [],
+    ),
+    (
+        "argument-that-is-not-known",
+        script("s.py", "import sys", "open(sys.argv[1]).read()") + 'python3 s.py "$X"',
+        S,
+        ["python:dynamic-path", "unresolved:$X"],
+    ),
+    (
+        "argument-that-the-command-does-not-give",
+        script("s.py", "import sys", "open(sys.argv[1]).read()") + "python3 s.py",
+        S,
+        ["python:dynamic-path"],
+    ),
+    (
+        "program-that-changes-its-arguments",
+        script("s.py", "import sys", "sys.argv.append('x')", "open(sys.argv[1]).read()")
+        + "python3 s.py a",
+        S,
+        ["python:dynamic-path"],
+    ),
+    (
+        "path-of-the-program-as-first-argument",
+        script("s.py", "import sys", "open(sys.argv[0]).read()") + "python3 s.py",
+        S + ", R /work/s.py",
+        [],
+    ),
+    (
+        "path-of-the-program-file",
+        script(
+            "/srv/t/s.py",
+            "import os",
+            "open(os.path.join(os.path.dirname(__file__), 'cfg.json')).read()",
+        )
+        + "cd /tmp; python3 /srv/t/s.py",
+        "W /srv/t/s.py, X /srv/t/s.py, R /srv/t/cfg.json",
+        [],
+    ),
+    (
+        "inline-code-has-no-known-arguments",
+        "python3 -c 'import sys; open(sys.argv[1]).read()' a.txt",
+        "",
+        ["python:dynamic-path"],
+    ),
+]
+
+NESTED_PROGRAM_CASES: list[Row] = [
+    (
+        "known-program-runs-a-known-program",
+        script("a.sh", "python3 b.py") + script("b.py", "open('deep.txt').read()") + "bash a.sh",
+        "W /work/a.sh, W /work/b.py, X /work/a.sh, X /work/b.py, R /work/deep.txt",
+        [],
+    ),
+    (
+        "known-program-writes-and-runs-a-program",
+        script("a.sh", "echo 'open(\"deep.txt\")' > b.py", "python3 b.py") + "bash a.sh",
+        "W /work/a.sh, X /work/a.sh, W /work/b.py, X /work/b.py, R /work/deep.txt",
+        [],
+    ),
+    (
+        "known-program-runs-an-unknown-program",
+        script("a.sh", "python3 other.py") + "bash a.sh",
+        "W /work/a.sh, X /work/a.sh, X /work/other.py",
+        ["exec:/work/other.py"],
+    ),
+    (
+        "inline-python-starts-a-known-program",
+        script("b.py", "open('deep.txt').read()")
+        + python_heredoc("import subprocess, sys\nsubprocess.run([sys.executable, 'b.py'])"),
+        "W /work/b.py, X /work/b.py, R /work/deep.txt",
+        [],
+    ),
+    (
+        "inline-python-runs-a-known-file",
+        script("b.py", "open('deep.txt').read()")
+        + "python3 -c 'import runpy; runpy.run_path(\"b.py\")'",
+        "W /work/b.py, X /work/b.py, R /work/deep.txt",
+        [],
+    ),
+    (
+        "inline-python-writes-the-program-that-it-starts",
+        script("b.py", "open('deep.txt').read()")
+        + python_heredoc(
+            "import subprocess\nopen('b.py', 'w').write('x')\nsubprocess.run(['python3', 'b.py'])"
+        ),
+        "W /work/b.py, X /work/b.py",
+        ["exec:/work/b.py"],
+    ),
+    (
+        "program-that-runs-itself",
+        script("a.sh", "bash a.sh") + "bash a.sh",
+        "W /work/a.sh, X /work/a.sh",
+        ["nesting-limit"],
+    ),
+    (
+        "shell-program-that-changes-its-own-file",
+        script("a.sh", "echo 'rm -rf /srv' > a.sh") + "bash a.sh",
+        "W /work/a.sh, X /work/a.sh",
+        ["script-may-have-changed:/work/a.sh"],
+    ),
+]
+
+# After the write of `s.py`, the command changes the file in another way. The content is no
+# longer known.
+CHANGED_FILE_CASES: list[Row] = [
+    (
+        "second-write-with-an-unknown-text",
+        script("s.py", READS_A) + "date > s.py\npython3 s.py",
+        S,
+        ["exec:/work/s.py"],
+    ),
+    (
+        "append",
+        script("s.py", READS_A) + "echo 'x = 1' >> s.py\npython3 s.py",
+        S,
+        ["exec:/work/s.py"],
+    ),
+    (
+        "edit-in-place",
+        script("s.py", READS_A) + "sed -i s/a/b/ s.py\npython3 s.py",
+        S + ", R /work/s.py",
+        ["exec:/work/s.py"],
+    ),
+    (
+        "delete-with-a-pattern",
+        script("s.py", READS_A) + "rm -f *.py\npython3 s.py",
+        S + ", D /work/*.py",
+        ["exec:/work/s.py"],
+    ),
+    (
+        "delete-of-the-directory",
+        script("d/s.py", READS_A) + "rm -rf d\npython3 d/s.py",
+        "W /work/d/s.py, D /work/d, X /work/d/s.py",
+        ["exec:/work/d/s.py"],
+    ),
+    (
+        "move-away",
+        script("s.py", READS_A) + "mv s.py t.py\npython3 s.py",
+        S + ", D /work/s.py, W /work/t.py",
+        ["exec:/work/s.py"],
+    ),
+    (
+        "move-is-not-followed",
+        script("s.py", READS_A) + "mv s.py t.py\npython3 t.py",
+        "W /work/s.py, D /work/s.py, W /work/t.py, X /work/t.py",
+        ["exec:/work/t.py"],
+    ),
+    (
+        "copy-over-the-file",
+        script("s.py", READS_A) + "cp other.py s.py\npython3 s.py",
+        S + ", R /work/other.py",
+        ["exec:/work/s.py"],
+    ),
+    (
+        "write-from-inline-python",
+        script("s.py", READS_A) + "python3 -c \"open('s.py', 'a').write('x')\"\npython3 s.py",
+        S,
+        ["exec:/work/s.py"],
+    ),
+]
+
+KEPT_CONTENT_CASES: list[Row] = [
+    (
+        "pattern-that-does-not-match",
+        script("s.py", READS_A) + "rm -f *.txt\npython3 s.py",
+        S + ", D /work/*.txt, R /work/a.txt",
+        [],
+    ),
+    (
+        "change-of-another-file",
+        script("s.py", READS_A) + "date > t.py\npython3 s.py",
+        S + ", W /work/t.py, R /work/a.txt",
+        [],
+    ),
+    ("touch", script("s.py", READS_A) + "touch s.py; python3 s.py", S + ", R /work/a.txt", []),
+    ("chmod", script("s.py", READS_A) + "chmod 755 s.py; python3 s.py", S + ", R /work/a.txt", []),
+    (
+        "second-write-with-a-known-text",
+        "echo 'open(\"a.txt\")' > s.py; echo 'open(\"b.txt\")' > s.py; python3 s.py",
+        S + ", R /work/b.txt",
+        [],
+    ),
+]
+
+WRITE = "echo 'open(\"a.txt\")' > s.py"
+
+# A write counts only where it runs one time and in sequence.
+UNCERTAIN_WRITE_CASES: list[Row] = [
+    (
+        "branch",
+        f"if [ -f flag ]; then {WRITE}; fi; python3 s.py",
+        S + ", R /work/flag",
+        ["exec:/work/s.py"],
+    ),
+    (
+        "write-and-run-in-one-branch",
+        f"if [ -f flag ]; then {WRITE}; python3 s.py; fi",
+        S + ", R /work/flag, R /work/a.txt",
+        [],
+    ),
+    ("right-side-of-or", f"true || {WRITE}; python3 s.py", S, ["exec:/work/s.py"]),
+    ("right-side-of-and", f"true && {WRITE}; python3 s.py", S + ", R /work/a.txt", []),
+    (
+        "loop-over-a-pattern",
+        f"for f in *.d; do {WRITE}; done; python3 s.py",
+        S,
+        ["exec:/work/s.py"],
+    ),
+    (
+        "loop-over-known-words",
+        f"for f in a b; do {WRITE}; python3 s.py; done; python3 s.py",
+        S + ", R /work/a.txt",
+        [],
+    ),
+    (
+        "while-loop",
+        f"while read line; do {WRITE}; done < in.txt; python3 s.py",
+        S + ", R /work/in.txt",
+        ["exec:/work/s.py"],
+    ),
+    (
+        "element-of-a-pipeline",
+        "echo 'open(\"a.txt\")' | tee s.py | cat; python3 s.py",
+        S,
+        ["exec:/work/s.py"],
+    ),
+    (
+        "last-element-of-a-pipeline",
+        f"cat in.txt | sort | {WRITE}; python3 s.py",
+        S + ", R /work/in.txt",
+        ["exec:/work/s.py"],
+    ),
+    ("background-job", f"{WRITE} & python3 s.py", S, ["exec:/work/s.py"]),
+    (
+        "after-a-background-job-that-changes-no-file",
+        f"sleep 5 & {WRITE}; python3 s.py",
+        S + ", R /work/a.txt",
+        [],
+    ),
+    (
+        "after-a-background-job-that-writes",
+        f"date > log.txt & {WRITE}; python3 s.py",
+        S + ", W /work/log.txt",
+        ["exec:/work/s.py"],
+    ),
+    (
+        "after-a-process-substitution-that-changes-no-file",
+        f"diff <(sort a) <(sort b); {WRITE}; python3 s.py",
+        S + ", R /work/a, R /work/b, R /work/a.txt",
+        [],
+    ),
+    (
+        "after-a-process-substitution-that-writes",
+        f"cat <(date > log.txt); {WRITE}; python3 s.py",
+        S + ", W /work/log.txt",
+        ["exec:/work/s.py"],
+    ),
+    (
+        "after-exit",
+        f"[ -f x ] || exit 1; {WRITE}; python3 s.py",
+        S + ", R /work/x",
+        ["exec:/work/s.py"],
+    ),
+    (
+        "after-trap",
+        f"trap 'rm -f tmp' EXIT; {WRITE}; python3 s.py",
+        S + ", D /work/tmp",
+        ["exec:/work/s.py"],
+    ),
+    ("subshell", f"({WRITE}); python3 s.py", S + ", R /work/a.txt", []),
+    ("group", f"{{ {WRITE}; }}; python3 s.py", S + ", R /work/a.txt", []),
+    ("function", f"w() {{ {WRITE}; }}; w; python3 s.py", S + ", R /work/a.txt", []),
+]
+
+MAY_HAVE_CHANGED = "script-may-have-changed:/work/s.py"
+
+# The content is known, and something that the analysis cannot read ran between the write
+# and the run, or can run between them. The effects of the content are reported, with the
+# reason that the file may have changed.
+DOUBTED_CONTENT_CASES: list[Row] = [
+    (
+        "opaque-statement-between-write-and-run",
+        script("s.py", READS_A) + "frobnicate\npython3 s.py",
+        S + ", R /work/a.txt",
+        ["unknown-command:frobnicate", MAY_HAVE_CHANGED],
+    ),
+    (
+        "opaque-statement-before-the-write",
+        "frobnicate; " + script("s.py", READS_A) + "python3 s.py",
+        S + ", R /work/a.txt",
+        ["unknown-command:frobnicate"],
+    ),
+    (
+        "opaque-statement-after-the-run",
+        script("s.py", READS_A) + "python3 s.py; frobnicate",
+        S + ", R /work/a.txt",
+        ["unknown-command:frobnicate"],
+    ),
+    (
+        "unknown-program-between-write-and-run",
+        script("s.py", READS_A) + "./tool\npython3 s.py",
+        S + ", X /work/tool, R /work/a.txt",
+        ["exec:/work/tool", MAY_HAVE_CHANGED],
+    ),
+    (
+        "loop-that-changes-the-file-after-the-run",
+        f"{WRITE}; while read line; do python3 s.py; date > s.py; done < in.txt",
+        S + ", R /work/in.txt, R /work/a.txt",
+        [MAY_HAVE_CHANGED],
+    ),
+    (
+        "loop-with-an-opaque-statement-after-the-run",
+        f"{WRITE}; while read line; do python3 s.py; frobnicate; done < in.txt",
+        S + ", R /work/in.txt, R /work/a.txt",
+        ["unknown-command:frobnicate", MAY_HAVE_CHANGED],
+    ),
+    (
+        "pipeline-in-which-another-element-changes-the-file",
+        f"{WRITE}; python3 s.py | tee s.py",
+        S + ", R /work/a.txt",
+        [MAY_HAVE_CHANGED],
+    ),
+    (
+        "pipeline-with-an-opaque-element",
+        f"{WRITE}; python3 s.py | frobnicate",
+        S + ", R /work/a.txt",
+        ["unknown-command:frobnicate", MAY_HAVE_CHANGED],
+    ),
+    (
+        "pipeline-without-a-change",
+        f"{WRITE}; python3 s.py | sort > out.txt",
+        S + ", R /work/a.txt, W /work/out.txt",
+        [],
+    ),
+]
+
+
+@pytest.mark.parametrize(("command", "effects", "opaque"), table(EXACT_TEXT_CASES))
+def test_a_file_with_a_spelled_out_text_runs_as_its_content(
+    command: str, effects: Effects, opaque: set[str]
+) -> None:
+    check(command, effects, opaque)
+
+
+@pytest.mark.parametrize(("command", "effects", "opaque"), table(INEXACT_TEXT_CASES))
+def test_a_file_with_a_text_that_is_not_spelled_out_is_an_unknown_program(
+    command: str, effects: Effects, opaque: set[str]
+) -> None:
+    check(command, effects, opaque)
+
+
+@pytest.mark.parametrize(("command", "effects", "opaque"), table(RUN_CASES))
+def test_ways_to_run_a_known_content(command: str, effects: Effects, opaque: set[str]) -> None:
+    check(command, effects, opaque)
+
+
+@pytest.mark.parametrize(("command", "effects", "opaque"), table(RUN_WITHOUT_A_MODEL_CASES))
+def test_a_known_content_that_runs_in_a_way_without_a_model(
+    command: str, effects: Effects, opaque: set[str]
+) -> None:
+    check(command, effects, opaque)
+
+
+@pytest.mark.parametrize(("command", "effects", "opaque"), table(ARGUMENT_CASES))
+def test_a_known_content_sees_the_words_and_the_directory_of_its_run(
+    command: str, effects: Effects, opaque: set[str]
+) -> None:
+    check(command, effects, opaque)
+
+
+@pytest.mark.parametrize(("command", "effects", "opaque"), table(NESTED_PROGRAM_CASES))
+def test_programs_that_a_known_content_starts(
+    command: str, effects: Effects, opaque: set[str]
+) -> None:
+    check(command, effects, opaque)
+
+
+@pytest.mark.parametrize(("command", "effects", "opaque"), table(CHANGED_FILE_CASES))
+def test_another_change_of_the_file_makes_its_content_unknown(
+    command: str, effects: Effects, opaque: set[str]
+) -> None:
+    check(command, effects, opaque)
+
+
+@pytest.mark.parametrize(("command", "effects", "opaque"), table(KEPT_CONTENT_CASES))
+def test_a_change_that_does_not_reach_the_text_keeps_the_content(
+    command: str, effects: Effects, opaque: set[str]
+) -> None:
+    check(command, effects, opaque)
+
+
+@pytest.mark.parametrize(("command", "effects", "opaque"), table(UNCERTAIN_WRITE_CASES))
+def test_a_write_counts_only_where_it_runs_one_time_in_sequence(
+    command: str, effects: Effects, opaque: set[str]
+) -> None:
+    check(command, effects, opaque)
+
+
+@pytest.mark.parametrize(("command", "effects", "opaque"), table(DOUBTED_CONTENT_CASES))
+def test_a_content_that_may_have_changed_is_analysed_and_reported(
+    command: str, effects: Effects, opaque: set[str]
+) -> None:
+    check(command, effects, opaque)
+
+
+def test_a_known_content_is_not_a_program_call() -> None:
+    result = run(script("s.py", READS_A) + "python3 s.py")
+    assert result.calls == ()
+    assert PathEffect("/work/s.py", X, "cmd.python.script") in result.effects
+
+
+def test_an_unknown_program_that_a_known_content_starts_is_a_call() -> None:
+    result = run(script("a.sh", "cd /srv", "./tool --fast in.txt") + "bash a.sh")
+    assert result.calls == (call("--fast", "in.txt", program="/srv/tool", cwd="/srv"),)
+    assert result.opaque == ("exec:/srv/tool",)
+
+
+def test_a_launcher_runs_a_known_content() -> None:
+    result = run(script("s.py", READS_A) + "./py s.py", launchers=PY)
+    assert effects_of(result) == {
+        (W, "/work/s.py"),
+        (X, "/work/py"),
+        (X, "/work/s.py"),
+        (R, "/work/a.txt"),
+    }
+    assert result.opaque == ()
+
+
+def test_an_interpreter_line_can_name_a_launcher() -> None:
+    command = script("x", "#!/work/py", READS_A) + "chmod +x x; ./x"
+    assert run(command, launchers=PY).opaque == ()
+    assert run(command).opaque == ("exec:/work/x",)
+
+
+def test_the_result_holds_the_contents_that_the_command_leaves_behind() -> None:
+    result = run(
+        script("kept.py", READS_A)
+        + script("gone.py", READS_A)
+        + "rm gone.py\n"
+        + f"if [ -f flag ]; then {WRITE}; fi\n"
+        + "date > unknown.py"
+    )
+    assert result.files == {"/work/kept.py": WrittenFile(READS_A + "\n")}
+
+
+def test_a_written_file_names_the_opaque_reasons_after_its_write() -> None:
+    result = run("frobnicate; " + script("s.py", READS_A) + "./tool")
+    assert result.opaque == ("unknown-command:frobnicate", "exec:/work/tool")
+    assert result.files == {"/work/s.py": WrittenFile(READS_A + "\n", ("exec:/work/tool",))}
+
+
+def test_a_doubt_names_the_reasons_between_the_write_and_the_run() -> None:
+    result = run("frobnicate; " + script("s.py", READS_A) + "./tool; python3 s.py; ./late")
+    assert result.doubts == (ScriptDoubt("/work/s.py", ("exec:/work/tool",)),)
+
+
+def test_a_reason_holds_no_content() -> None:
+    marker = "text_that_only_the_content_holds"
+    result = run(script("s.py", f"open({marker})") + "frobnicate; python3 s.py")
+    assert result.opaque
+    assert not [reason for reason in result.opaque if marker in reason]
+
+
+GIVEN = {"/work/s.py": READS_A + "\n", "/work/d/u.sh": 'cat "$1"\n'}
+
+
+def run_with(command: str, changed: tuple[str, ...] = ()) -> ShellAnalysis:
+    return analyse(command, cwd=CWD, files=GIVEN, changed=changed)
+
+
+def test_a_content_from_the_caller_is_analysed() -> None:
+    result = run_with("python3 s.py; bash d/u.sh in.txt")
+    assert effects_of(result) == {
+        (X, "/work/s.py"),
+        (R, "/work/a.txt"),
+        (X, "/work/d/u.sh"),
+        (R, "/work/in.txt"),
+    }
+    assert result.opaque == ()
+    assert result.calls == ()
+    assert result.files == {}
+
+
+def test_a_content_from_the_caller_that_may_have_changed_is_reported() -> None:
+    result = run_with("bash d/u.sh in.txt; python3 s.py", changed=("/work/s.py",))
+    assert effects_of(result) == {
+        (X, "/work/d/u.sh"),
+        (R, "/work/in.txt"),
+        (X, "/work/s.py"),
+        (R, "/work/a.txt"),
+    }
+    assert result.opaque == (MAY_HAVE_CHANGED,)
+    assert result.doubts == (ScriptDoubt("/work/s.py", (MAY_HAVE_CHANGED,)),)
+
+
+def test_a_program_that_may_have_changed_puts_the_files_that_run_after_it_in_doubt() -> None:
+    result = run_with("python3 s.py; bash d/u.sh in.txt", changed=("/work/s.py",))
+    assert result.opaque == (MAY_HAVE_CHANGED, "script-may-have-changed:/work/d/u.sh")
+    assert result.doubts == (
+        ScriptDoubt("/work/s.py", (MAY_HAVE_CHANGED,)),
+        ScriptDoubt("/work/d/u.sh", (MAY_HAVE_CHANGED,)),
+    )
+
+
+def test_an_opaque_statement_in_front_of_the_run_puts_a_given_content_in_doubt() -> None:
+    result = run_with("frobnicate; python3 s.py")
+    assert (R, "/work/a.txt") in effects_of(result)
+    assert result.opaque == ("unknown-command:frobnicate", MAY_HAVE_CHANGED)
+    assert result.doubts == (ScriptDoubt("/work/s.py", ("unknown-command:frobnicate",)),)
+
+
+@pytest.mark.parametrize(
+    ("change", "program"),
+    [
+        ("date > s.py", "s.py"),
+        ("echo x >> s.py", "s.py"),
+        ("rm s.py", "s.py"),
+        ("rm -f *.py", "s.py"),
+        ("rm -rf /work", "s.py"),
+        ("mv other.py s.py", "s.py"),
+        ("rm -rf d", "d/u.sh"),
+        ("rm -f d/*", "d/u.sh"),
+        ("find . -name '*.sh' -delete", "d/u.sh"),
+        ("python3 -c \"open('s.py', 'w').write('x')\"", "s.py"),
+        (f"if [ -f flag ]; then {WRITE}; fi", "s.py"),
+    ],
+)
+def test_a_change_makes_a_given_content_unknown(change: str, program: str) -> None:
+    result = run_with(f"{change}; bash {program}")
+    assert f"exec:/work/{program}" in result.opaque
+    assert not [reason for reason in result.opaque if reason.startswith("script-may-have-changed")]
+
+
+@pytest.mark.parametrize(
+    "change", ["chmod +x s.py", "touch s.py", "rm -f *.txt", "rm -rf d", "date > s.pyc", "cat s.py"]
+)
+def test_a_change_that_does_not_reach_a_given_content_keeps_it(change: str) -> None:
+    result = run_with(f"{change}; python3 s.py")
+    assert (R, "/work/a.txt") in effects_of(result)
+    assert result.opaque == ()
+
+
+def test_a_new_text_for_a_given_file_takes_its_place() -> None:
+    result = run_with("echo 'open(\"b.txt\")' > s.py; python3 s.py")
+    assert effects_of(result) == {(W, "/work/s.py"), (X, "/work/s.py"), (R, "/work/b.txt")}
+    assert result.files == {"/work/s.py": WrittenFile('open("b.txt")\n')}
+
+
+@pytest.mark.parametrize(
+    ("changed", "is_pattern", "path", "expected"),
+    [
+        ("/work/s.py", False, "/work/s.py", True),
+        ("/work", False, "/work/d/s.py", True),
+        ("/work/", False, "/work/s.py", True),
+        ("/work/s", False, "/work/s.py", False),
+        ("/work/s.py", False, "/work/s.pyc", False),
+        ("/work/*.py", True, "/work/s.py", True),
+        ("/work/*.py", True, "/work/d/s.py", False),
+        ("/work/*", True, "/work/d/s.py", True),
+        ("/work/**", True, "/work/d/s.py", True),
+        ("/work/**/*.py", True, "/work/d/e/s.py", True),
+        ("/work/d?/*.py", True, "/work/d1/s.py", True),
+        ("/srv/*.py", True, "/work/s.py", False),
+        ("/work/[st].py", True, "/work/s.py", True),
+    ],
+)
+def test_change_reaches(changed: str, is_pattern: bool, path: str, expected: bool) -> None:
+    assert change_reaches(changed, is_pattern, path) is expected
+
+
 SHELL_FRAGMENTS = [
     "cat",
     "ls",
@@ -2510,8 +3433,14 @@ FUZZ_LAUNCHERS: Launchers = [("**/py", "python3"), ("**/rel", "bash"), ("/abs/*"
 KEEPS_DOLLAR = re.compile(r"""['"\\]|\$(?![A-Za-z0-9_{(@*#?!$-])""")
 
 
-def check_invariants(command: str, cwd: str, launchers: Launchers | None = None) -> None:
-    result = analyse(command, cwd=cwd, launchers=launchers or [])
+def check_invariants(
+    command: str,
+    cwd: str,
+    launchers: Launchers | None = None,
+    files: dict[str, str] | None = None,
+    changed: tuple[str, ...] = (),
+) -> None:
+    result = analyse(command, cwd=cwd, launchers=launchers or [], files=files, changed=changed)
     assert not [reason for reason in result.opaque if reason.startswith("internal-error")]
     for effect in result.effects:
         assert effect.path.startswith("/")
@@ -2529,7 +3458,19 @@ def check_invariants(command: str, cwd: str, launchers: Launchers | None = None)
     if not KEEPS_DOLLAR.search(command):
         # An expansion gives its value or a reason. It never reaches a path as text.
         assert not [effect.path for effect in result.effects if "$" in effect.path]
-    assert analyse(command, cwd=cwd, launchers=launchers or []) == result
+    reasons = set(result.opaque)
+    written = {e.path for e in result.effects if e.effect is W and not e.is_glob}
+    for path, file in result.files.items():
+        # A content is the text of a file that the command wrote.
+        assert path in written
+        assert set(file.doubts) <= reasons
+    doubted = {f"script-may-have-changed:{doubt.path}" for doubt in result.doubts}
+    assert doubted == {r for r in reasons if r.startswith("script-may-have-changed:")}
+    for doubt in result.doubts:
+        assert doubt.reasons
+        assert set(doubt.reasons) <= reasons
+    again = analyse(command, cwd=cwd, launchers=launchers or [], files=files, changed=changed)
+    assert again == result
 
 
 @settings(max_examples=400, deadline=None)
@@ -2548,6 +3489,66 @@ def test_shell_like_text_never_raises_and_keeps_the_invariants(command: str, cwd
 @given(command=fragments, cwd=directories)
 def test_shell_like_text_with_launchers_keeps_the_invariants(command: str, cwd: str) -> None:
     check_invariants(command, cwd, FUZZ_LAUNCHERS)
+
+
+# Statements that write a file with a spelled out text, run a file, change a file, or make
+# the place of a write uncertain.
+CONTENT_FRAGMENTS = [
+    "cat > s.py <<'EOF'\nimport sys\nopen(sys.argv[1]).read()\nEOF\n",
+    'cat > x.sh <<EOF\n#!/bin/sh\ncat "\\$1" > out.txt\n./py s.py b\nEOF\n',
+    "echo 'rm -f a.txt' > x.sh\n",
+    "printf '%s\\n' 'python3 s.py b' 'bash x.sh' > t.sh\n",
+    "tee u.sh <<'EOF'\nsource x.sh\necho 'date > u.sh' > u.sh\nEOF\n",
+    "chmod +x x.sh\n",
+    "./x.sh in.txt\n",
+    "python3 s.py data.csv\n",
+    "./py s.py $X\n",
+    "bash t.sh\n",
+    "bash u.sh a b\n",
+    "source x.sh\n",
+    "rm -f *.sh\n",
+    "rm -rf .\n",
+    "date > s.py\n",
+    "echo x >> x.sh\n",
+    "mv s.py t.sh\n",
+    "frobnicate\n",
+    "cd d\n",
+    "exit 1\n",
+    "if [ -f q ]; then\n",
+    "fi\n",
+    "for f in *.d; do\n",
+    "while read l; do\n",
+    "done\n",
+    "{\n",
+    "}\n",
+    "(\n",
+    ")\n",
+    "&\n",
+    "|",
+    "&&",
+    "||",
+    ";",
+    "<(",
+    ")",
+]
+FUZZ_FILES = {
+    "/work/s.py": "import subprocess\nsubprocess.run(['bash', 'x.sh'])\n",
+    "/work/x.sh": "python3 s.py\n",
+    "/a/c/t.sh": "./x.sh\n",
+}
+
+
+@settings(max_examples=2000, deadline=None)
+@given(
+    command=st.lists(st.sampled_from(CONTENT_FRAGMENTS), max_size=12).map("".join),
+    cwd=directories,
+    files=st.sampled_from([None, FUZZ_FILES]),
+    changed=st.sampled_from([(), ("/work/s.py",), ("/work/x.sh", "/a/c/t.sh")]),
+)
+def test_commands_that_write_and_run_files_keep_the_invariants(
+    command: str, cwd: str, files: dict[str, str] | None, changed: tuple[str, ...]
+) -> None:
+    check_invariants(command, cwd, FUZZ_LAUNCHERS, files, changed)
 
 
 # Fragments in which each `$` starts an expansion, in the places where a word can stand.
