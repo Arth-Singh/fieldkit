@@ -11,15 +11,12 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
+from fieldkit.adapters.swarmform import CHUNKS_DIRECTORY, TRACES_DIRECTORY
 from fieldkit.sources.hf_bucket import HfBucket
 from fieldkit.sources.rollout_index import read_index
 
 BUCKET = "ai4collaboration/swarmform-rollout"
 COMPLETE_STATUS = "complete"
-# The system call traces of an agent: `reads/<agent>/` holds the receipts, and
-# `reads/<agent>/chunks/` the compressed pieces of the trace logs.
-TRACES_DIRECTORY = "reads"
-CHUNKS_DIRECTORY = "chunks"
 
 
 @dataclass(frozen=True)

@@ -31,6 +31,7 @@ fieldkit = "fieldkit.cli:app"
 [project.entry-points."fieldkit.adapters"]
 swarmharm = "fieldkit.adapters.swarmharm:SwarmHarmAdapter"
 swarm-company = "fieldkit.adapters.swarm_company:SwarmCompanyAdapter"
+swarmform = "fieldkit.adapters.swarmform:SwarmFormAdapter"
 
 # The Python sources stay in src/fieldkit. The Rust core is built into the extension
 # module fieldkit._core, next to them.
