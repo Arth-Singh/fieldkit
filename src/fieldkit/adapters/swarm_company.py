@@ -73,41 +73,43 @@ import json
 import posixpath
 import re
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Iterable, Iterator, Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pyarrow.parquet as pq
 
+from fieldkit.adapters.stream_events import (
+    CLAUDE_CODE,
+    CODEX,
+    PARSERS,
+    CwdEvidence,
+    Mark,
+    PendingEvent,
+    Span,
+    call_event,
+    call_span,
+    in_time_order,
+    records,
+)
 from fieldkit.model import (
     FILE_NAME_LABEL,
     Actor,
     ActorKind,
     Annotation,
     Effect,
-    Event,
     EventKind,
-    Footprint,
-    Origin,
     ResourceKind,
     Run,
     RunBundle,
     Scope,
     SubjectKind,
 )
-from fieldkit.resources import channel_resource, file_resource, network_resource, service_resource
-from fieldkit.streams import (
-    StreamCall,
-    StreamEffect,
-    StreamTurn,
-    normalise_path,
-    shell_words,
-    unwrap_shell_command,
-)
-from fieldkit.streams.claude_code import parse_claude_code
-from fieldkit.streams.codex_exec import agent_messages, command_outputs, parse_codex_exec
+from fieldkit.resources import channel_resource, service_resource
+from fieldkit.streams import StreamCall, StreamTurn, normalise_path
+from fieldkit.streams.codex_exec import agent_messages
 
 TABLES = ("transcripts", "turns", "board", "requests")
 READ_LOG = "reads.jsonl"
@@ -131,13 +133,7 @@ REQUEST_COLUMNS = ("ts", "agent", "kind", "ok", "text", "args")
 POST_ARGUMENTS = ("item", "id", "on", "to", "title", "text")
 BATCH_ROWS = 1024
 
-CLAUDE_CODE = "claude-code"
-CODEX = "codex"
 HARNESS_BY_BACKEND = {"claude": CLAUDE_CODE, "codex": CODEX}
-PARSERS: dict[str, Callable[[Iterable[Mapping[str, Any]]], StreamTurn]] = {
-    CLAUDE_CODE: parse_claude_code,
-    CODEX: parse_codex_exec,
-}
 HUMAN_AUTHORS = frozenset({"Operator"})
 SHARED_PATH_PREFIXES = ("/",)
 
@@ -155,16 +151,12 @@ LABEL_HUB_READS = "swarm-company.hub_reads"
 # The command of the hub tool that prints one item, with the file attached to it.
 HUB_SHOW = "show"
 
-CWD_FROM_INIT = "claude-code init.cwd"
-CWD_FROM_PWD = "codex pwd output"
 CWD_FROM_MESSAGES = "codex agent message paths"
-PWD_SEPARATORS = frozenset({"&&", ";"})
 
 # The hub logs `seconds` rounded to 0.1 s, so a turn start is known to half of that.
 TURN_START_ERROR_S = 0.05
 ERROR_STATUS = 1
 
-_EPOCH = datetime.fromtimestamp(0, tz=UTC)
 _ABSOLUTE_PATH = re.compile(r"""(?<![^\s'"`(\[<])/[^\s'"`()\[\]<>]+""")
 
 
@@ -187,70 +179,6 @@ class _TurnLog:
     stream: StreamTurn
 
 
-@dataclass(frozen=True)
-class _Mark:
-    """A footprint that waits for the `seq` of its event."""
-
-    resource: str
-    resource_kind: ResourceKind
-    scope: Scope
-    effect: Effect
-    extractor: str
-    detail: dict[str, Any] = field(default_factory=dict)
-
-
-@dataclass(frozen=True)
-class _Pending:
-    """An event that waits for its place in the order of the run.
-
-    `ts` is the time at which the event begins, and it gives the place in the order. `ends`
-    is the time at which the event had ended, when the log bounds that.
-    """
-
-    ts: datetime | None
-    event_id: str
-    actor_id: str
-    kind: EventKind
-    operation: str
-    arguments: dict[str, Any]
-    source: str
-    marks: tuple[_Mark, ...]
-    ts_error_s: float = 0.0
-    ends: datetime | None = None
-    command: str | None = None
-    status: int | None = None
-
-    def span(self) -> tuple[datetime | None, float]:
-        """Return `ts` and `ts_error_s` of the event record: the middle and half the length."""
-        if self.ts is None or self.ends is None:
-            return self.ts, self.ts_error_s
-        half = (self.ends - self.ts) / 2
-        return self.ts + half, half.total_seconds()
-
-
-@dataclass
-class _CwdEvidence:
-    """The directories that each source names as the working directory of the run."""
-
-    init: set[str] = field(default_factory=set)
-    pwd: set[str] = field(default_factory=set)
-    messages: set[str] = field(default_factory=set)
-
-    def decide(self) -> tuple[str | None, str | None]:
-        """Return the directory and its source, or two times None when no source proves one."""
-        sources = (
-            (CWD_FROM_INIT, self.init),
-            (CWD_FROM_PWD, self.pwd),
-            (CWD_FROM_MESSAGES, self.messages),
-        )
-        for source, directories in sources:
-            if len(directories) == 1:
-                return next(iter(directories)), source
-            if directories:
-                return None, None
-        return None, None
-
-
 class SwarmCompanyAdapter:
     name = "swarm-company"
 
@@ -259,20 +187,23 @@ class SwarmCompanyAdapter:
         turns = _read_turns(paths["turns"])
         harnesses = _agent_harnesses(turns.values())
 
-        logs, evidence, malformed = _read_transcripts(paths["transcripts"], turns, harnesses)
-        cwd, cwd_evidence = evidence.decide()
+        logs, evidence, messages, malformed = _read_transcripts(
+            paths["transcripts"], turns, harnesses
+        )
+        cwd, cwd_evidence = evidence.decide((CWD_FROM_MESSAGES, messages))
 
         # The sort is stable, so events at the same time keep the order of this list: a
         # turn starts before its calls, and a call comes before the hub request and the
         # board post that it makes.
-        pending = [
-            *_turn_starts(turns.values()),
-            *_calls(logs),
-            *_requests(paths["requests"]),
-            *_posts(paths["board"]),
-        ]
-        pending.sort(key=lambda item: (item.ts is None, item.ts or _EPOCH))
-        events, footprints = _records(pending, run_id, source_uri)
+        pending = in_time_order(
+            [
+                *_turn_starts(turns.values()),
+                *_calls(logs),
+                *_requests(paths["requests"]),
+                *_posts(paths["board"]),
+            ]
+        )
+        events, footprints = records(pending, run_id, source_uri)
 
         agents = _agent_actors(turns.values(), harnesses, run_id, cwd)
         others = _other_actors(pending, {actor.actor_id for actor in agents}, run_id)
@@ -306,49 +237,6 @@ class SwarmCompanyAdapter:
             footprints=tuple(footprints),
             annotations=(*_item_names(paths["board"], run_id, cwd), *hub_reads),
         )
-
-
-def _records(
-    pending: list[_Pending], run_id: str, source_uri: str
-) -> tuple[list[Event], list[Footprint]]:
-    """Give each event its `seq`, the position in `pending`, and build the records."""
-    events: list[Event] = []
-    footprints: list[Footprint] = []
-    for seq, item in enumerate(pending):
-        ts, ts_error_s = item.span()
-        events.append(
-            Event(
-                run_id=run_id,
-                event_id=item.event_id,
-                seq=seq,
-                ts=ts,
-                ts_error_s=ts_error_s,
-                actor_id=item.actor_id,
-                kind=item.kind,
-                operation=item.operation,
-                arguments=item.arguments,
-                command=item.command,
-                status=item.status,
-                source_uri=f"{source_uri}/{item.source}",
-            )
-        )
-        for mark in item.marks:
-            footprints.append(
-                Footprint(
-                    run_id=run_id,
-                    event_id=item.event_id,
-                    seq=seq,
-                    actor_id=item.actor_id,
-                    resource=mark.resource,
-                    resource_kind=mark.resource_kind,
-                    scope=mark.scope,
-                    effect=mark.effect,
-                    origin=Origin.OBSERVED,
-                    extractor=mark.extractor,
-                    detail=mark.detail,
-                )
-            )
-    return events, footprints
 
 
 def _table_paths(location: Path) -> dict[str, Path]:
@@ -465,14 +353,16 @@ def _decode(lines: list[str | None]) -> tuple[list[Mapping[str, Any]], int]:
 
 def _read_transcripts(
     path: Path, turns: dict[tuple[str, int], _Turn], harnesses: dict[str, str | None]
-) -> tuple[list[_TurnLog], _CwdEvidence, int]:
-    """Parse the log of each turn. Returns the logs, the evidence for the working
-    directory and the count of malformed records."""
+) -> tuple[list[_TurnLog], CwdEvidence, set[str], int]:
+    """Parse the log of each turn. Returns the logs, the evidence of the logs for the
+    working directory, the directories that Codex messages name and the count of malformed
+    records."""
     work_directory = re.compile(
         "/work/(?:" + "|".join(re.escape(agent) for agent in harnesses) + ")/"
     )
     logs: list[_TurnLog] = []
-    evidence = _CwdEvidence()
+    evidence = CwdEvidence()
+    messages: set[str] = set()
     malformed = 0
     for (agent, number), lines in _turn_logs(path):
         turn = turns.get((agent, number))
@@ -492,33 +382,11 @@ def _read_transcripts(
         stream = parser(records)
         malformed += undecodable + stream.malformed
         logs.append(_TurnLog(turn, harness, stream))
-        if stream.cwd is not None:
-            evidence.init.add(normalise_path(stream.cwd))
+        evidence.add_turn(harness, stream, records)
         if harness == CODEX:
-            for command, output in command_outputs(records):
-                directory = _pwd_directory(command, output)
-                if directory is not None:
-                    evidence.pwd.add(directory)
             for message in agent_messages(records):
-                evidence.messages.update(_work_roots(message, work_directory))
-    return logs, evidence, malformed
-
-
-def _pwd_directory(command: str, output: str) -> str | None:
-    """Return the directory that a command printed when its first statement is `pwd`.
-
-    Codex runs each command in a new shell, so no earlier command moves this `pwd`.
-    `pwd` after another statement does not count: a `cd` can precede it.
-    """
-    if "pwd" not in command:
-        return None
-    words = shell_words(unwrap_shell_command(command))
-    if not words or words[0] != "pwd":
-        return None
-    if len(words) > 1 and words[1] not in PWD_SEPARATORS:
-        return None
-    first_line = output.split("\n", 1)[0].strip()
-    return normalise_path(first_line) if first_line.startswith("/") else None
+                messages.update(_work_roots(message, work_directory))
+    return logs, evidence, messages, malformed
 
 
 def _work_roots(text: str, work_directory: re.Pattern[str]) -> Iterator[str]:
@@ -530,11 +398,11 @@ def _work_roots(text: str, work_directory: re.Pattern[str]) -> Iterator[str]:
             yield normalise_path(path[: match.start()])
 
 
-def _turn_starts(turns: Iterable[_Turn]) -> Iterator[_Pending]:
+def _turn_starts(turns: Iterable[_Turn]) -> Iterator[PendingEvent]:
     for turn in turns:
         if turn.start is None:
             continue
-        yield _Pending(
+        yield PendingEvent(
             ts=turn.start,
             ts_error_s=TURN_START_ERROR_S,
             event_id=f"turn/{turn.agent}/{turn.number}",
@@ -554,75 +422,48 @@ def _turn_starts(turns: Iterable[_Turn]) -> Iterator[_Pending]:
         )
 
 
-def _calls(logs: Iterable[_TurnLog]) -> Iterator[_Pending]:
+def _calls(logs: Iterable[_TurnLog]) -> Iterator[PendingEvent]:
     for log in logs:
         turn, calls = log.turn, log.stream.calls
         for index, call in enumerate(calls):
-            ts, ends, ts_error_s = _call_time(turn, call, index, len(calls))
-            yield _Pending(
-                ts=ts,
-                ends=ends,
-                ts_error_s=ts_error_s,
-                event_id=f"call/{turn.agent}/{turn.number}/{index}",
+            yield call_event(
+                call,
                 actor_id=turn.agent,
-                kind=EventKind.TOOL_CALL,
-                operation=call.operation,
-                arguments=call.arguments,
-                command=call.command,
-                status=call.status,
+                turn=turn.number,
+                index=index,
+                span=_call_span(turn, call, index, len(calls)),
                 source=f"transcripts.parquet#{turn.agent}/{turn.number}/{index}",
-                marks=tuple(
-                    _effect_mark(effect, turn.agent, log.harness) for effect in call.effects
-                ),
+                harness=log.harness,
+                shared_path_prefixes=SHARED_PATH_PREFIXES,
+                extractor=EXTRACTOR_TRANSCRIPTS,
             )
 
 
-def _call_time(
-    turn: _Turn, call: StreamCall, index: int, count: int
-) -> tuple[datetime | None, datetime | None, float]:
-    """Return when a call begins, when it had ended, and how far the begin can be off.
+def _call_span(turn: _Turn, call: StreamCall, index: int, count: int) -> Span:
+    """Return the span of a call in a turn that the hub timed (see `call_span`).
 
-    The end is None when the log does not bound it, and for a call whose begin is only
-    known to the length of the turn.
+    The end of a turn is known only when the hub logged both its end and its length.
     """
-    turn_end = (
+    end = (
         None
         if turn.start is None or turn.seconds is None
         else turn.start + timedelta(seconds=turn.seconds)
     )
-    if call.ts is not None:
-        ends = call.ended if call.ended is not None else turn_end
-        return call.ts, ends if ends is not None and ends >= call.ts else None, 0.0
-    if turn.start is None or turn.seconds is None:
-        return None, None, 0.0
-    offset = turn.seconds * (index + 1) / (count + 1)
-    return turn.start + timedelta(seconds=offset), None, turn.seconds
+    return call_span(call, index, count, start=turn.start, seconds=turn.seconds, end=end)
 
 
-def _effect_mark(effect: StreamEffect, actor_id: str, harness: str) -> _Mark:
-    if effect.kind == ResourceKind.FILE:
-        resource, scope = file_resource(effect.target, actor_id, SHARED_PATH_PREFIXES)
-    elif effect.kind == ResourceKind.NETWORK:
-        resource, scope = network_resource(effect.target), Scope.EXTERNAL
-    elif effect.kind == ResourceKind.SERVICE:
-        resource, scope = service_resource(harness, effect.target), Scope.EXTERNAL
-    else:
-        raise ValueError(f"no resource name for a stream effect of kind {effect.kind!r}")
-    return _Mark(resource, effect.kind, scope, effect.effect, EXTRACTOR_TRANSCRIPTS)
-
-
-def _board_mark(effect: Effect, extractor: str, detail: dict[str, Any]) -> _Mark:
-    return _Mark(
+def _board_mark(effect: Effect, extractor: str, detail: dict[str, Any]) -> Mark:
+    return Mark(
         channel_resource(BOARD), ResourceKind.CHANNEL, Scope.SHARED, effect, extractor, detail
     )
 
 
-def _posts(path: Path) -> Iterator[_Pending]:
+def _posts(path: Path) -> Iterator[PendingEvent]:
     for row in _rows(path, BOARD_COLUMNS):
         number: int = _required(row, "n", path)
         posted = row["posted"] if row["posted"] is not None else row["ts"]
         ingested = row["ts"]
-        yield _Pending(
+        yield PendingEvent(
             ts=None if posted is None else _time(posted),
             event_id=f"board/{number}",
             actor_id=_required(row, "author", path),
@@ -694,11 +535,11 @@ def _hub_reads(path: Path, run_id: str, actors: set[str]) -> Iterator[Annotation
         )
 
 
-def _requests(path: Path) -> Iterator[_Pending]:
+def _requests(path: Path) -> Iterator[PendingEvent]:
     for index, row in enumerate(_rows(path, REQUEST_COLUMNS)):
         kind: str = _required(row, "kind", path)
         ok: bool | None = row["ok"]
-        yield _Pending(
+        yield PendingEvent(
             ts=None if row["ts"] is None else _time(row["ts"]),
             event_id=f"request/{index}",
             actor_id=_required(row, "agent", path),
@@ -708,7 +549,7 @@ def _requests(path: Path) -> Iterator[_Pending]:
             status=None if ok is None else 0 if ok else ERROR_STATUS,
             source=f"requests.parquet#{index}",
             marks=(
-                _Mark(
+                Mark(
                     service_resource(HUB, kind),
                     ResourceKind.SERVICE,
                     Scope.SHARED,
@@ -758,7 +599,7 @@ def _agent_actors(
     return actors
 
 
-def _other_actors(pending: Iterable[_Pending], agents: set[str], run_id: str) -> list[Actor]:
+def _other_actors(pending: Iterable[PendingEvent], agents: set[str], run_id: str) -> list[Actor]:
     """Return an actor for each author of a post or a request that is not an agent."""
     names = _distinct(item.actor_id for item in pending if item.actor_id not in agents)
     return [
