@@ -155,6 +155,30 @@ def test_a_write_event_is_a_possible_origin_up_to_the_moment_of_its_actor(tmp_pa
     assert not reaches_the_event("5")
 
 
+def test_a_write_whose_file_nobody_read_is_an_origin_by_the_moments_of_its_actor(
+    tmp_path: Path,
+) -> None:
+    # The example of the docstring of `BackwardTrace`: a wrote notes at second 1 and report
+    # from second 4 to 5, and b read report at second 7, before its event at second 9.
+    store = Store(tmp_path)
+    steps: list[Step] = [
+        ("a", [write("/n/notes")]),
+        ("a", [write("/n/report")]),
+        ("b", [read("/n/report")]),
+        ("b", []),
+    ]
+    store.write_run(make_run("r", steps, [(1, 1), (4, 5), (7, 7), (9, 9)]))
+    found = trace_backward(store, run_id="r", event_id="4")
+    assert moments(found) == {"a": (5.0, 4.0)}
+    assert versions(found) == [("2", "/n/report", True)]
+    # The trace forward from the write of notes agrees: b holds the seed for certain from
+    # its read at second 7, before the event began.
+    forward = trace_forward(store, run_id="r", seeds=["1"])
+    reader = next(actor for actor in forward.actors if actor.actor == "b")
+    assert reader.certain is not None
+    assert reader.certain.moment == T0 + 7
+
+
 def test_a_transfer_counts_up_to_the_instant_the_event_ends(tmp_path: Path) -> None:
     def sources_at(
         span: tuple[float, float], directory: str

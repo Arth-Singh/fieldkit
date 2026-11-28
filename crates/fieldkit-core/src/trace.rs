@@ -106,6 +106,12 @@
 //! - a write event of the actor is a certain origin when it ended before the moment of the
 //!   certain level, or when it wrote a version that is marked certain.
 //!
+//! An example: `a` wrote `notes` at second 1 and `report` from second 4 to second 5, and
+//! the actor of `E` read `report` at second 7, before `E`. The moments of `a` are second 5
+//! and second 4. The write of `notes` began before second 5 and ended before second 4, so
+//! it is an origin at both levels, and nobody read `notes`: what `a` held when it wrote
+//! `notes`, it held when it wrote `report`. The versions list `report` only.
+//!
 //! The witness of an actor at a level is one chain of transfers from a write event of the
 //! actor to a read of the actor of `E`. It is the chain that leaves the actor last: at the
 //! possible level through the transfer that gives the latest moment, then the fewest
@@ -244,6 +250,11 @@ pub struct CarryingVersion {
 }
 
 /// What may have fed one event of a run.
+///
+/// The result has no list of the origins. The moments of the actors and the versions state
+/// which write events of other actors are origins, as the module documentation says. So a
+/// write whose file nobody read can be an origin: its actor wrote another file later, and
+/// that file is on a chain into the event.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BackwardTrace {
     /// Whether the moments are seconds since the epoch. If not, they are sequence numbers.
@@ -279,6 +290,10 @@ pub struct Feed {
 }
 
 /// A transfer into the actor of an event, read before the event or possibly before it.
+///
+/// A source that is `certain` can be a possible-only origin in the trace backward.
+/// `certain` here settles when the actor read, and not what it read: a certain origin also
+/// needs that the write is the only version the read can have seen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Source {
     pub transfer: Transfer,

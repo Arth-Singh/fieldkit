@@ -235,6 +235,23 @@ class BackwardTrace:
     versions that lie on a chain of transfers into the event, ordered by the sequence
     number of the write, then by file. A version is `certain` when it lies on a chain that
     the order of the log settles.
+
+    The result has no list of the origins. The moments and the versions state which write
+    events of other actors are origins of the event:
+
+    - a write event of an actor of `actors` is a possible origin exactly when it began at
+      the moment of the possible level of its actor, or earlier;
+    - it is a certain origin exactly when it ended before the moment of the certain level
+      of its actor, or wrote a version that is marked certain;
+    - a write event of any other actor is no origin.
+
+    So a write whose file nobody read can be an origin. Say `a` wrote `notes` at second 1
+    and `report` from second 4 to second 5, and the actor of the event read `report` at
+    second 7, before the event. The moments of `a` are second 5 and second 4: what `a` got
+    by the end of the write of `report` may be in it, and what `a` held before that write
+    began is in it. The write of `notes` began before second 5 and ended before second 4,
+    so it is an origin at both levels: what `a` held when it wrote `notes`, it held when
+    it wrote `report`. `versions` lists `report` and not `notes`.
     """
 
     run_id: str
@@ -250,6 +267,10 @@ class Source:
 
     `certain` says whether the read ended before the event began. If not, the order of the
     read and the event is not settled; a read of the event itself is of this kind.
+
+    A source that is `certain` can be a possible-only origin in `trace_backward`. `certain`
+    here settles when the actor read, and not what it read: a certain origin also needs
+    that the write is the only version the read can have seen.
     """
 
     transfer: Transfer
