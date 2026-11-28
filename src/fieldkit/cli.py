@@ -15,6 +15,7 @@ from fieldkit.checks.coupling import check_overdraw_against_replay
 from fieldkit.checks.extraction import check_extraction
 from fieldkit.checks.flow import ReadKey, check_transfers_against_evidence
 from fieldkit.checks.hub_reads import check_hub_reads
+from fieldkit.checks.listed_changes import check_listed_changes
 from fieldkit.checks.rules import check_rules_against_replay
 from fieldkit.checks.trace import (
     check_backward_against_evidence,
@@ -557,6 +558,25 @@ def check_trace_command(
                     f"{label} {origin.run_id} write event {origin.event_id}"
                     f" source event {origin.source_event}"
                 )
+
+
+@app.command("check-listed-changes")
+def check_listed_changes_command(
+    store: StoreOption,
+    show: Annotated[int, typer.Option("--show", help="Changes not found to print.")] = 0,
+) -> None:
+    """Compare the files a SwarmForm run lists as changed with the observed footprints."""
+    report = check_listed_changes(Store(store))
+    typer.echo(f"changed files that the environment lists ({report.runs} runs)")
+    typer.echo(f"  pairs of agent and file              {report.listed}")
+    typer.echo(f"    private                            {report.private}")
+    typer.echo(f"    shared                             {report.shared}")
+    typer.echo(f"      changed by other agents only     {report.shared_by_others}")
+    typer.echo(f"  found as an observed change          {report.found}{_share(report.recall)}")
+    typer.echo(f"  not found                            {len(report.not_found)}")
+    for change in report.not_found[:show]:
+        kind = "shared" if change.is_shared else "private"
+        typer.echo(f"NOT FOUND {change.run_id} {change.actor_id} {kind} {change.path}")
 
 
 @app.command("check-hub-reads")
