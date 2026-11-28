@@ -1251,7 +1251,15 @@ class _Analyser:
 
     def _redirected(self, node: Node, stdin: Stdin) -> None:
         body = node.child_by_field_name("body")
-        redirects = node.children_by_field_name("redirect")
+        self._redirect(body, node.children_by_field_name("redirect"), stdin)
+
+    def _redirect(self, body: Node | None, redirects: Sequence[Node], stdin: Stdin) -> None:
+        """Analyse a statement with the redirections that the grammar put after it."""
+        if body is not None and body.type == "list":
+            # The shell gives a redirection after `a && b` to `b`. The grammar gives it to
+            # the list, so the words of the redirection must wait for what `a` changes.
+            self._list(body, stdin, redirects)
+            return
         redirection = self._redirections(redirects)
         extra = list(redirection.arguments)
         effective = redirection.stdin or stdin
@@ -1341,20 +1349,40 @@ class _Analyser:
                 return False
         return True
 
-    def _list(self, node: Node, stdin: Stdin) -> None:
+    def _list(self, node: Node, stdin: Stdin, redirects: Sequence[Node] = ()) -> None:
+        """Analyse `a && b || c`. `redirects` are the redirections of its last statement."""
+        statements = [
+            child for child in node.children if child.is_named and child.type != "comment"
+        ]
+        last = statements[-1].id if statements else None
         operator = ""
         for child in node.children:
             if not child.is_named:
                 operator = child.type
-            elif child.type == "comment":
                 continue
-            elif operator == "||":
-                self._conditionally(child, stdin)
+            if child.type == "comment":
+                continue
+            own = redirects if child.id == last else ()
+            if operator == "||":
+                self._conditionally(child, stdin, own)
+            elif own:
+                self._redirect(child, own, stdin)
             else:
                 self._statement(child, stdin)
 
-    def _conditionally(self, node: Node, stdin: Stdin) -> None:
-        self._state = _merge_states([self._state, self._branch([node], stdin)])
+    def _conditionally(self, node: Node, stdin: Stdin, redirects: Sequence[Node] = ()) -> None:
+        """Analyse a statement that may or may not run, with the redirections after it."""
+        saved = self._state
+        self._state = saved.fork()
+        try:
+            if redirects:
+                self._redirect(node, redirects, stdin)
+            else:
+                self._statement(node, stdin)
+            outcome = self._state
+        finally:
+            self._state = saved
+        self._state = _merge_states([saved, outcome])
 
     def _subshell(self, node: Node, stdin: Stdin) -> None:
         self._run_isolated(node.children, stdin)
@@ -1731,6 +1759,8 @@ class _Analyser:
         body: Node | None = None
         strips_tabs = False
         relation = ""
+        # A redirection of standard input after the here-document on its line. It wins.
+        later_stdin: Stdin | None = None
         for index, child in enumerate(node.children):
             role = node.field_name_for_child(index)
             if child.type in {"<<", "<<-"}:
@@ -1748,6 +1778,7 @@ class _Analyser:
                 nested = self._redirections([child])
                 redirection.arguments.extend(nested.arguments)
                 redirection.continuation.extend(nested.continuation)
+                later_stdin = nested.stdin or later_stdin
             elif role == "operator":
                 relation = child.type
             elif child.type == "pipeline":
@@ -1761,7 +1792,7 @@ class _Analyser:
         if strips_tabs and content.value is not None:
             lines = content.value.split("\n")
             content = content.derive("\n".join(line.lstrip("\t") for line in lines))
-        redirection.stdin = Stdin(StdinKind.TEXT, content)
+        redirection.stdin = later_stdin or Stdin(StdinKind.TEXT, content)
 
     def _heredoc_content(self, body: Node | None, *, is_literal: bool) -> Argument:
         """Return the text of a here-document as the command reads it."""

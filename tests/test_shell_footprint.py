@@ -193,6 +193,48 @@ REDIRECT_CASES: list[Row] = [
         "R /work/in.txt, W /work/out.txt, W /work/err.log",
         [],
     ),
+    (
+        "redirection-after-and-belongs-to-the-last-command",
+        "cd d && echo hi > out.txt",
+        "W /work/d/out.txt",
+        [],
+    ),
+    (
+        "input-after-and-belongs-to-the-last-command",
+        "cd d && sort < in.txt",
+        "R /work/d/in.txt",
+        [],
+    ),
+    (
+        "redirection-after-and-sees-the-variables-set-before-it",
+        "X=d && echo hi > $X/out.txt",
+        "W /work/d/out.txt",
+        [],
+    ),
+    (
+        "here-document-after-and",
+        "cd d && cat > note.txt <<'EOF'\nhi\nEOF",
+        "W /work/d/note.txt",
+        [],
+    ),
+    (
+        "redirection-after-or-sees-the-variables-set-before-it",
+        "X=d || echo hi > $X/out.txt",
+        "W /work/d/out.txt",
+        [],
+    ),
+    (
+        "input-file-after-a-here-document-wins",
+        "python3 - <<'PY' < other.py\nopen('a')\nPY",
+        "R /work/other.py, X /work/other.py",
+        ["exec:/work/other.py"],
+    ),
+    (
+        "here-document-after-an-input-file-wins",
+        "python3 - < other.py <<'PY'\nopen('a')\nPY",
+        "R /work/other.py, R /work/a",
+        [],
+    ),
     ("dev-null-is-dropped", "echo hi > /dev/null 2>&1", "", []),
     ("streams-are-dropped", "echo hi > /dev/stderr; cat /dev/stdin", "", []),
     (
