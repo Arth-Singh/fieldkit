@@ -175,7 +175,7 @@ def _item(fields: object) -> _Item | None:
 
 
 def _call(item: _Item, position: int) -> StreamCall:
-    status = _status(item.fields)
+    status = item_status(item.fields)
     return StreamCall(
         operation=item.kind,
         arguments={
@@ -191,10 +191,11 @@ def _call(item: _Item, position: int) -> StreamCall:
         ended=None,
         effects=_effects(item) if status in (0, None) else (),
         position=position,
+        call_id=item.item_id,
     )
 
 
-def _status(fields: Mapping[str, Any]) -> int | None:
+def item_status(fields: Mapping[str, Any]) -> int | None:
     """Return the exit code of the item, or 0 or 1 from its state when it has no exit code."""
     exit_code = fields.get("exit_code")
     code = exit_code if isinstance(exit_code, int) and not isinstance(exit_code, bool) else None

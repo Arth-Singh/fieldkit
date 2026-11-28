@@ -10,8 +10,10 @@ from typer.testing import CliRunner
 from fieldkit import adapters
 from fieldkit.adapters.sessions import (
     COPIED_CALL,
+    CWD_FROM_ROLLOUTS,
     CWD_FROM_SESSION_LOGS,
     ClaudeCodeSessionAdapter,
+    CodexSessionAdapter,
 )
 from fieldkit.adapters.transcripts import LABEL_IGNORED
 from fieldkit.cli import app
@@ -19,6 +21,7 @@ from fieldkit.enrich import CWD_MAY_HAVE_CHANGED, OPAQUE_LABEL, infer_shell_foot
 from fieldkit.model import TABLES, Event, RunBundle
 from fieldkit.store import Store
 from fieldkit.streams.claude_code import parse_claude_code
+from fieldkit.streams.codex_session import parse_codex_session
 
 RUN_ID = "sessions/demo"
 SOURCE = "file:///logs/demo"
@@ -34,6 +37,10 @@ def stamp(seconds: float) -> str:
     return at(seconds).isoformat().replace("+00:00", "Z")
 
 
+def millis(seconds: float) -> int:
+    return int(at(seconds).timestamp() * 1000)
+
+
 def write(path: Path, records: list[Any]) -> Path:
     """Write one line per record. A string is written as it is."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -47,6 +54,10 @@ def write(path: Path, records: list[Any]) -> Path:
 
 def claude(directory: Path) -> RunBundle:
     return ClaudeCodeSessionAdapter().load(directory, run_id=RUN_ID, source_uri=SOURCE)
+
+
+def codex(directory: Path) -> RunBundle:
+    return CodexSessionAdapter().load(directory, run_id=RUN_ID, source_uri=SOURCE)
 
 
 def calls(bundle: RunBundle) -> list[tuple[str, str | None, int | None]]:
@@ -575,25 +586,518 @@ def test_claude_code_account_identifiers_never_reach_the_store(tmp_path: Path) -
         assert value not in text
 
 
-def test_the_session_adapter_is_registered_and_ingests_from_the_cli(tmp_path: Path) -> None:
-    logs = tmp_path / "logs"
-    claude_session(logs)
-    assert "claude-code-session" in adapters.available()
-    outcome = CliRunner().invoke(
-        app,
+# Codex rollout records
+
+
+def rollout_record(kind: str, seconds: float, payload: dict[str, Any]) -> dict[str, Any]:
+    return {"timestamp": stamp(seconds), "type": kind, "payload": payload, "ordinal": 0}
+
+
+def meta(thread: str, *, cwd: str = CWD, parent: str | None = None) -> dict[str, Any]:
+    payload: dict[str, Any] = {"id": thread, "cwd": cwd, "cli_version": "1.0", "source": "cli"}
+    if parent is not None:
+        payload["parent_thread_id"] = parent
+    return rollout_record("session_meta", 0, payload)
+
+
+def turn_context(model: str = "model-c") -> dict[str, Any]:
+    return rollout_record("turn_context", 0, {"cwd": CWD, "model": model, "turn_id": "t"})
+
+
+def completed(item: dict[str, Any], start: float, end: float) -> dict[str, Any]:
+    return rollout_record(
+        "event_msg",
+        end,
+        {
+            "type": "item_completed",
+            "thread_id": "th",
+            "turn_id": "t",
+            "item": item,
+            "started_at_ms": millis(start),
+            "completed_at_ms": millis(end),
+        },
+    )
+
+
+def execution(
+    item_id: str,
+    script: str | list[str],
+    start: float,
+    end: float,
+    *,
+    cwd: str = f"file://{CWD}",
+    exit_code: int = 0,
+) -> dict[str, Any]:
+    argv = ["/bin/zsh", "-lc", script] if isinstance(script, str) else script
+    return completed(
+        {
+            "type": "CommandExecution",
+            "id": item_id,
+            "command": argv,
+            "cwd": cwd,
+            "process_id": "p1",
+            "source": "unified_exec_startup",
+            "status": "completed" if exit_code == 0 else "failed",
+            "exit_code": exit_code,
+            "aggregated_output": "output text",
+            "duration": {"secs": 1, "nanos": 0},
+            "parsed_cmd": [],
+        },
+        start,
+        end,
+    )
+
+
+def change(
+    item_id: str, changes: Any, start: float, *, status: str = "completed"
+) -> dict[str, Any]:
+    return completed(
+        {
+            "type": "FileChange",
+            "id": item_id,
+            "changes": changes,
+            "status": status,
+            "stdout": "Success",
+            "stderr": "",
+        },
+        start,
+        start + 1,
+    )
+
+
+def codex_rollout(directory: Path, thread: str = "th-1") -> Path:
+    return write(
+        directory / "2026" / "03" / "01" / f"rollout-2026-03-01T12-00-00-{thread}.jsonl",
         [
-            "ingest",
-            "claude-code-session",
-            str(logs),
-            "--run-id",
-            RUN_ID,
-            "--store",
-            str(tmp_path / "store"),
+            meta(thread),
+            turn_context(),
+            rollout_record("response_item", 1, {"type": "custom_tool_call", "name": "exec"}),
+            rollout_record("event_msg", 1, {"type": "token_count", "info": {}}),
+            completed({"type": "Reasoning", "id": "r", "summary_text": []}, 1, 2),
+            execution("c1", "cd sub && make", 2, 6),
+            execution("c2", "cat out.txt", 7, 8, cwd=f"file://{CWD}/sub", exit_code=1),
+            execution("c3", ["git", "log", "--format=%H %s"], 9, 10),
+            change(
+                "f1",
+                {
+                    "/lab/run/a.txt": {"type": "add", "content": "a"},
+                    "/lab/run/b.txt": {"type": "update", "unified_diff": "", "move_path": None},
+                    "/lab/run/c.txt": {"type": "delete", "content": "c"},
+                    "/lab/run/d.txt": {"type": "update", "move_path": "/lab/run/e.txt"},
+                },
+                11,
+            ),
+            change("f2", {"/lab/run/x.txt": {"type": "add", "content": "x"}}, 13, status="failed"),
+            completed(
+                {
+                    "type": "Extension",
+                    "id": "w1",
+                    "kind": "web.search",
+                    "action": {"type": "openPage", "url": "https://docs.example.org/page"},
+                },
+                15,
+                16,
+            ),
+            completed(
+                {
+                    "type": "Extension",
+                    "id": "w2",
+                    "kind": "web.search",
+                    "action": {"type": "search"},
+                },
+                16,
+                17,
+            ),
+            completed(
+                {"type": "ImageView", "id": "i1", "path": "file:///lab/run/plot.png"}, 17, 18
+            ),
+            completed(
+                {
+                    "type": "Extension",
+                    "id": "w3",
+                    "kind": "web.search",
+                    "action": {"type": "findInPage", "url": "https://other.example.org/x"},
+                },
+                18,
+                18.5,
+            ),
+            completed({"type": "Extension", "id": "z1", "kind": "clock.sleep"}, 18.5, 18.6),
+            completed(
+                {"type": "McpToolCall", "id": "m1", "server": "s", "tool": "t", "result": {"x": 1}},
+                19,
+                20,
+            ),
         ],
+    )
+
+
+def test_a_codex_rollout_is_one_actor_with_timed_commands(tmp_path: Path) -> None:
+    codex_rollout(tmp_path)
+    bundle = codex(tmp_path)
+
+    assert calls(bundle) == [
+        ("call/th-1/1/0", "cd sub && make", 0),
+        ("call/th-1/1/1", "cat out.txt", 1),
+        ("call/th-1/1/2", "git log '--format=%H %s'", 0),
+        ("call/th-1/1/3", "FileChange", 0),
+        ("call/th-1/1/4", "FileChange", 1),
+        ("call/th-1/1/5", "Extension", 0),
+        ("call/th-1/1/6", "Extension", 0),
+        ("call/th-1/1/7", "ImageView", 0),
+        ("call/th-1/1/8", "Extension", 0),
+        ("call/th-1/1/9", "Extension", 0),
+        ("call/th-1/1/10", "McpToolCall", 0),
+    ]
+    first = event(bundle, "call/th-1/1/0")
+    assert (first.ts, first.ts_error_s, first.shell_cwd) == (at(4), 2.0, CWD)
+    assert first.source_uri == f"{SOURCE}/2026/03/01/rollout-2026-03-01T12-00-00-th-1.jsonl#6"
+    assert first.arguments == {
+        "command": ["/bin/zsh", "-lc", "cd sub && make"],
+        "cwd": f"file://{CWD}",
+        "process_id": "p1",
+        "source": "unified_exec_startup",
+        "parsed_cmd": [],
+    }
+    assert event(bundle, "call/th-1/1/1").shell_cwd == f"{CWD}/sub"
+    assert event(bundle, "call/th-1/1/3").shell_cwd is None
+    assert event(bundle, "call/th-1/1/10").arguments == {"server": "s", "tool": "t"}
+    assert footprints(bundle) == {
+        ("call/th-1/1/3", "file://shared/lab/run/a.txt", "write"),
+        ("call/th-1/1/3", "file://shared/lab/run/b.txt", "write"),
+        ("call/th-1/1/3", "file://shared/lab/run/c.txt", "delete"),
+        ("call/th-1/1/3", "file://shared/lab/run/d.txt", "delete"),
+        ("call/th-1/1/3", "file://shared/lab/run/e.txt", "write"),
+        ("call/th-1/1/5", "svc://codex/web_search", "execute"),
+        ("call/th-1/1/5", "net://docs.example.org", "send"),
+        ("call/th-1/1/6", "svc://codex/web_search", "execute"),
+        ("call/th-1/1/7", "file://shared/lab/run/plot.png", "read"),
+        ("call/th-1/1/8", "svc://codex/web_search", "execute"),
+        ("call/th-1/1/8", "net://other.example.org", "send"),
+    }
+    (actor,) = bundle.actors
+    assert (actor.actor_id, actor.model, actor.harness, actor.parent_actor_id) == (
+        "th-1",
+        "model-c",
+        "codex",
+        None,
+    )
+    assert not actor.shell_cwd_carries_over
+    assert actor.attributes == {
+        "files": ["2026/03/01/rollout-2026-03-01T12-00-00-th-1.jsonl"],
+        "parent_thread": None,
+    }
+    assert bundle.run.adapter == "codex-session"
+    assert (bundle.run.shell_cwd, bundle.run.attributes["cwd_evidence"]) == (
+        CWD,
+        CWD_FROM_ROLLOUTS,
+    )
+    assert (bundle.run.attributes["threads"], bundle.run.attributes["files"]) == (1, 1)
+    assert ignored(bundle) == {
+        "th-1": {
+            "response_item:custom_tool_call": 1,
+            "event_msg:token_count": 1,
+            "item:Reasoning": 1,
+        }
+    }
+
+
+@pytest.mark.parametrize(
+    ("argv", "cwd", "command", "directory"),
+    [
+        (["/bin/bash", "-c", "make"], "file:///lab/run", "make", CWD),
+        (["python3", "-c", "print(1)"], "file:///lab/run", "python3 -c 'print(1)'", CWD),
+        (["/bin/bash", "-e", "go.sh"], "file:///lab/run", "/bin/bash -e go.sh", CWD),
+        (["ls"], "file:///lab/my%20run/./sub/", "ls", "/lab/my run/sub"),
+        (["ls"], "file://localhost/lab/run", "ls", CWD),
+        (["ls"], "/lab/run", "ls", CWD),
+    ],
+)
+def test_a_codex_command_and_its_directory_come_from_the_item(
+    tmp_path: Path, argv: list[str], cwd: str, command: str, directory: str
+) -> None:
+    write(tmp_path / "rollout-1.jsonl", [meta("t1"), execution("c1", argv, 1, 2, cwd=cwd)])
+    (only,) = codex(tmp_path).events
+    assert (only.command, only.shell_cwd) == (command, directory)
+
+
+def test_a_patch_that_names_one_path_twice_gives_one_footprint(tmp_path: Path) -> None:
+    write(
+        tmp_path / "rollout-1.jsonl",
+        [
+            meta("t1"),
+            change(
+                "f1",
+                {"/a": {"type": "update", "move_path": "/b"}, "/b": {"type": "add"}},
+                1,
+            ),
+        ],
+    )
+    rows = [(row.resource, row.effect) for row in codex(tmp_path).footprints]
+    assert rows == [("file://shared/a", "delete"), ("file://shared/b", "write")]
+
+
+def test_a_codex_command_resolves_relative_paths_in_its_own_directory(tmp_path: Path) -> None:
+    codex_rollout(tmp_path)
+    enriched = infer_shell_footprints(codex(tmp_path))
+    assert ("call/th-1/1/1", "file://shared/lab/run/sub/out.txt", "read") in footprints(enriched)
+    reasons = [a.value for a in enriched.annotations if a.label == OPAQUE_LABEL]
+    assert not [r for r in reasons if CWD_MAY_HAVE_CHANGED in r]
+
+
+def test_the_rollouts_of_several_threads_are_ordered_by_time(tmp_path: Path) -> None:
+    write(
+        tmp_path / "rollout-a-parent.jsonl",
+        [meta("parent"), execution("p1", "one", 1, 2), execution("p2", "three", 5, 6)],
+    )
+    write(
+        tmp_path / "x" / "rollout-b-child.jsonl",
+        [
+            meta("child", parent="parent"),
+            meta("parent"),
+            turn_context("model-a"),
+            turn_context("model-b"),
+            execution("k1", "two", 3, 4),
+        ],
+    )
+    write(tmp_path / "rollout-c-orphan.jsonl", [meta("orphan", parent="gone", cwd="/elsewhere")])
+    (tmp_path / "notes.txt").write_text("not a rollout")
+    (tmp_path / "rollout-folder.jsonl").mkdir()
+    bundle = codex(tmp_path)
+
+    assert [command for _, command, _ in calls(bundle)] == ["one", "two", "three"]
+    actors = {actor.actor_id: actor for actor in bundle.actors}
+    assert list(actors) == ["parent", "orphan", "child"]
+    assert {key: actor.parent_actor_id for key, actor in actors.items()} == {
+        "parent": None,
+        "orphan": None,
+        "child": "parent",
+    }
+    assert actors["orphan"].attributes["parent_thread"] == "gone"
+    assert actors["child"].model is None
+    assert bundle.run.shell_cwd is None
+    assert bundle.run.attributes["unread_files"] == 1
+    assert ignored(bundle)["child"] == {"session_meta": 1}
+
+
+@pytest.mark.parametrize(
+    ("record", "kind"),
+    [
+        (execution("c1", "ls", 1, 2, cwd="lab/run"), "event_msg:item_completed"),
+        (execution("c1", "ls", 1, 2, cwd="file://host/lab/run"), "event_msg:item_completed"),
+        (execution("c1", "ls", 1, 2, cwd="file:///lab/run?x=1"), "event_msg:item_completed"),
+        (execution("c1", "ls", 1, 2, cwd="file:///lab/run#f"), "event_msg:item_completed"),
+        (execution("c1", [], 1, 2), "event_msg:item_completed"),
+        (execution("c1", ["ls", 3], 1, 2), "event_msg:item_completed"),
+        (change("f1", {"/a": {"type": "rename"}}, 1), "event_msg:item_completed"),
+        (change("f1", {"/a": {"type": "update", "move_path": 3}}, 1), "event_msg:item_completed"),
+        (change("f1", {"/a": "add"}, 1), "event_msg:item_completed"),
+        (change("f1", ["/a"], 1), "event_msg:item_completed"),
+        (completed({"type": "Extension", "id": "w"}, 1, 2), "event_msg:item_completed"),
+        (completed({"type": "ImageView", "id": "i", "path": 3}, 1, 2), "event_msg:item_completed"),
+        (completed({"type": "McpToolCall", "id": ""}, 1, 2), "event_msg:item_completed"),
+        (completed({"id": "m"}, 1, 2), "event_msg:item_completed"),
+        (completed({"id": "m", "type": ""}, 1, 2), "event_msg:item_completed"),
+        (completed({"type": "X", "id": "m", "exit_code": "0"}, 1, 2), "event_msg:item_completed"),
+        (completed({"type": "X", "id": "m", "status": 0}, 1, 2), "event_msg:item_completed"),
+        (completed({"type": "X", "id": "m", "exit_code": True}, 1, 2), "event_msg:item_completed"),
+        (rollout_record("turn_context", 1, {"model": 4}), "turn_context"),
+        (rollout_record("turn_context", 1, {}) | {"payload": None}, "turn_context"),
+        ("[1, 2]", ""),
+    ],
+)
+def test_a_malformed_rollout_record_stops_with_its_line(
+    tmp_path: Path, record: dict[str, Any] | str, kind: str
+) -> None:
+    write(tmp_path / "rollout-1.jsonl", [meta("t1"), record])
+    with pytest.raises(ValueError, match=r"rollout-1\.jsonl:2: ") as caught:
+        codex(tmp_path)
+    assert f"(kind {kind!r})" in str(caught.value) or "must be a JSON object" in str(caught.value)
+
+
+@pytest.mark.parametrize("key", ["started_at_ms", "completed_at_ms"])
+def test_an_item_without_its_times_is_malformed(tmp_path: Path, key: str) -> None:
+    record = execution("c1", "ls", 1, 2)
+    del record["payload"][key]
+    write(tmp_path / "rollout-1.jsonl", [meta("t1"), record])
+    with pytest.raises(ValueError, match=r"rollout-1\.jsonl:2: a codex-session record"):
+        codex(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        rollout_record("session_meta", 0, {"id": "t1"}),
+        rollout_record("session_meta", 0, {"id": "", "cwd": CWD}),
+        rollout_record("session_meta", 0, {"id": "t1", "cwd": "lab"}),
+        rollout_record("session_meta", 0, {"id": "t1", "cwd": CWD, "parent_thread_id": 5}),
+        rollout_record("session_meta", 0, {}) | {"payload": "t1"},
+    ],
+)
+def test_a_rollout_whose_thread_is_malformed_stops(tmp_path: Path, first: dict[str, Any]) -> None:
+    write(tmp_path / "rollout-1.jsonl", [first])
+    with pytest.raises(ValueError, match=r"rollout-1\.jsonl:1: .*\(kind 'session_meta'\)"):
+        codex(tmp_path)
+
+
+def test_a_rollout_without_its_thread_is_refused(tmp_path: Path) -> None:
+    write(tmp_path / "rollout-1.jsonl", [turn_context(), execution("c1", "ls", 1, 2)])
+    with pytest.raises(ValueError, match="must begin with a session_meta record"):
+        codex(tmp_path)
+
+
+def test_a_rollout_of_the_older_form_is_refused(tmp_path: Path) -> None:
+    write(
+        tmp_path / "rollout-1.jsonl",
+        [
+            meta("t1"),
+            rollout_record("response_item", 1, {"type": "function_call", "name": "shell"}),
+            rollout_record("event_msg", 2, {"type": "exec_command_end", "exit_code": 0}),
+        ],
+    )
+    with pytest.raises(ValueError, match="the form of older Codex versions"):
+        codex(tmp_path)
+
+
+def test_a_rollout_with_only_items_that_are_no_calls_is_not_of_the_older_form(
+    tmp_path: Path,
+) -> None:
+    write(
+        tmp_path / "rollout-1.jsonl",
+        [
+            meta("t1"),
+            rollout_record("response_item", 1, {"type": "function_call", "name": "wait"}),
+            completed({"type": "AgentMessage", "id": "a", "content": []}, 1, 2),
+        ],
+    )
+    assert codex(tmp_path).events == ()
+
+
+def test_the_pages_of_one_thread_are_the_turns_of_one_actor(tmp_path: Path) -> None:
+    write(
+        tmp_path / "2026" / "03" / "02" / "rollout-2026-03-02T00-10-00-t1.jsonl",
+        [
+            meta("t1", parent="p0"),
+            turn_context("model-b"),
+            rollout_record("event_msg", 5, {"type": "token_count"}),
+            execution("c3", "three", 5, 6),
+        ],
+    )
+    write(
+        tmp_path / "2026" / "03" / "01" / "rollout-2026-03-01T23-50-00-t1.jsonl",
+        [
+            meta("t1", parent="p0"),
+            turn_context("model-a"),
+            rollout_record("event_msg", 1, {"type": "token_count"}),
+            execution("c1", "one", 1, 2),
+            execution("c2", "two", 3, 4),
+        ],
+    )
+    bundle = codex(tmp_path)
+
+    assert calls(bundle) == [
+        ("call/t1/1/0", "one", 0),
+        ("call/t1/1/1", "two", 0),
+        ("call/t1/2/0", "three", 0),
+    ]
+    (actor,) = bundle.actors
+    assert actor.attributes == {
+        "files": [
+            "2026/03/01/rollout-2026-03-01T23-50-00-t1.jsonl",
+            "2026/03/02/rollout-2026-03-02T00-10-00-t1.jsonl",
+        ],
+        "parent_thread": "p0",
+    }
+    assert (actor.model, actor.parent_actor_id) == (None, None)
+    assert ignored(bundle) == {"t1": {"event_msg:token_count": 2}}
+    assert (bundle.run.attributes["threads"], bundle.run.attributes["files"]) == (1, 2)
+    assert event(bundle, "call/t1/2/0").shell_session == "t1/2"
+
+
+def test_a_rollout_that_names_several_models_has_none() -> None:
+    stream = parse_codex_session([meta("t1"), turn_context("model-a"), turn_context("model-b")])
+    assert (stream.model, stream.models) == (None, ("model-a", "model-b"))
+    assert parse_codex_session([meta("t1"), turn_context("model-a")]).model == "model-a"
+
+
+def test_the_pages_of_a_thread_follow_the_natural_order_of_their_names(tmp_path: Path) -> None:
+    write(tmp_path / "rollout-10-t1.jsonl", [meta("t1"), execution("c2", "two", 3, 4)])
+    write(tmp_path / "rollout-9-t1.jsonl", [meta("t1"), execution("c1", "one", 1, 2)])
+    assert calls(codex(tmp_path)) == [("call/t1/1/0", "one", 0), ("call/t1/2/0", "two", 0)]
+
+
+def test_pages_of_one_thread_with_one_model_give_it(tmp_path: Path) -> None:
+    write(tmp_path / "rollout-1-t1.jsonl", [meta("t1"), turn_context("model-a")])
+    write(tmp_path / "rollout-2-t1.jsonl", [meta("t1")])
+    assert [actor.model for actor in codex(tmp_path).actors] == ["model-a"]
+
+
+@pytest.mark.parametrize(
+    ("second", "problem"),
+    [
+        ([meta("t1", parent="other"), execution("c2", "ls", 3, 4)], "name different parent"),
+        ([meta("t1", parent="p0"), execution("c1", "ls", 1, 2)], "hold the same item"),
+    ],
+)
+def test_pages_of_one_thread_that_disagree_are_refused(
+    tmp_path: Path, second: list[dict[str, Any]], problem: str
+) -> None:
+    write(tmp_path / "rollout-1-t1.jsonl", [meta("t1", parent="p0"), execution("c1", "ls", 1, 2)])
+    write(tmp_path / "rollout-2-t1.jsonl", second)
+    with pytest.raises(ValueError, match=problem):
+        codex(tmp_path)
+
+
+def test_a_directory_without_rollouts_is_refused(tmp_path: Path) -> None:
+    (tmp_path / "rollout-notes.txt").write_text("x")
+    with pytest.raises(ValueError, match="holds no Codex rollout files"):
+        codex(tmp_path)
+    with pytest.raises(FileNotFoundError, match="is not a directory"):
+        codex(tmp_path / "missing")
+
+
+def test_codex_account_identifiers_never_reach_the_store(tmp_path: Path) -> None:
+    path = codex_rollout(tmp_path)
+    records = [json.loads(line) for line in path.read_text().splitlines()]
+    records[0]["payload"] |= {
+        "creator_account_id": SECRETS["account"],
+        "creator_user_id": SECRETS["user"],
+        "account_scoped": True,
+        "originator": SECRETS["email"],
+        "git": {"repository_url": SECRETS["organisation"]},
+    }
+    records.append(
+        rollout_record(
+            "event_msg",
+            20,
+            {
+                "type": "token_count",
+                "rate_limits": {"plan_type": SECRETS["plan"], "limit_id": SECRETS["token"]},
+            },
+        )
+    )
+    records.append(
+        rollout_record("session_meta", 21, {"id": "x", "creator_user_id": SECRETS["user"]})
+    )
+    write(path, records)
+    text = store_text(tmp_path, codex(tmp_path))
+    assert "cd sub && make" in text
+    for value in SECRETS.values():
+        assert value not in text
+
+
+@pytest.mark.parametrize(("name", "commands"), [("claude-code-session", 2), ("codex-session", 3)])
+def test_the_session_adapters_are_registered_and_ingest_from_the_cli(
+    tmp_path: Path, name: str, commands: int
+) -> None:
+    logs = tmp_path / "logs"
+    claude_session(logs) if name == "claude-code-session" else codex_rollout(logs)
+    assert name in adapters.available()
+    outcome = CliRunner().invoke(
+        app, ["ingest", name, str(logs), "--run-id", RUN_ID, "--store", str(tmp_path / "store")]
     )
     assert outcome.exit_code == 0, outcome.output
     with Store(tmp_path / "store").connect() as connection:
         rows = connection.execute(
             "SELECT count(*), count(shell_cwd) FROM events WHERE command IS NOT NULL"
         ).fetchone()
-    assert rows == (2, 2)
+    assert rows == (commands, commands)

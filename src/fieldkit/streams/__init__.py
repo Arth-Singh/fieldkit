@@ -1,9 +1,10 @@
 """Parsers for the native logs of lab coding agents.
 
 One turn of an agent is one stream of JSON records. `fieldkit.streams.claude_code` reads
-Claude Code `stream-json` output and the session logs of Claude Code, and
-`fieldkit.streams.codex_exec` reads Codex `exec --json` output. Each returns a `StreamTurn`
-with the tool calls of the turn in log order. A session log is one turn.
+Claude Code `stream-json` output and the session logs of Claude Code,
+`fieldkit.streams.codex_exec` reads Codex `exec --json` output and
+`fieldkit.streams.codex_session` reads the rollout files of Codex. Each returns a
+`StreamTurn` with the tool calls of the turn in log order. A session log is one turn.
 
 A call carries the effects that the log states directly through a structured tool call,
 such as the file that a `Write` call names. The log does not state the effects of a shell
@@ -91,6 +92,7 @@ class StreamTurn:
     for it and `session` the id of the session or thread that the log names. `models` lists
     every model that the records of a session log name, in order; for such a log `model` is
     the one model of `models`, or None when it lists several.
+    `parent_session` is the session or thread that started this one, when the log names it.
     `last_logged` is the latest time that a record of the turn holds, when the format times
     its records.
 
@@ -110,6 +112,7 @@ class StreamTurn:
     ignored: dict[str, int] = field(default_factory=dict)
     session: str | None = None
     last_logged: datetime | None = None
+    parent_session: str | None = None
     models: tuple[str, ...] = ()
 
 

@@ -1,10 +1,11 @@
-"""Adapters for the session logs that coding agents write on their own.
+"""Adapters for the session logs that Claude Code and Codex write on their own.
 
 The adapter `claude-code-session` reads one project directory of Claude Code, such as
-`~/.claude/projects/<project>/`. Unlike `claude -p` output (see
-`fieldkit.adapters.transcripts`), these logs time every call and record the directory in
-which each shell command started. So the calls of several agents have an order, and a
-relative path after a `cd` is still known.
+`~/.claude/projects/<project>/`, and the adapter `codex-session` a directory of Codex rollout
+files, such as `~/.codex/sessions/` or one day under it. Unlike `claude -p` and
+`codex exec --json` output (see `fieldkit.adapters.transcripts`), these logs time every call
+and record the directory in which each shell command started. So the calls of several
+agents have an order, and a relative path after a `cd` is still known.
 
 Claude Code layout. The directory holds a file `<session>.jsonl` (or `.jsonl.gz`) for each
 session, and `<session>/subagents/agent-<id>.jsonl` for each subagent of the session (see
@@ -25,38 +26,51 @@ in this order: the session files before the subagent files, then the file whose 
 record is the earliest, then the file name. The other copies are not events: the ignored
 annotation of their actor counts them as `COPIED_CALL`.
 
+Codex layout. Each file `rollout-*.jsonl` (or `.jsonl.gz`) under the directory, at any
+depth, is one page of a thread (see `fieldkit.streams.codex_session`): Codex can write a
+long thread to several files that begin with the same thread. Each thread is an actor whose
+id is the thread id, and its pages are its turns, numbered from 1 in the natural order of
+their paths, which begin with the time. The parent of a subagent thread is the actor of the
+thread that started it, when the rollout of that thread is in the run. The actor attribute
+`parent_thread` keeps the id of that thread in any case. A rollout of an older version of
+Codex, which logged commands as function calls and not as items, stops the adapter: it would
+give no commands. So do two pages of one thread that name different parents or hold the
+same item.
+
 Other files in the directory are not read; the run attribute `unread_files` counts them.
 Claude Code keeps the memory of a project, the output of long calls and the metadata of
 subagents there.
 
 Shell. The calls of one actor run in one shell session. A Claude Code shell keeps its
-directory from one command to the next (`Actor.shell_cwd_carries_over`). The directory that
-a log records for the start of a command is its `Event.shell_cwd`. In real Claude Code logs,
-of the commands that began with `cd <dir> &&`, succeeded and moved to another directory
-inside the start directory of the session, the record of the next Bash call named the new
-directory 1,260 times and the old one 36 times. The other cases have causes that the log
-states: Claude Code reset the directory and said so in the result (2,553 times), the command
-ran in the background (360), its exit code was not 0 (10), or it timed out and went on in
-the background (8). A subagent returned to its start directory after each command (4,553 of
-4,611 such commands). For a subagent the directory is still taken to carry over: a command
-without a recorded directory after a command that may have moved the shell then has an
-unknown directory, which is never wrong.
+directory from one command to the next (`Actor.shell_cwd_carries_over`); a Codex command
+starts in a new process. The directory that a log records for the start of a command is its
+`Event.shell_cwd`. In real Claude Code logs, of the commands that began with `cd <dir> &&`,
+succeeded and moved to another directory inside the start directory of the session, the
+record of the next Bash call named the new directory 1,260 times and the old one 36 times.
+The other cases have causes that the log states: Claude Code reset the directory and said so
+in the result (2,553 times), the command ran in the background (360), its exit code was not
+0 (10), or it timed out and went on in the background (8). A subagent returned to its start
+directory after each command (4,553 of 4,611 such commands). For a subagent the directory is
+still taken to carry over: a command without a recorded directory after a command that may
+have moved the shell then has an unknown directory, which is never wrong.
 
 Time and order. A call runs from the time of its record to the time of the record of its
-result. Every call has a time: a record without one is malformed. So the events of a run of
-several actors can be ordered by time, as `Event` asks.
+result (Claude Code), or from the start to the end of its item (Codex). Every call has a
+time: a record without one is malformed. So the events of a run of several actors can be
+ordered by time, as `Event` asks.
 
-Working directory. The run has a `shell_cwd` when all of its sessions start in one
-directory: the `cwd` of the first record of each session file. The run attribute
-`cwd_evidence` names the source.
+Working directory. The run has a `shell_cwd` when all of its sessions or threads start in
+one directory: the `cwd` of the first record of each session file, or of each Codex
+`session_meta`. The run attribute `cwd_evidence` names the source.
 
 Files. The actors of a run are taken to work on one host: the shared path prefix is `/`.
 
-Checks. The adapter stops, with the file and the line, at a line that is not a JSON object
-and at a malformed record of a kind that it reads. Each actor has one `transcript.ignored`
+Checks. The adapters stop, with the file and the line, at a line that is not a JSON object
+and at a malformed record of a kind that they read. Each actor has one `transcript.ignored`
 annotation that counts, by kind, the records that the parser ignored. The text of messages,
-the output of calls and every field that the parser does not read are not stored, such as
-the account, user and organisation ids of a Claude Code `session-owner` record.
+the output of calls and every field that the parsers do not read are not stored, such as the
+account, user and organisation ids of a Claude Code `session-owner` record or a Codex
+`session_meta`.
 """
 
 from __future__ import annotations
@@ -78,19 +92,22 @@ from fieldkit.adapters.stream_events import (
 from fieldkit.adapters.transcripts import (
     LABEL_IGNORED,
     count_ignored,
+    distinct,
     log_name,
     natural_key,
     read_records,
     stop_at_problem,
 )
 from fieldkit.model import Actor, ActorKind, Annotation, Run, RunBundle, SubjectKind
-from fieldkit.streams import StreamCall, StreamTurn, claude_code
+from fieldkit.streams import StreamCall, StreamTurn, claude_code, codex_exec, codex_session
 
 SHARED_PATH_PREFIXES = ("/",)
 COPIED_CALL = "call copied from another log"
 CWD_FROM_SESSION_LOGS = "claude-code session first record cwd"
+CWD_FROM_ROLLOUTS = "codex session_meta cwd"
 SUBAGENT_FOLDER = "subagents"
 SUBAGENT_PREFIX = "agent-"
+ROLLOUT_PREFIX = "rollout-"
 # A Claude Code log is one turn: its events are `call/<actor>/1/<index>`.
 TURN = 1
 
@@ -99,8 +116,9 @@ TURN = 1
 class _Log:
     """One parsed log file, the records of one actor. `lines` holds the line of each record.
 
-    `rank` orders the files that hold copies of one call: the first file keeps the call.
-    `calls` holds the calls that are events of this actor, with their index in the file.
+    `turn` is the number of the turn of the actor that the file holds. `rank` orders the
+    files that hold copies of one call: the first file keeps the call. `calls` holds the
+    calls that are events of this actor, with their index in the file.
     """
 
     actor_id: str
@@ -108,6 +126,7 @@ class _Log:
     lines: tuple[int, ...]
     stream: StreamTurn
     rank: tuple[Any, ...]
+    turn: int = TURN
     calls: list[tuple[int, StreamCall]] = field(default_factory=list)
     ignored: dict[str, int] = field(default_factory=dict)
 
@@ -154,7 +173,7 @@ def _bundle(
                 call_event(
                     call,
                     actor_id=log.actor_id,
-                    turn=TURN,
+                    turn=log.turn,
                     index=index,
                     span=call_span(
                         call, index, count, start=None, seconds=None, end=log.stream.last_logged
@@ -302,6 +321,88 @@ class ClaudeCodeSessionAdapter:
                 attributes={"file": log.file, "session": log.stream.session}
                 | ({} if is_session else {"started_by": started_by}),
             )
+
+
+class CodexSessionAdapter:
+    """Read a directory of Codex rollout files. See the module docstring."""
+
+    name = "codex-session"
+
+    def load(self, location: Path, *, run_id: str, source_uri: str) -> RunBundle:
+        _directory(location)
+        paths: list[Path] = sorted(
+            (
+                path
+                for path in location.rglob(f"{ROLLOUT_PREFIX}*")
+                if path.is_file() and log_name(path.name) is not None
+            ),
+            key=lambda path: natural_key(path.relative_to(location).as_posix()),
+        )
+        if not paths:
+            raise ValueError(f"{location} holds no Codex rollout files (rollout-*.jsonl)")
+        threads: dict[str, list[_Log]] = {}
+        for path in paths:
+            lines, _, stream = _parse_file(
+                self.name, codex_session.record_kind, codex_session.parse_codex_session, path
+            )
+            if stream.session is None:
+                raise ValueError(f"{path}: a Codex rollout must begin with a session_meta record")
+            if codex_session.predates_items(stream):
+                raise ValueError(
+                    f"{path}: this rollout logs its commands as function calls, the form of "
+                    "older Codex versions, which the adapter does not read"
+                )
+            pages = threads.setdefault(stream.session, [])
+            relative = path.relative_to(location).as_posix()
+            log = _Log(stream.session, relative, lines, stream, (relative,), len(pages) + 1)
+            log.calls.extend(enumerate(stream.calls))
+            log.ignored.update(stream.ignored)
+            pages.append(log)
+        logs = [log for pages in threads.values() for log in pages]
+        actors = [self._actor(run_id, pages, threads) for pages in threads.values()]
+        return _bundle(
+            self.name,
+            logs,
+            actors,
+            run_id=run_id,
+            source_uri=source_uri,
+            harness=codex_exec.FORMAT.name,
+            cwd=CwdEvidence().decide(
+                (CWD_FROM_ROLLOUTS, {log.stream.cwd for log in logs if log.stream.cwd})
+            ),
+            attributes={
+                "threads": len(threads),
+                "files": len(paths),
+                "unread_files": _unread_files(location, paths),
+            },
+        )
+
+    def _actor(self, run_id: str, pages: Sequence[_Log], threads: Mapping[str, Any]) -> Actor:
+        """The actor of one thread, from its pages."""
+        thread = pages[0].actor_id
+        parents = distinct(log.stream.parent_session for log in pages)
+        if len(parents) > 1:
+            raise ValueError(
+                f"the pages {', '.join(log.file for log in pages)} of thread {thread!r} "
+                f"name different parent threads: {', '.join(parents)}"
+            )
+        call_ids = [call.call_id for log in pages for call in log.stream.calls]
+        if len(set(call_ids)) < len(call_ids):
+            raise ValueError(
+                f"the pages {', '.join(log.file for log in pages)} of thread {thread!r} "
+                "hold the same item more than once: is one file a copy of another?"
+            )
+        models = distinct(model for log in pages for model in log.stream.models)
+        parent = parents[0] if parents else None
+        return Actor(
+            run_id=run_id,
+            actor_id=thread,
+            kind=ActorKind.AGENT,
+            model=models[0] if len(models) == 1 else None,
+            harness=codex_exec.FORMAT.name,
+            parent_actor_id=parent if parent in threads else None,
+            attributes={"files": [log.file for log in pages], "parent_thread": parent},
+        )
 
 
 def _keep_first_copies(logs: Sequence[_Log]) -> int:
