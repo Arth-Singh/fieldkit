@@ -576,6 +576,15 @@ COMMAND_CASES: list[Row] = [
     ),
     ("mkdir-parents-of-a-doubled-slash", "mkdir -p //a", "W /, W /a", []),
     ("mkdir-parents-of-the-root", "mkdir -p /", "W /", []),
+    ("rmdir-without-parents", "rmdir a/b", "D /work/a/b", []),
+    ("rmdir-parents", "rmdir -p a/b/c", "D /work/a/b/c, D /work/a/b, D /work/a", []),
+    ("rmdir-parents-by-long-option", "rmdir --parents /x/y", "D /x/y, D /x", []),
+    (
+        "rmdir-parents-up-to-a-part-it-cannot-remove",
+        "rmdir -p a/./b/c ../d/e",
+        "D /work/a/b/c, D /work/a/b, D /d/e, D /d",
+        [],
+    ),
     (
         "mkdir-parents-of-a-pattern",
         "mkdir -p out/*/logs",
@@ -3501,9 +3510,15 @@ def test_glob_sources_give_glob_destinations() -> None:
     )
 
 
-def test_directories_above_are_made_from_the_top() -> None:
-    result = run("mkdir -p /tmp/b/c/")
-    assert [effect.path for effect in result.effects] == ["/", "/tmp", "/tmp/b", "/tmp/b/c"]
+def test_directories_above_are_made_from_the_top_and_removed_from_the_bottom() -> None:
+    made = run("mkdir -p /tmp/b/c/")
+    assert [effect.path for effect in made.effects] == ["/", "/tmp", "/tmp/b", "/tmp/b/c"]
+    removed = run("rmdir -p a/b/c")
+    assert [(effect.path, effect.rule) for effect in removed.effects] == [
+        ("/work/a/b/c", "cmd.rmdir.path"),
+        ("/work/a/b", "cmd.rmdir.parent"),
+        ("/work/a", "cmd.rmdir.parent"),
+    ]
 
 
 def test_a_directory_above_a_pattern_is_one_path_when_it_has_no_wildcard() -> None:

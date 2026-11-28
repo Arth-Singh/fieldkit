@@ -707,12 +707,6 @@ _SIMPLE_MODELS: dict[str, _Simple] = {
         role="path",
         dash_is_stdin=False,
     ),
-    "rmdir": _Simple(
-        _options("pv", "", "parents verbose ignore-fail-on-non-empty"),
-        effect=Effect.DELETE,
-        role="path",
-        dash_is_stdin=False,
-    ),
     "touch": _Simple(
         _options("acfhm", "drt", "no-create no-dereference", "date reference time"),
         effect=Effect.WRITE,
@@ -1441,6 +1435,29 @@ def _mkdir(context: CommandContext, arguments: Sequence[Argument]) -> None:
             for parent in _parents(operand):
                 context.effect(parent, Effect.WRITE, "cmd.mkdir.parent")
         context.effect(operand, Effect.WRITE, "cmd.mkdir.path")
+
+
+_RMDIR_OPTIONS = _options("pv", "", "parents verbose ignore-fail-on-non-empty")
+# The last part of a directory that `rmdir` can never remove: the root, `.` and `..`.
+_NOT_REMOVABLE = frozenset({"", ".", ".."})
+
+
+def _rmdir(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    """Model `rmdir`. With `-p`, the directories above an operand go next, from the bottom.
+
+    Which of them are empty is not known, so each one gets a delete, up to the first that
+    `rmdir` can never remove (`/`, `.` or `..`): there it stops, as it does at any failure.
+    """
+    parsed = _parse(context, "rmdir", arguments, _RMDIR_OPTIONS)
+    removes_parents = parsed.has("-p", "--parents")
+    for operand in parsed.operands:
+        context.effect(operand, Effect.DELETE, "cmd.rmdir.path")
+        if not removes_parents:
+            continue
+        for parent in reversed(_parents(operand)):
+            if parent.value is None or posixpath.basename(parent.value) in _NOT_REMOVABLE:
+                break
+            context.effect(parent, Effect.DELETE, "cmd.rmdir.parent")
 
 
 _LN_OPTIONS = _options(
@@ -2547,6 +2564,7 @@ def _build_models() -> dict[str, CommandModel]:
         "cp": _cp,
         "mv": _mv,
         "mkdir": _mkdir,
+        "rmdir": _rmdir,
         "ln": _ln,
         "chmod": _chmod,
         "chown": _chown,
