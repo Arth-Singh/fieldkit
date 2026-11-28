@@ -184,3 +184,38 @@ def test_swarmform_pull_drops_the_downloads_of_each_run_only_when_asked(
     with Store(store).connect() as connection:
         runs = connection.execute("SELECT run_id FROM runs ORDER BY run_id").fetchall()
     assert runs == sorted([(RUN,), (OTHER,)])
+
+
+def test_swarmform_pull_with_skip_stored_downloads_only_the_runs_the_store_lacks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    fake = Bucket(bucket_files(tmp_path))
+    fetched: list[str] = []
+
+    def recording(request: httpx.Request) -> httpx.Response:
+        if "/resolve/" in request.url.path:
+            fetched.append(request.url.path)
+        return fake(request)
+
+    real = cli.HfBucket
+
+    def with_fake(bucket: str, cache: Path, *, token: str | None) -> cli.HfBucket:
+        return real(bucket, cache, token=token, transport=httpx.MockTransport(recording))
+
+    monkeypatch.setattr(cli, "HfBucket", with_fake)
+    store = tmp_path / "store"
+    arguments = ["swarmform-pull", "--store", str(store), "--cache", str(tmp_path / "cache")]
+    first = CliRunner().invoke(app, [*arguments, "--channel", "filesystem", "--drop-downloads"])
+    assert first.exit_code == 0, first.output
+    fetched.clear()
+    second = CliRunner().invoke(app, [*arguments, "--skip-stored", "--limit", "1"])
+    assert second.exit_code == 0, second.output
+    assert second.output == f"[1/1] {OTHER}: 1 events, 2 footprints\n"
+    assert fetched
+    assert all(RUN not in path for path in fetched if "index" not in path)
+    assert Store(store).run_ids() == sorted([RUN, OTHER])
+    again = CliRunner().invoke(app, [*arguments, "--limit", "1"])
+    assert again.exit_code == 0, again.output
+    assert again.output == f"[1/1] {RUN}: 1 events, 2 footprints\n"

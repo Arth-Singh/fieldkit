@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
+from fieldkit import store as store_module
 from fieldkit.model import (
     Actor,
     ActorKind,
@@ -150,6 +151,24 @@ def test_writing_a_run_again_replaces_it(tmp_path: Path) -> None:
         (RUN_ID, "file://shared/shared/other.txt"),
         ("suite/model/n2/case-2", "file://shared/shared/board.txt"),
     ]
+
+
+@pytest.mark.parametrize("failing", ["events", "footprints", "annotations", "runs"])
+def test_a_run_whose_write_stopped_part_way_is_not_listed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: str
+) -> None:
+    store = Store(tmp_path)
+    real = store_module.pq.write_table
+
+    def write_table(table: object, where: Path, **options: object) -> None:
+        if where.parent.name == failing:
+            raise OSError("disk full")
+        real(table, where, **options)
+
+    monkeypatch.setattr(store_module.pq, "write_table", write_table)
+    with pytest.raises(OSError, match="disk full"):
+        store.write_run(make_bundle())
+    assert store.run_ids() == []
 
 
 def test_empty_store_has_queryable_tables(tmp_path: Path) -> None:

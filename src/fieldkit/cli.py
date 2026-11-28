@@ -773,6 +773,10 @@ def swarmform_pull(
             help="Delete the downloaded files of each run once the run is in the store.",
         ),
     ] = False,
+    skip_stored: Annotated[
+        bool,
+        typer.Option("--skip-stored", help="Leave out the runs that the store already holds."),
+    ] = False,
 ) -> None:
     """Download complete SwarmForm runs from their bucket and write them to the store.
 
@@ -785,15 +789,19 @@ def swarmform_pull(
     The next run downloads while the current one is analysed, so at most two runs are on
     disk at a time. All 64 runs hold about 200 GB of traces and the store of each takes
     about 1 MB, so `--drop-downloads` keeps a full pull within a small disk.
+    `--skip-stored` lets a stopped pull go on, and pulls of separate selections can run
+    at the same time into one store: each run is its own file.
     """
     adapter = adapters.get("swarmform")
     declared = load_profiles(profiles) if profiles else NO_PROFILES
     target = Store(store)
+    stored = set(target.run_ids()) if skip_stored else set()
     with HfBucket(swarmform_bucket.BUCKET, cache, token=default_token()) as bucket:
         selected = [
             run
             for run in swarmform_bucket.list_runs(bucket)
             if run.complete
+            and run.path not in stored
             and (not model or run.model in model)
             and (not population or run.population in population)
             and (not task or run.task in task)

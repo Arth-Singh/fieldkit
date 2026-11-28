@@ -50,8 +50,13 @@ class Store:
         self.root = root
 
     def write_run(self, bundle: RunBundle) -> None:
+        """Write the tables of one run, each file by an atomic rename.
+
+        The `runs` file is written last, so a run that `run_ids` lists has all its tables,
+        also after a write that stopped part way.
+        """
         key = _run_key(bundle.run.run_id)
-        for spec in TABLES:
+        for spec in sorted(TABLES, key=lambda spec: spec.name == "runs"):
             value = getattr(bundle, spec.bundle_field)
             records: tuple[Record, ...] = value if isinstance(value, tuple) else (value,)
             table = _to_table(spec, records)
