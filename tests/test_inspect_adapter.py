@@ -239,6 +239,7 @@ def test_a_real_log_of_inspect_0_3_292(name: str) -> None:
     attributes = bundle.run.attributes
     assert attributes["format"] == name.split(".")[1]
     assert attributes["inspect_version"] == "0.3.292"
+    assert attributes["status"] == "success"
     assert attributes["tool_calls"] == {"bash": 8, "python": 2, "read_file": 2}
     # Each epoch reads a relative path with `read_file`, and runs two calls in parallel.
     assert attributes["unplaced_paths"] == {"read_file": 2}
@@ -499,6 +500,18 @@ def test_a_tool_without_a_mapping_is_counted(tmp_path: Path) -> None:
     assert bundle.run.attributes["unmapped_tools"] == {"bash_session": 1}
 
 
+def test_older_samples_keep_their_events_in_a_transcript(tmp_path: Path) -> None:
+    record = sample(1, 1, [])
+    del record["events"], record["attachments"]
+    record["transcript"] = {
+        "events": [tool("bash", {"command": "attachment://a"}, 1, 2)],
+        "content": {"a": "ls /w"},
+    }
+    bundle = load(write_json(tmp_path / "log.json", [record]))
+
+    assert [event.command for event in bundle.events] == ["ls /w"]
+
+
 def test_attachments_are_put_back(tmp_path: Path) -> None:
     record = sample(
         1,
@@ -537,10 +550,20 @@ def test_sandbox_events_annotate_the_call_whose_span_holds_them(tmp_path: Path) 
     assert labels(bundle, ACTOR)[LABEL_SANDBOX][1]["source_uri"] == "log#/samples/0/events/8"
 
 
-def test_a_span_that_does_not_begin_right_before_a_call_is_not_its_span(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "before",
+    [
+        [span("s1", "bash", 1.1), {"event": "info", "timestamp": at(1.15), "data": "x"}],
+        [span("s1", "python", 1.1)],
+        [span("s1", "bash", 1.1, kind="solver")],
+    ],
+    ids=["not-right-before", "other-tool", "not-a-tool-span"],
+)
+def test_a_span_is_the_span_of_a_call_only_when_it_is_its_tool_span(
+    tmp_path: Path, before: list[Row]
+) -> None:
     events = [
-        span("s1", "bash", 1.1),
-        {"event": "info", "timestamp": at(1.15), "data": "x"},
+        *before,
         tool("bash", {"command": "first"}, 1.0, 2.0),
         sandbox("s1", "bash --login -c first", 1.3),
     ]
