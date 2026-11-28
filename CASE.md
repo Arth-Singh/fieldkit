@@ -836,6 +836,19 @@ Limits of this result, in order of weight:
   compare traces with the closure of the recorded reads: 1,384 of 1,384 pairs reached,
   none certain against the exact order. The scan takes a write at the instant a read
   ends as a possible source.
+- 2026-11-28: two defects of the Python analysis fixed, both found by the agent that
+  built the models. (1) The cost of following constant values doubled with each line:
+  30 lines that each double a text took about 20 minutes, so one command of an agent
+  could stop the analysis. A value is now followed one time and bounded at 1,048,576
+  characters; the case takes 1 ms. (2) Some forms gave no effect and no reason:
+  `shlex.os.system(...)` (a module reached through a module), `__builtins__.open(...)`,
+  a call through an attribute stored on `sys`, `operator.methodcaller`, the subclass
+  list of `object`, `argparse.FileType`, `io.open_code`, and more of the same two kinds.
+  Each has a reason or an effect now. To find the rest, every public callable of the 59
+  modules that the analysis takes as free of effects was called with a path under an
+  audit hook (29,178 calls). No public event had such a form; 144 company events had
+  one and were opaque for other reasons, so no count changed. One form stays open and is
+  in work: `type(f)(path, mode)` on an open file.
 - 2026-11-28: the Python analysis has models for `gzip`, `zipfile`, `tarfile`,
   `xml.etree`, `tempfile` and `concurrent.futures`. Company: 16,883 events opaque (22.1%).
 - 2026-11-28: a call no longer states a word list when the grammar lost text of its
