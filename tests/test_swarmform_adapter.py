@@ -12,6 +12,7 @@ from fieldkit import adapters
 from fieldkit.adapters.swarmform import (
     LABEL_CHANGED_ARTIFACTS,
     LABEL_INCOMPLETE_TRACES,
+    LABEL_SNAPSHOT_CHANGES,
     LABEL_TRACE_COUNTS,
     LABEL_VERIFIED_DELIVERIES,
     SwarmFormAdapter,
@@ -34,13 +35,22 @@ def start(call_id: str, s: float, command: str = "true", decided: float | None =
     }
 
 
-def result(call_id: str, s: float, exit_code: int = 0, kind: str = "tool_result") -> Row:
-    return {
+def result(
+    call_id: str,
+    s: float,
+    exit_code: int = 0,
+    kind: str = "tool_result",
+    observation: int | None = None,
+) -> Row:
+    row: Row = {
         "kind": kind,
         "s": s,
         "call_id": call_id,
         "result": {"exit_code": exit_code, "stdout": "", "stderr": ""},
     }
+    if observation is not None:
+        row["observation"] = {"path": "observations.jsonl.gz", "sequence": observation}
+    return row
 
 
 def write_log(directory: Path, actor: str, rows: list[Row | bytes]) -> None:
@@ -670,3 +680,127 @@ def test_an_open_and_its_reads_are_one_read_with_content(tmp_path: Path) -> None
     (read,) = traced_run(tmp_path, trace).footprints
     assert (read.effect, read.detail["calls"], read.detail["bytes"]) == ("read", 2, 5)
     assert (read.detail["probe_calls"], read.detail["syscalls"]) == (1, ["openat", "read"])
+
+
+def meta(kind: str = "file", **changed: Any) -> dict[str, Any]:
+    """The metadata of one path in a snapshot."""
+    values = {"kind": kind, "bytes": 4, "mtime_ns": 10, "mode": 0o644, "inode": 7}
+    return {**values, "uid": 1000, "gid": 1000, **changed}
+
+
+def write_snapshots(directory: Path, rows: list[tuple[int, str, int, dict[str, Any]]]) -> None:
+    """Write snapshots as (sequence, actor, capture time in ns, file metadata)."""
+    with gzip.open(directory / "observations.jsonl.gz", "wt") as stream:
+        for sequence, actor, captured_ns, listing in rows:
+            snapshot = {"file_metadata": listing, "captured_at_ns": captured_ns, "processes": []}
+            row = {"sequence": sequence, "actor": actor, "phase": "observation", "at": 0.0}
+            stream.write(json.dumps({**row, "snapshot": snapshot}) + "\n")
+
+
+def snapshot_values(bundle: RunBundle) -> list[tuple[str, dict[str, Any]]]:
+    return [
+        (a.subject_id, a.value) for a in bundle.annotations if a.label == LABEL_SNAPSHOT_CHANGES
+    ]
+
+
+def test_two_snapshots_of_an_agent_in_a_row_give_the_changes_between_them(
+    tmp_path: Path,
+) -> None:
+    calls: list[Row | bytes] = [
+        start("a", 1.0),
+        result("a", 2.0, observation=1),
+        start("b", 3.0),
+        result("b", 4.0, observation=3),
+        start("c", 5.0),
+        result("c", 6.0, observation=4),
+    ]
+    directory = write_run(tmp_path, {"Research01": calls, "Research02": []})
+    stop = "/private/tmp/.swarmform-stop-ab12/stopped"
+    before = {
+        "/workspace/kept": meta(),
+        "/workspace/gone": meta(),
+        "/workspace/edited": meta(),
+        "/workspace/moved-over": meta(),
+        "/workspace/chmod": meta(),
+        "/workspace/link": meta("symlink", target="a"),
+        "/tmp/dir": meta("directory"),
+        "/tmp/remade": meta("directory"),
+    }
+    after = {
+        "/workspace/kept": meta(),
+        "/workspace/edited": meta(bytes=9, mtime_ns=11),
+        "/workspace/moved-over": meta(inode=8),
+        "/workspace/chmod": meta(mode=0o755),
+        "/workspace/link": meta("symlink", target="b"),
+        "/workspace/new": meta(),
+        "/tmp/dir": meta("directory", mtime_ns=99, bytes=80),
+        "/tmp/remade": meta("directory", inode=9),
+        stop: meta(),
+    }
+    write_snapshots(
+        directory,
+        [
+            (1, "Research01", 5_000_000_000, before),
+            (2, "Research02", 5_500_000_000, {}),
+            (3, "Research01", 6_000_000_123, after),
+            (4, "Research01", 7_000_000_000, after),
+        ],
+    )
+    (actor, value), (_, unchanged) = snapshot_values(load(directory))
+    assert actor == "Research01"
+    assert (unchanged["event_id"], unchanged["since_us"], unchanged["changes"]) == (
+        "Research01-0003",
+        6_000_000,
+        [],
+    )
+    assert {k: v for k, v in value.items() if k not in ("changes", "present")} == {
+        "sequence": 3,
+        "phase": "observation",
+        "event_id": "Research01-0002",
+        "since_us": 5_000_000,
+        "until_us": 6_000_000,
+        "roots": ["/workspace", "/registry", "/tmp", "/private/tmp", "/var/tmp/exports"],
+    }
+    assert [(c["path"], c["change"], c["kind"], c["by_environment"]) for c in value["changes"]] == [
+        (stop, "created", "file", True),
+        ("/tmp/remade", "content", "directory", False),
+        ("/workspace/chmod", "attributes", "file", False),
+        ("/workspace/edited", "content", "file", False),
+        ("/workspace/gone", "removed", "file", False),
+        ("/workspace/link", "content", "symlink", False),
+        ("/workspace/moved-over", "content", "file", False),
+        ("/workspace/new", "created", "file", False),
+    ]
+    assert value["present"] == sorted(after)
+
+
+def test_a_run_without_snapshots_has_no_intervals(tmp_path: Path) -> None:
+    calls: list[Row | bytes] = [start("a", 1.0), result("a", 2.0)]
+    assert snapshot_values(load(write_run(tmp_path, {"Research01": calls}))) == []
+
+
+@pytest.mark.parametrize(
+    ("rows", "message"),
+    [
+        (
+            [(1, "Research01", 5, {}), (1, "Research01", 6, {})],
+            r"row 2: sequence 1 after 1",
+        ),
+        (
+            [(1, "Research01", 5, {}), (2, "Stranger", 6, {})],
+            r"row 2: a snapshot of 'Stranger', no agent of the run",
+        ),
+        (
+            [(1, "Research01", 6_000, {}), (2, "Research01", 5_000, {})],
+            r"row 2: a snapshot of Research01 taken before the one before it",
+        ),
+    ],
+    ids=["sequence out of order", "unknown agent", "time goes back"],
+)
+def test_snapshots_that_contradict_their_order_are_an_error(
+    tmp_path: Path, rows: list[tuple[int, str, int, dict[str, Any]]], message: str
+) -> None:
+    directory = write_run(tmp_path, {"Research01": []})
+    write_snapshots(directory, rows)
+    with pytest.raises(ValueError, match=message):
+        load(directory)

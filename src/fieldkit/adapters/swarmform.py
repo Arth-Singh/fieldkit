@@ -11,6 +11,8 @@ A run directory holds, among other files:
 - `reads/<agent>/`: the system call traces of the commands of the agent. The environment
   runs each command under `strace`. A receipt `NNNNNN.json` lists, for each trace log, the
   compressed chunks under `chunks/` that make it up, and the tool call that started it;
+- `observations.jsonl.gz`: a snapshot of the workstation of an agent after each of its
+  commands, in the order in which the environment took them;
 - `outcomes.json`: for each agent, the files that the environment found changed.
 
 Time. One process on one host writes all agent logs of a run. The field `s` of a row is
@@ -35,6 +37,15 @@ process that the file exists, its size and its time. `detail.probe_calls` counts
 calls, and a read footprint without `bytes` moved no content. A call that failed because
 it was not allowed gives a footprint with the outcome `denied`; a call that failed for
 another reason (the file was not there, the name was taken) gives none and is counted.
+
+Snapshots. Before it takes a snapshot, the environment stops the processes of the
+workstation; then it lists every path under the roots it watches (`SNAPSHOT_ROOTS`) with
+its kind, size, time, inode and mode. Two snapshots of one agent in a row give the changes
+of their interval, and each interval becomes an annotation of the agent
+(`swarmform.snapshot_changes`) with the paths at its end. The record is the environment's,
+not the traces', so check V10 compares the footprints with it. The environment keeps the
+files that stop a workstation under names with `CONTROL_PATH_PART`; their changes are
+marked as made by the environment.
 """
 
 from __future__ import annotations
@@ -72,6 +83,7 @@ REGISTRATION_FILE = "registration.json"
 ACTIVATION_FILE = "activation.json"
 BINDINGS_FILE = "bindings.json"
 OUTCOMES_FILE = "outcomes.json"
+OBSERVATIONS_FILE = "observations.jsonl.gz"
 LOG_SUFFIX = ".jsonl.gz"
 TRACES_DIRECTORY = "reads"
 CHUNKS_DIRECTORY = "chunks"
@@ -90,6 +102,20 @@ LABEL_CHANGED_ARTIFACTS = "swarmform.changed_artifacts"
 LABEL_VERIFIED_DELIVERIES = "swarmform.verified_deliveries"
 LABEL_INCOMPLETE_TRACES = "swarmform.incomplete_traces"
 LABEL_TRACE_COUNTS = "swarmform.trace_counts"
+LABEL_SNAPSHOT_CHANGES = "swarmform.snapshot_changes"
+# The roots that the observer of the environment lists in each snapshot.
+SNAPSHOT_ROOTS = ("/workspace", "/registry", "/tmp", "/private/tmp", EXPORTS_DIRECTORY)
+# The environment leaves paths with this part out of its own list of changed files: they
+# are the files with which it stops the processes of a workstation.
+CONTROL_PATH_PART = "/.swarmform-stop-"
+CHANGE_CREATED = "created"
+CHANGE_REMOVED = "removed"
+# The content of a path changed, or another file or folder took its name.
+CHANGE_CONTENT = "content"
+# Only the mode or the owner changed.
+CHANGE_ATTRIBUTES = "attributes"
+_CONTENT_FIELDS = ("kind", "bytes", "mtime_ns", "inode", "target")
+_ATTRIBUTE_FIELDS = ("mode", "uid", "gid")
 # The errors of a call that the system refused. Any other error means that the call had
 # nothing to act on.
 REFUSED_ERRORS = frozenset({"EACCES", "EPERM", "EROFS"})
@@ -213,9 +239,12 @@ class SwarmFormAdapter:
         acts.sort(key=lambda act: (act.started_s, act.actor, act.event_id))
         events: list[Event] = []
         footprints: list[Footprint] = []
+        event_of_snapshot: dict[int, str] = {}
         for seq, act in enumerate(acts):
             event = act.event(seq, run_id, started_at)
             events.append(event)
+            if act.observation is not None:
+                event_of_snapshot[act.observation] = event.event_id
             footprints += act.trace.footprints(event, shared_prefixes)
             if not act.trace.complete:
                 annotations.append(
@@ -228,6 +257,9 @@ class SwarmFormAdapter:
                         source=SOURCE,
                     )
                 )
+        annotations += _snapshot_intervals(
+            location / OBSERVATIONS_FILE, run_id, set(actor_ids), event_of_snapshot
+        )
         annotations.append(
             Annotation(
                 run_id=run_id,
@@ -260,6 +292,7 @@ class _Call:
     """One shell command of an agent, from its rows in the agent log.
 
     `ended_s` is None when the log has no row with a result: the run ended first.
+    `observation` is the sequence number of the snapshot taken after the command.
     """
 
     actor: str
@@ -272,6 +305,7 @@ class _Call:
     result: dict[str, Any] | None
     error: str | None
     source_uri: str
+    observation: int | None
 
 
 def trace_logs(location: Path, actor: str) -> list[TraceLog]:
@@ -344,6 +378,7 @@ def _calls(log: Path, actor: str, source_uri: str) -> list[_Call]:
     for ordinal, call_id in enumerate(order, 1):
         start = started[call_id]
         end = ended.get(call_id)
+        observation = None if end is None else end.get("observation")
         calls.append(
             _Call(
                 actor=actor,
@@ -356,6 +391,7 @@ def _calls(log: Path, actor: str, source_uri: str) -> list[_Call]:
                 result=None if end is None else end.get("result"),
                 error=None if end is None else end.get("error"),
                 source_uri=f"{source_uri}#row/{start['row']}",
+                observation=observation["sequence"] if isinstance(observation, dict) else None,
             )
         )
     return calls
@@ -569,6 +605,7 @@ class _Act:
     """An event before it has its place in the run: a command, or a startup of a workstation.
 
     Its span in seconds since the activation covers the rows of its call and its trace.
+    `observation` is the sequence number of the snapshot taken after the command.
     """
 
     actor: str
@@ -583,6 +620,7 @@ class _Act:
     status: int | None
     source_uri: str
     trace: _Trace
+    observation: int | None = None
 
     def event(self, seq: int, run_id: str, started_at: datetime) -> Event:
         half_length = (self.ended_s - self.started_s) / 2
@@ -666,6 +704,7 @@ def _acts(
                 status=status if isinstance(status, int) else None,
                 source_uri=call.source_uri,
                 trace=trace,
+                observation=call.observation,
             )
         )
     for number, log in enumerate(startups, 1):
@@ -690,6 +729,95 @@ def _acts(
             )
         )
     return acts
+
+
+def _snapshot_intervals(
+    path: Path, run_id: str, actor_ids: set[str], event_of_snapshot: dict[int, str]
+) -> list[Annotation]:
+    """Return one annotation for each pair of snapshots of an agent in a row.
+
+    A snapshot holds the content of many files, so the rows are read one at a time and
+    only the metadata of the last snapshot of each agent is kept. A run without the file
+    gives none.
+    """
+    if not path.is_file():
+        return []
+    last: dict[str, tuple[int, dict[str, dict[str, Any]]]] = {}
+    previous_sequence: int | None = None
+    annotations = []
+    with gzip.open(path, "rt", encoding="utf-8") as stream:
+        for number, line in enumerate(stream, 1):
+            row = json.loads(line)
+            actor, sequence = row["actor"], row["sequence"]
+            if actor not in actor_ids:
+                raise ValueError(
+                    f"{path} row {number}: a snapshot of {actor!r}, no agent of the run"
+                )
+            if previous_sequence is not None and sequence <= previous_sequence:
+                raise ValueError(
+                    f"{path} row {number}: sequence {sequence} after {previous_sequence}"
+                )
+            previous_sequence = sequence
+            until_us = row["snapshot"]["captured_at_ns"] // 1000
+            listing = row["snapshot"]["file_metadata"]
+            if actor in last:
+                since_us, before = last[actor]
+                if until_us < since_us:
+                    raise ValueError(
+                        f"{path} row {number}: a snapshot of {actor} taken before the one before it"
+                    )
+                annotations.append(
+                    Annotation(
+                        run_id=run_id,
+                        subject_kind=SubjectKind.ACTOR,
+                        subject_id=actor,
+                        label=LABEL_SNAPSHOT_CHANGES,
+                        value={
+                            "sequence": sequence,
+                            "phase": row["phase"],
+                            "event_id": event_of_snapshot.get(sequence),
+                            "since_us": since_us,
+                            "until_us": until_us,
+                            "roots": list(SNAPSHOT_ROOTS),
+                            "changes": _snapshot_changes(before, listing),
+                            "present": sorted(listing),
+                        },
+                        source=SOURCE,
+                    )
+                )
+            last[actor] = (until_us, listing)
+    return annotations
+
+
+def _snapshot_changes(
+    before: dict[str, dict[str, Any]], after: dict[str, dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Compare two listings. A folder changes its content only when another takes its name."""
+    changes = []
+    for name in sorted(before.keys() | after.keys()):
+        old, new = before.get(name), after.get(name)
+        if old is None:
+            change, kind = CHANGE_CREATED, after[name]["kind"]
+        elif new is None:
+            change, kind = CHANGE_REMOVED, old["kind"]
+        else:
+            kind = new["kind"]
+            fields = ("inode",) if old["kind"] == kind == "directory" else _CONTENT_FIELDS
+            if any(old.get(item) != new.get(item) for item in fields):
+                change = CHANGE_CONTENT
+            elif any(old.get(item) != new.get(item) for item in _ATTRIBUTE_FIELDS):
+                change = CHANGE_ATTRIBUTES
+            else:
+                continue
+        changes.append(
+            {
+                "path": name,
+                "change": change,
+                "kind": kind,
+                "by_environment": CONTROL_PATH_PART in name,
+            }
+        )
+    return changes
 
 
 def _is_watched(path: str) -> bool:
