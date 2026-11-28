@@ -495,7 +495,7 @@ replay result (4, 8, 16 and 32 agents).
   | Public: opaque shell events, of 58,689 | 12,067 | 11,961 |
   | Public: observed changes explained, of 23,276 | 22,645 (97.3%) | 22,781 (97.9%) |
   | Public: observed changes missed | 0 | 0 |
-  | Company: opaque shell events, of 76,460 | 17,985 (23.5%) | 17,694 (23.1%) |
+  | Company: opaque shell events, of 76,460 | 17,985 (23.5%) | 17,700 (23.1%) |
   | Company: events with an unread script under `work/` | 8,123 | 2,710 |
 
   - *The scripts are read now, and most stay opaque through their own content.* 7,161
@@ -503,7 +503,7 @@ replay result (4, 8, 16 and 32 agents).
     11,605 events (6,509 before) and is the only kind of reason in 8,195. The two large
     kinds are an import that the analysis has no model of (8,263 events) and a path that
     the code builds at run time (6,466 events). By run, the opaque share is brca1 31.5%,
-    cubes1 24.6%, pnp1 15.1%, cubes-smoke 14.2%, pnp0 13.8%.
+    cubes1 24.6%, pnp1 15.1%, cubes-smoke 14.6%, pnp0 13.8%.
   - *What is still in reach, and what is not.* 3,628 events (4.7% of all shell events)
     have imports as their only reasons. In 1,006 the modules are from the standard
     library (`gzip`, `xml`, `zipfile`, `tempfile`). In 1,207 they are also public
@@ -519,8 +519,18 @@ replay result (4, 8, 16 and 32 agents).
   - *Nothing is guessed.* A content is used only when the command writes it in sequence,
     one time, and no later change reaches the file. When something that the analysis
     cannot read ran between the write and the run, the effects of the known content are
-    recorded and the event keeps the reason `script-may-have-changed:<path>` (2,556
-    events; the only reason in 46). A call of a declared tool is no such doubt.
+    recorded and the event keeps the reason `script-may-have-changed:<path>` (2,571
+    events; the only reason in 52). A call of a declared tool is no such doubt.
+  - *The order between agents.* The walk over a run takes the last write of a file by
+    sequence number, and that order is exact only inside one agent. Between two agents
+    only the time spans say. In the company runs 2,260 events run a content from an
+    earlier event, and 464 of them a content that another agent wrote. A pass after the
+    walk tests each such run against the spans: the write must have ended before the run
+    began, and no other change of the file and no opaque event of an agent that can reach
+    it may lie between. All but 16 of these runs had the reason already, because an
+    opaque event lies between by sequence number. The pass gives it to 15 more, and 6 of
+    their events were not opaque before. The public runs have no content of another
+    agent, and their results are the same byte for byte.
   - *Review.* 89 adversarial commands were run against the first version (rewrites by
     `sed`, `cp`, `mv`, links, archives, loops, pipelines, background jobs, traps). 88
     were right or flagged. One was a defect: a script that runs as a background job and
@@ -531,11 +541,10 @@ replay result (4, 8, 16 and 32 agents).
     after a here-document was not read as the input.
 
   Limits, in order of weight:
-  1. *The order between agents.* The walk over a run takes the last write of a file by
-     sequence number. That order is exact only inside one agent. In the company runs,
-     644 events run a file that another agent wrote, and in 496 of them the log does not
-     settle the order of that write and the run. A rule for this is in work. The public
-     runs have no such event.
+  1. *The rule that withholds a profile when its program changed* still takes the order
+     of the sequence numbers between agents. No call of either data set is affected (0 of
+     49,656 company calls and 0 of 1,223 public calls of a program with a profile), so
+     this part is not built.
   2. *The import path of Python.* A file under the name of a standard-library module in
      the directory of a script runs when the script imports that module, and the
      analysis does not see it. No case in either data set; a rule is in work.
@@ -733,8 +742,10 @@ Limits of this result, in order of weight:
   explained (97.9%), 0 missed. Company: 23.1% of the shell events stay opaque (23.5%
   before); the scripts are opaque through their own content. Reviewed with 89 adversarial
   commands: one defect found and fixed. Both stores ingested again; V2, V3 and V7 give the
-  same numbers. Two rules are in work: the order between agents for a known content, and
-  the import path of Python.
+  same numbers. A second pass tests a known content against the order between agents (15
+  company runs get a doubt, 17,700 events opaque). The import path of Python is in work.
+- 2026-11-28: a call no longer states a word list when the grammar lost text of its
+  command (`./tool ==` gave no words; a random test found it). No count changes.
 - 2026-11-28: defect in the company adapter fixed. A Claude Code call had a point in
   time, the moment of its log record, although the log also gives the time of its result
   and 15% of the calls run for more than 10 s. The tool therefore stated an order between
