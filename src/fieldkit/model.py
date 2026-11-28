@@ -7,6 +7,7 @@ module can compare what the environment recorded with what was inferred from a c
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
@@ -135,6 +136,11 @@ class Event(Record):
     `command` holds the shell command text when the event runs one. `result` holds what
     the call returned, when the log keeps it.
 
+    `shell_session` names the shell that ran the command. The events of one actor with the
+    same session ran in one shell, and a new session starts in `Run.shell_cwd`. When no event
+    of the actor has a session, all of them ran in one shell. An actor gives either each of
+    its events with a command a session, or none of them.
+
     Time. The event lies somewhere in the span from `ts - ts_error_s` to
     `ts + ts_error_s`. The analyses that order the events of different actors use these
     spans: two events whose spans meet have no settled order. An adapter must make the
@@ -157,6 +163,7 @@ class Event(Record):
     command: str | None = None
     status: int | None = None
     source_uri: str
+    shell_session: str | None = None
 
 
 # Key in `Footprint.detail` that names the unit of demand a consuming request is for.
@@ -265,6 +272,7 @@ class RunBundle(Record):
         for event in self.events:
             if event.actor_id not in actor_ids:
                 raise ValueError(f"event {event.event_id!r} names unknown actor {event.actor_id!r}")
+        _check_shell_sessions(self.events)
         for footprint in self.footprints:
             if footprint.event_id not in event_ids:
                 raise ValueError(f"footprint names unknown event {footprint.event_id!r}")
@@ -287,6 +295,20 @@ class RunBundle(Record):
                     f"{annotation.subject_kind} {annotation.subject_id!r}"
                 )
         return self
+
+
+def _check_shell_sessions(events: Iterable[Event]) -> None:
+    """Reject an actor with some events with a command in a shell session and some not."""
+    has_session: dict[str, set[bool]] = {}
+    for event in events:
+        if event.command is not None:
+            has_session.setdefault(event.actor_id, set()).add(event.shell_session is not None)
+    for actor_id, kinds in has_session.items():
+        if len(kinds) > 1:
+            raise ValueError(
+                f"actor {actor_id!r} has events with a command both with and without a "
+                "shell_session: give each of them a session, or none of them"
+            )
 
 
 def _unique(values: list[Any], what: str) -> set[Any]:
@@ -363,6 +385,7 @@ TABLES: tuple[TableSpec, ...] = (
                 pa.field("command", pa.string()),
                 pa.field("status", pa.int32()),
                 pa.field("source_uri", pa.string(), nullable=False),
+                pa.field("shell_session", pa.string()),
             ]
         ),
         json_columns=("arguments", "result"),

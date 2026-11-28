@@ -58,6 +58,7 @@ def make_bundle(run_id: str = RUN_ID, *, write_path: str = "/shared/board.txt") 
                 command=f"echo hi > {write_path}",
                 status=0,
                 source_uri="memory://case-1#1",
+                shell_session="turn-1",
             ),
             Event(
                 run_id=run_id,
@@ -117,7 +118,9 @@ def test_round_trip_keeps_values_and_types(tmp_path: Path) -> None:
         time_errors = connection.execute("SELECT ts_error_s FROM events ORDER BY seq").fetchall()
         missing_ts = connection.execute("SELECT ts FROM events WHERE event_id = '2'").fetchone()
         run = connection.execute("SELECT shared_path_prefixes, attributes FROM runs").fetchone()
-        commands = connection.execute("SELECT command FROM events ORDER BY seq").fetchall()
+        commands = connection.execute(
+            "SELECT command, shell_session FROM events ORDER BY seq"
+        ).fetchall()
 
     assert event is not None
     assert event[0] == 1
@@ -128,7 +131,7 @@ def test_round_trip_keeps_values_and_types(tmp_path: Path) -> None:
     assert time_errors == [(0.0,), (12.5,)]
     assert missing_ts == (None,)
     assert run == (["/shared/"], '{"population": 2}')
-    assert commands == [("echo hi > /shared/board.txt",), (None,)]
+    assert commands == [("echo hi > /shared/board.txt", "turn-1"), (None, None)]
     assert store.run_ids() == [RUN_ID]
 
 
@@ -167,6 +170,16 @@ def test_bundle_rejects_footprint_for_unknown_event() -> None:
             events=bundle.events,
             footprints=(orphan,),
         )
+
+
+def test_bundle_rejects_an_actor_with_commands_in_and_out_of_a_shell_session() -> None:
+    bundle = make_bundle()
+    first = bundle.events[0]
+    second = first.model_copy(update={"event_id": "3", "seq": 3, "shell_session": None})
+    with pytest.raises(ValidationError, match="actor 'a' has events with a command both"):
+        RunBundle(run=bundle.run, actors=bundle.actors, events=(first, second))
+    without = second.model_copy(update={"command": None})
+    assert RunBundle(run=bundle.run, actors=bundle.actors, events=(first, without))
 
 
 def test_bundle_rejects_record_from_another_run() -> None:

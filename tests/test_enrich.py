@@ -44,9 +44,15 @@ START = datetime(2026, 1, 1, tzinfo=UTC)
 
 
 def event(
-    seq: int, actor: str, command: str | None, at: float | None = None, error: float = 0.0
+    seq: int,
+    actor: str,
+    command: str | None,
+    at: float | None = None,
+    error: float = 0.0,
+    session: str | None = None,
 ) -> Event:
-    """An event. With `at`, the log says that it lies in the span `at` ± `error`, in seconds."""
+    """An event. With `at`, the log says that it lies in the span `at` ± `error`, in seconds.
+    `session` is its shell session."""
     return Event(
         run_id=RUN_ID,
         event_id=str(seq),
@@ -58,6 +64,7 @@ def event(
         operation="bash" if command else "submit_report",
         command=command,
         source_uri=f"memory://run#{seq}",
+        shell_session=session,
     )
 
 
@@ -246,6 +253,31 @@ def test_a_cd_in_one_call_makes_a_relative_path_of_the_next_call_unknown() -> No
     )
     assert opaque_reasons(enriched) == {"2": [CWD_MAY_HAVE_CHANGED]}
     assert inferred(enriched) == set()
+
+
+def test_a_cd_reaches_the_later_events_of_its_own_shell_session_only() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", "cd sub", session="1"),
+            event(2, "a", "cat x", session="2"),
+            event(3, "b", "cat y", session="1"),
+            event(4, "a", "cat z", session="1"),
+            carries_over=("a", "b"),
+        )
+    )
+    assert opaque_reasons(enriched) == {"4": [CWD_MAY_HAVE_CHANGED]}
+    assert inferred(enriched) == {
+        ("2", "file://a/workspace/x", "read", "private"),
+        ("3", "file://b/workspace/y", "read", "private"),
+    }
+
+
+def test_without_a_carried_over_directory_the_shell_sessions_change_nothing() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(event(1, "a", "cd sub", session="1"), event(2, "a", "cat x", session="1"))
+    )
+    assert opaque_reasons(enriched) == {}
+    assert inferred(enriched) == {("2", "file://a/workspace/x", "read", "private")}
 
 
 def test_without_a_carried_over_directory_a_cd_does_not_reach_the_next_call() -> None:

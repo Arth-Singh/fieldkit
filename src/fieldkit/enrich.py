@@ -128,11 +128,15 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
 
     A command starts in `Run.shell_cwd`. Without one, the start directory is unknown, and
     each relative path gives the reason `CWD_UNKNOWN`. When the shell of an actor keeps its
-    directory from one command to the next
-    (`Actor.shell_cwd_carries_over`), each event of the actor after one that may have changed
-    the directory (see `ShellAnalysis.changes_directory`) starts in an unknown directory: a
-    relative path in it gives the reason `CWD_MAY_HAVE_CHANGED`. The new directory is never
-    guessed, also when the command named it.
+    directory from one command to the next (`Actor.shell_cwd_carries_over`), a shell is the
+    actor with one `Event.shell_session`. Each event of a shell after one that may have
+    changed the directory (see `ShellAnalysis.changes_directory`) starts in an unknown
+    directory: a relative path in it gives the reason `CWD_MAY_HAVE_CHANGED`. The new
+    directory is never guessed, also when the command named it. This has two limits of
+    precision. A shell that may have moved stays in an unknown directory until its session
+    ends, also after a command that names an absolute directory (it can fail). And each
+    session starts in `Run.shell_cwd`: a directory that the log names for a session or a
+    call, such as the one in the `init` record of Claude Code, is not read.
 
     The walk takes `seq` as the order of the events. `seq` is exact between the events of
     one actor. Between two actors only the time spans say which event came first (see
@@ -157,8 +161,8 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
     """
     run = bundle.run
     carries_over = {actor.actor_id for actor in bundle.actors if actor.shell_cwd_carries_over}
-    # The actors whose shell may have left the directory it started in.
-    moved: set[str] = set()
+    # The shells, as (actor, session), that may have left the directory they started in.
+    moved: set[tuple[str, str | None]] = set()
     footprints: list[Footprint] = []
     # `seq` of an event -> its opaque reasons.
     opaque: dict[int, list[str]] = {}
@@ -183,7 +187,8 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
         changes.advance(event.seq)
         contents.advance(event.seq)
         namespaces = _reachable_namespaces(event.actor_id)
-        if event.actor_id in moved:
+        shell = (event.actor_id, event.shell_session)
+        if shell in moved:
             cwd, cwd_reason = _UNKNOWN_DIRECTORY, CWD_MAY_HAVE_CHANGED
         elif run.shell_cwd is None:
             cwd, cwd_reason = _UNKNOWN_DIRECTORY, CWD_UNKNOWN
@@ -198,7 +203,7 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
             changed=contents.doubted(namespaces),
         )
         if event.actor_id in carries_over and analysis.changes_directory:
-            moved.add(event.actor_id)
+            moved.add(shell)
         for path in analysis.given_runs:
             resource, _ = file_resource(path, event.actor_id, run.shared_path_prefixes)
             known_runs.append(_KnownRun(event.seq, path, resource, contents.written_at(resource)))
