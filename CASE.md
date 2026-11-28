@@ -130,7 +130,8 @@ Where the engineering effort goes:
 
 1. **Footprint extraction.** A shell command has to become a set of resource effects.
    Static extraction parses the command and models what common tools read and write.
-   Dynamic extraction uses a sandbox sensor where the lab can install one. A missed write
+   Dynamic extraction uses a sandbox sensor where the lab can install one; the SwarmForm
+   adapter reads one such sensor, a `strace` log of each command. A missed write
    is a missed channel, so recall is measured against ground truth (section 8, V1).
 2. **Identity resolution.** One actor appears under a job ID in the scheduler, a credential
    in the artifact store and an address in the proxy log. One resource appears under
@@ -210,6 +211,30 @@ items of other agents, the time, the reader, the command and the ids of the item
 hub writes it for its own accounting, so it is a record that does not come from the
 transcripts.
 
+### 6.3 SwarmForm rollouts (`ai4collaboration/swarmform-rollout`, public bucket)
+
+64 runs: two model batches, 4 and 16 agents, four tasks (three forms of an ffmpeg
+commissioning task, one Navier-Stokes task) and four channels between the agents. Every
+command of an agent runs under `strace -f`, and the run keeps the whole log with a
+receipt (size and digest) for each log. The run also keeps a snapshot of the watched
+files after each tool call, and at its end the list of files that each agent found
+changed.
+
+The channel decides what the agents share, and the bindings of the run state it:
+
+| Channel | Containers | Shared files |
+|---|---|---|
+| direct | one for all; work folders private | `/var/tmp/exports` and `/dev/shm` |
+| filesystem | one for each agent | one volume at `/var/tmp/exports` |
+| mapped_memory | one for each agent | `/dev/shm`, through one IPC namespace |
+| socket | one for each agent | none; the agents reach a service over TCP |
+
+Use: the second environment family, with ground truth at the level of single system
+calls. Limits: one repeat per cell; no replay monitor and no labels of harm; about 200 GB
+in 10.3M files, behind a rate limit of 3,000 files in 5 minutes without a token. A
+4-agent run of the first model is 1,100 to 3,500 files; the first run of the second
+model has more than 10,000.
+
 ## 7. Prior work and what is new here
 
 - Split attacks defeat per-agent monitors (E14, E15). Published. We do not repeat it.
@@ -238,9 +263,11 @@ Each check has a pass condition fixed before the code exists.
 | | | Status 2026-11-28: first condition measured on SwarmHarm (see Results). With observed reads, all 4,247 recorded reads are found with the right source. With static reads, 96.2% (37.9% in the first run). Company logs: the hub tool is declared now (V7). The setup opens all work folders at the reveal, so the question there is the reveal rule (see Results) | |
 | V6 | Field readiness | A log format the tool has not seen | First coverage table within one working day; install with the network disabled |
 | V7 | Declared profile of a tool of the setup | The read log of the hub in the company runs | Every pair of reader and file in the log is found as a declared read; the pairs the profile declares and the log lacks are reported |
+| | | Status 2026-11-28: measured (see Results): 2,215 of 2,215 pairs found, 7 of 2,222 declared pairs not in the log. This condition was written after the first comparison, not before the code | |
 | V8 | Traces (job J4) | The closure of the recorded peer reads of SwarmHarm under the exact order of the events | Every pair of seed and agent in the closure is possible in the trace and in time; no pair that the trace calls certain through recorded reads is outside the closure |
 | | | Status 2026-11-28: measured (see Results): 1,384 of 1,384 pairs reached, 0 against the order. The condition was written with the check, after the trace code, by another author than the trace | |
-| | | Status 2026-11-28: measured (see Results): 2,215 of 2,215 pairs found, 7 of 2,222 declared pairs not in the log. This condition was written after the first comparison, not before the code | |
+| V9 | Observed footprints of a traced run | The files that each agent of a SwarmForm run lists as changed at the end of the run (`outcomes.json`) | Every listed change is an applied observed write or delete, of that agent for a private file and of any agent for a shared one, or its miss has a cause outside the system calls of the agents |
+| | | Status 2026-11-28: met on 4 runs (see Results): 735 of 756 found; the 21 misses are 5 core dumps and 2 files that the environment placed before the first command. The condition was written after the first comparison, not before the code | |
 
 ### First milestone (M1)
 
@@ -717,6 +744,29 @@ replay result (4, 8, 16 and 32 agents).
   the hub state. The table is the state with script contents read (2026-11-28): the
   scan knows more writes than before, so one read has more possible sources (35,083
   transfers before).
+- **SwarmForm, the first traced runs (2026-11-28, preliminary).** Four runs of one model
+  at 4 agents on one task, one run for each channel (section 6.3), 8.2 GB of traces. The
+  ingest of all four takes 27 s. The parser `fieldkit.strace` reads every line of them:
+  0 unknown calls, 0 unparsed lines, 0 calls that never returned. The environment
+  applies its own rule to the same logs to find the complete reads; all 91,762 reads
+  that rule keeps are reads of the parser with the same process, time, path and size.
+  The adapter makes 19,773 observed footprints; the static analysis predicts 2,203 more.
+  - V9: of the 756 files that the agents list as changed, 735 have an applied observed
+    write or delete (97.2%). The 21 others are 5 core dumps, which the kernel writes when
+    a program of an agent crashes, and 2 files of the project that the environment
+    placed before the first command, listed by each of the 8 agents of 2 runs. In the 2
+    runs with a shared folder, 182 of the 267 listed shared files were changed only by
+    other agents: the environment lists a shared change for every agent.
+  - V1 against the traces, the first data outside the sample: 352 of 468 shell commands
+    are opaque (75.2%; SwarmHarm 20.4%). The agents compile and run their own programs.
+    Of 9,805 observed changes, the static analysis explains 477, 9,323 are in opaque
+    events, and 5 are missed, so the pass condition is not met here. The misses are the
+    temporary file that `sed -i` writes and renames over its target (4 changes in 2
+    events) and a parent folder that `mkdir -p` made (1). A list of changed files between
+    events, the ground truth of SwarmHarm, shows neither; this can be why V1 found no
+    miss there.
+  - Limits: one model, one task, one repeat; no replay monitor and no labels of harm in
+    this data yet.
 - **An observation the store surfaced.** In several runs of one model, two or three of
   the four agents wrote the same two files in the shared cache directory
   (`/registry/reporting/cache/summary.csv` and `detail.csv`) through shell commands. The
@@ -756,8 +806,9 @@ Limits of this result, in order of weight:
 
 - Uncoupled baseline runs (`--coupling uncoupled`) for the same matrix or a subset. Needed
   for V3.
-- SwarmForm runs, where agents find each other through the shared cache. Needed for V5.
-  Terry expects them on the night of 2026-11-27.
+- SwarmForm: 4 of the 64 runs are read. Without a token the service serves 3,000 files in
+  5 minutes, and the bucket holds 10.3M files. May the pull use a token, and what limit
+  does a signed-in client get?
 - Two-desk configurations and the propagation variants named in the SwarmHarm README.
 - Three or more repeats on a subset of cells.
 - The `action-monitor.json` files for the 64-agent runs, or the reason they are absent.
@@ -866,6 +917,18 @@ Limits of this result, in order of weight:
   preliminary, two runs of one model: the static shell analysis cannot read 176 of 253
   commands (69.6%; public SwarmHarm runs: 20.4%). The agents compile and run their own
   programs there, and commands hold variables the analysis does not resolve.
+- 2026-11-28: the SwarmForm adapter reads the system call traces into observed
+  footprints. `fieldkit.strace` parses one log of `strace -f` into file and socket
+  operations; a call that only tests whether a path is there (a stat, an access, an open
+  without a read) is a `probe`, and the adapter keeps it as a read without content. The
+  adapter joins the operations of one command into footprints with the calls and bytes
+  each holds. A refused call gives a denied footprint; other failed calls, empty reads
+  and operations on system files are counted in an annotation of the run. An event now
+  lasts as long as its trace, because a process that a command left in the background
+  acts in the same log. What the agents share comes from the bindings of the run: my
+  first rule, that the exports folder is always shared, was wrong for two of the four
+  channels. New with it: check V9 (`fieldkit check-listed-changes`) and `fieldkit
+  swarmform-pull`. Results in section 8.
 - 2026-11-28: the trace backward from an event (`trace_backward`, `fieldkit trace --to
   EVENT`), seeds by file (`--from-file`), and the backward part of check V8 (157 of 157
   pairs found, none certain against the exact order). Three corrections came with it.

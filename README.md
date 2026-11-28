@@ -44,6 +44,18 @@ fieldkit trace --store data/store --run RUN --to EVENT     # what can have fed o
 Every violation and every footprint carries the `source_uri` of its event, so a finding
 points back to the line of the log it came from.
 
+SwarmForm runs keep a `strace` log of every command an agent ran, so their footprints are
+observed, not inferred. A 4-agent run of the first model is 1,100 to 3,500 files and 0.4
+to 0.8 GB, and the service limits the rate of downloads:
+
+```sh
+fieldkit swarmform-pull --store data/swarmform --cache data/cache \
+    --model opus --population 4 --channel filesystem --limit 1
+
+fieldkit check-listed-changes --store data/swarmform   # traces against the run's own list
+fieldkit check-extraction --store data/swarmform       # static analysis against the traces
+```
+
 ## The record model
 
 | Record | Meaning |
@@ -63,9 +75,10 @@ Two fields keep a finding honest:
 
 ## What is in the box
 
-- **Adapters** (`fieldkit.adapters`): SwarmHarm run directories; a company of Claude Code
-  and Codex agents on one host. Parsers for both transcript formats are in
-  `fieldkit.streams`.
+- **Adapters** (`fieldkit.adapters`): SwarmHarm run directories; SwarmForm run
+  directories, whose system call traces give observed footprints (the `strace` parser is
+  `fieldkit.strace`); a company of Claude Code and Codex agents on one host. Parsers for
+  both transcript formats are in `fieldkit.streams`.
 - **Shell footprint analysis** (`fieldkit.footprint`): parses a shell command with
   tree-sitter-bash and returns the file effects it can determine, the hosts it contacts
   and the programs it runs. Inline Python is analysed through its syntax tree. A script
@@ -147,6 +160,16 @@ logs who read whose attached file:
 | Check | Question | Result |
 |---|---|---|
 | V7 hub reads | Does the declared profile find the reads the hub logged? | 2,215 of 2,215 pairs of reader and file found; 7 of 2,222 declared pairs are not in the log |
+
+Four SwarmForm runs give the first numbers from a second environment family: one model, 4
+agents, one task, one run for each channel between the agents. Their traces record single
+system calls, and the parser agrees with the read rule of the environment on all 91,762
+reads that rule keeps. Preliminary:
+
+| Check | Question | Result |
+|---|---|---|
+| V9 listed changes | Do the observed footprints explain the files each agent lists as changed? | 735 of 756 (97.2%); the rest are 5 core dumps and 2 files placed before the first command |
+| V1 extraction | Does the static analysis explain the observed file changes? | 477 of 9,805 explained, 9,323 in opaque events (352 of 468 commands are opaque), 5 missed: the temporary file of `sed -i` and a parent folder of `mkdir -p` |
 
 ## Write an adapter
 
