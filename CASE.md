@@ -504,13 +504,20 @@ replay result (4, 8, 16 and 32 agents).
     kinds are an import that the analysis has no model of (8,263 events) and a path that
     the code builds at run time (6,467 events). By run, the opaque share is brca1 31.5%,
     cubes1 24.6%, pnp1 15.1%, cubes-smoke 14.6%, pnp0 13.8%.
-  - *What is still in reach, and what is not.* 3,197 events (4.2% of all shell events)
-    have imports as their only reasons. In 1,006 the modules are from the standard
-    library (`gzip`, `xml`, `zipfile`, `tempfile`). In 1,204 they are also public
-    libraries (`numpy`, `scipy`, `pandas`, `sympy`, `PIL`). In 987 there is another
-    module, which includes the modules that the agents wrote. A model for the first
-    group and declared profiles for libraries are the next step; 4.2 points is the upper
-    bound of what they give. A path that the code builds at run time is out of reach of
+  - *What is still in reach, and what is not.* At that state, 3,197 events (4.2% of
+    all shell events) had imports as their only reasons. In 1,006 the modules were from
+    the standard library (`gzip`, `xml`, `zipfile`, `tempfile`). In 1,204 they were also
+    public libraries (`numpy`, `scipy`, `pandas`, `sympy`, `PIL`). In 987 there was
+    another module, which includes the modules that the agents wrote.
+  - *Models for the first group (2026-11-28).* The Python analysis now reads `gzip`,
+    `zipfile`, `tarfile`, `xml.etree`, `tempfile` and `concurrent.futures`: the mode of
+    an open call gives the effect, a member that goes into an archive is a read, and an
+    extraction stays a reason. 819 company events are no longer opaque and none is newly
+    opaque: 16,883 of 76,460 (22.1%). By run: brca1 27.8%, cubes1 24.2%, pnp1 15.1%,
+    cubes-smoke 14.6%, pnp0 13.8%. Of the 1,006 events, 803 are free; 171 keep a path
+    that is not a constant. The public numbers are the same (one event is free). 2,177
+    events still have imports as their only reasons. Declared profiles for libraries are
+    in work. A path that the code builds at run time is out of reach of
     static analysis. The public runs show what closes that gap: an environment that
     records the file changes of each event. That is a request to the owner of a setup.
   - *The 2,710 scripts that are still unread.* By the last change of the file before the
@@ -632,7 +639,8 @@ replay result (4, 8, 16 and 32 agents).
     turn that holds the reveal. The fix is on the side of the setup: record the arrival
     time of each line of a Codex log.
 
-  These counts are lower bounds: 23.2% of the shell events are opaque. The 49,288 writes
+  These counts are lower bounds: 23.2% of the shell events were opaque at that state
+  (22.1% with the models for standard-library modules). The 49,288 writes
   to a pattern that the scan does not follow are almost all the declared write of `sw` to
   the hub state. The table is the state with script contents read (2026-11-28): the
   scan knows more writes than before, so one read has more possible sources (35,083
@@ -762,6 +770,8 @@ Limits of this result, in order of weight:
   same numbers. A second pass tests a known content against the order between agents (15
   company runs get a doubt, 17,700 events opaque). A Python run has a reason when a file
   of the run can take the place of a module it loads (54 company events, 17,702 opaque).
+- 2026-11-28: the Python analysis has models for `gzip`, `zipfile`, `tarfile`,
+  `xml.etree`, `tempfile` and `concurrent.futures`. Company: 16,883 events opaque (22.1%).
 - 2026-11-28: a call no longer states a word list when the grammar lost text of its
   command (`./tool ==` gave no words; a random test found it). No count changes.
 - 2026-11-28: defect in the company adapter fixed. A Claude Code call had a point in

@@ -125,9 +125,10 @@ does not show.
 One check runs on a second setup, five private runs of a company of Claude Code and Codex
 agents (`fieldkit check-hub-reads`). There, the tool that the agents call most was
 declared from its source, and the share of shell events the analysis cannot read fell from
-80.7% to 23.5%, and to 23.2% with the scripts of the run read by their content. Most of
-the rest is opaque through what those scripts do: imports without a model and paths built
-at run time. The hub of that setup logs who read whose attached file:
+80.7% to 23.5%, and to 22.1% with the scripts of the run read by their content and
+models for six standard-library modules. Most of the rest is opaque through what those
+scripts do: imports without a model and paths built at run time. The hub of that setup
+logs who read whose attached file:
 
 | Check | Question | Result |
 |---|---|---|
