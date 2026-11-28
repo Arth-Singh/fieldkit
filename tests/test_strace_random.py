@@ -140,8 +140,19 @@ class World:
             return
         pid = pick(sorted(self.directories), who)
         if what == "exit":
-            if pid in self.waiting and a % 3:
+            if pid not in self.waiting and a % 4 == 0:
+                # The process dies inside a call that nothing cut.
+                kind = pick(("data", "open", "name", "two", "map", "copy", "noise"), c)
+                dying: Made = getattr(self, kind)(pid, a, b, c)
+                head, printed = self.head(dying, max(cut, 0))
+                line = self.emit(pid, f"{head}) = ?")
+                self.never(pid, line, line, dying, printed)
+            elif pid in self.waiting and a % 3:
                 self.resume(pid)
+            elif pid in self.waiting and b % 2:
+                # strace says in a line of its own that the process died inside the call.
+                name = self.waiting[pid][1].name
+                self.abandon(pid, self.emit(pid, f"<... {name} resumed> <unfinished ...>) = ?"))
             line = self.emit(pid, pick(("+++ exited with 0 +++", "+++ killed by SIGKILL +++"), b))
             self.stats.exits += 1
             if pid in self.waiting:
@@ -161,16 +172,19 @@ class World:
             line = self.emit(pid, f"{made.name}({', '.join(made.arguments)}) = {made.result}")
             self.finish(pid, line, line, made)
             return
-        printed = min(cut, len(made.arguments))
-        if what == "clone":
-            printed = min(2, len(made.arguments))
-        comma = ", " if 0 < printed < len(made.arguments) else ""
-        head = f"{made.name}({', '.join(made.arguments[:printed])}{comma} <unfinished ...>"
+        head, printed = self.head(made, 2 if what == "clone" else cut)
         self.waiting[pid] = (self.emit(pid, head), made, printed)
         if made.child_first is not None:
             self.born(pid, made.child_first, shares=THREAD_FLAGS in head)
             self.emit(made.child_first, f"close({on(3, PIPE)}) = 0")
             self.stats.calls["close"] += 1
+
+    def head(self, made: Made, cut: int) -> tuple[str, int]:
+        """The call as strace prints it when it is cut after `cut` arguments."""
+        printed = min(cut, len(made.arguments))
+        comma = ", " if 0 < printed < len(made.arguments) else ""
+        text = f"{made.name}({', '.join(made.arguments[:printed])}{comma} <unfinished ...>"
+        return text, printed
 
     def is_cloning(self) -> bool:
         return any(made.name in ("clone", "vfork") for _, made, _ in self.waiting.values())
@@ -188,7 +202,11 @@ class World:
 
     def abandon(self, pid: int, end: int) -> None:
         start, made, printed = self.waiting.pop(pid)
-        self.stats.never_resumed[made.name] += 1
+        self.never(pid, start, end, made, printed)
+
+    def never(self, pid: int, start: int, end: int, made: Made, printed: int) -> None:
+        """The call never returned. `printed` of its arguments are in the log."""
+        self.stats.never_returned[made.name] += 1
         if made.has_rule and printed >= made.needs:
             self.record(pid, start, end, made, made.done(False), finished=False)
 

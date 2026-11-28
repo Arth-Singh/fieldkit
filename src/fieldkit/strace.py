@@ -114,8 +114,9 @@ class Stats:
     this module has no rule for: they gave no operation. `unparsed` counts the lines that
     do not have the form their rule expects, by call name, and under `(no call)` the lines
     that are no call at all; `unparsed_lines` holds the first line numbers.
-    `never_resumed` are the calls that did not return before their process or the log
-    ended. `unmatched_resumed` are ends of calls without a start. `unresolved_paths` are
+    `never_returned` are the calls that did not return before their process or the log
+    ended; `exit` and `exit_group` never return and are not among them.
+    `unmatched_resumed` are ends of calls without a start. `unresolved_paths` are
     relative paths of a process whose working directory is not known, by call name.
     `other_descriptors` counts the data calls on a descriptor that is no file and no
     socket, by what it is. `mappings_without_access` are mappings of a file with neither
@@ -129,7 +130,7 @@ class Stats:
     unknown_calls: Counter[str] = field(default_factory=Counter)
     unparsed: Counter[str] = field(default_factory=Counter)
     unparsed_lines: list[int] = field(default_factory=list)
-    never_resumed: Counter[str] = field(default_factory=Counter)
+    never_returned: Counter[str] = field(default_factory=Counter)
     unmatched_resumed: Counter[str] = field(default_factory=Counter)
     unresolved_paths: Counter[str] = field(default_factory=Counter)
     other_descriptors: Counter[str] = field(default_factory=Counter)
@@ -143,8 +144,9 @@ def operations(
 
     An operation comes out when the line that ends its call is read. A call that another
     process cut comes out at its `resumed` line, so the operations are in the order of
-    their `end_us`, not of their `line`. A call that never returned comes out at the line
-    that ends its process, or at the end of the log, with `finished` False.
+    their `end_us`, not of their `line`. A call that never returned has `finished` False.
+    It comes out at the line where strace says so (the result `?`), or else at the line
+    that ends its process, or at the end of the log.
 
     `cwd` is the working directory of the first process. `stats`, when given, is filled
     while the iterator runs.
@@ -190,6 +192,9 @@ _ESCAPE = b"\\"
 _FILE, _SOCKET_PLACE, _OTHER = 0, 1, 2
 
 _CLONES = frozenset((b"clone", b"clone3", b"fork", b"vfork"))
+# These calls end their process. They never return, and that says nothing.
+_ENDS_THE_PROCESS = frozenset((b"exit", b"exit_group"))
+_NO_RESULT = b") = ?"
 # Calls of the traced classes that touch no content of a file and no socket address.
 _SILENT = frozenset(
     b"""
@@ -473,7 +478,7 @@ class _Parser:
             self.cloning.pop(pid, None)
             rule = self.rules.get(name)
             if rule is None or waiting.head is None:
-                return self._returned(name)
+                return self._returned(name, line)
             call = _Call(
                 waiting.line, pid, process, waiting.start_us, at, name.decode(), waiting.directory
             )
@@ -485,7 +490,7 @@ class _Parser:
         rule = self.rules.get(name)
         if line.endswith(_UNFINISHED):
             if process.waiting is not None:
-                stats.never_resumed[process.waiting.name.decode()] += 1
+                self._never_returned(process.waiting.name)
             kept = None
             if rule is not None:
                 kept = _without_content(line, start, len(line) - len(_UNFINISHED))
@@ -494,7 +499,7 @@ class _Parser:
                 self.cloning[pid] = b"CLONE_FS" in line
             return ()
         if rule is None:
-            return self._returned(name)
+            return self._returned(name, line)
         call = _Call(number, pid, process, at, at, name.decode(), process.directory.path, True)
         return self._run(rule, call, line, start)
 
@@ -508,34 +513,51 @@ class _Parser:
         for _, pid in sorted(waiting):
             yield from self._ended(pid, self.last_us)
 
-    def _returned(self, name: bytes) -> Sequence[Operation]:
-        """A call that gives nothing returned."""
+    def _returned(self, name: bytes, line: bytes) -> Sequence[Operation]:
+        """A call that gives nothing has its last line."""
+        if line.endswith(_NO_RESULT) and name not in _ENDS_THE_PROCESS:
+            self._never_returned(name)
+            return ()
         title = name.decode()
         self.stats.calls[title] += 1
         if name not in self.rules:
             self.stats.unknown_calls[title] += 1
         return ()
 
+    def _never_returned(self, name: bytes) -> None:
+        if name not in _ENDS_THE_PROCESS:
+            self.stats.never_returned[name.decode()] += 1
+
     def _run(self, rule: _Rule, call: _Call, text: bytes, offset: int) -> Sequence[Operation]:
-        """Apply the rule of a call that returned. The call starts at text[offset]."""
-        self.stats.calls[call.name] += 1
+        """Apply the rule of a call that has its last line. The call starts at text[offset].
+
+        The result `?` without an error says that the process died inside the call. strace
+        then prints the call as cut, `name(arguments <unfinished ...>) = ?`, in one line or
+        in two.
+        """
         cut = text.rfind(b") = ", offset)
         result = _RESULT.fullmatch(text, cut + 4) if cut >= 0 else None
         if result is None:
             return self._unparsed(call.line, call.name)
         call.text = text
         call.begin = offset + len(call.name) + 1
-        call.end = cut
+        call.end = cut - len(_UNFINISHED) if text.endswith(_UNFINISHED, 0, cut) else cut
         call.opened = result[2]
         if result[3] is not None:
             call.error = result[3].decode()
         elif result[1] != b"?":
             call.value = int(result[1], 0)
-        call.finished = True
+        call.finished = call.error is not None or call.value is not None
+        if call.finished:
+            self.stats.calls[call.name] += 1
+        else:
+            self.stats.never_returned[call.name] += 1
         try:
             return rule(call)
         except _Malformed:
-            return self._unparsed(call.line, call.name)
+            # In a call that never returned, the cut came before the arguments that the
+            # rule needs.
+            return self._unparsed(call.line, call.name) if call.finished else ()
 
     def _ended(self, pid: int, at: int) -> Sequence[Operation]:
         """The process ended, or the log did. Its call in flight never returned."""
@@ -549,7 +571,7 @@ class _Parser:
             return ()
         waiting = process.waiting
         title = waiting.name.decode()
-        self.stats.never_resumed[title] += 1
+        self._never_returned(waiting.name)
         rule = self.rules.get(waiting.name)
         if rule is None or waiting.head is None:
             return ()

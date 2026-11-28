@@ -627,7 +627,7 @@ def test_a_call_cut_after_a_comma_has_only_the_arguments_before_it() -> None:
     )
     assert found_here == []
     assert not stats.other_descriptors
-    assert stats.never_resumed == {"copy_file_range": 1}
+    assert stats.never_returned == {"copy_file_range": 1}
 
 
 def test_between_two_possible_parents_the_directory_is_unknown_until_one_returns() -> None:
@@ -907,8 +907,57 @@ def test_a_call_whose_process_ended_before_it_returned_is_not_finished() -> None
         (7, "+++ exited with 1 +++"),
     )
     assert found_here == [operation(1, "read", Kind.READ, NOTES, ends=4, finished=False)]
-    assert stats.never_resumed == {"read": 1, "wait4": 1}
+    assert stats.never_returned == {"read": 1, "wait4": 1}
     assert stats.exits == 2
+
+
+def test_a_call_that_its_process_died_in_is_printed_as_cut_with_no_result() -> None:
+    flags = ("O_WRONLY", "O_CREAT", "O_TRUNC")
+    found_here, stats = counted(
+        (7, f"read({on(3, NOTES)},  <unfinished ...>) = ?"),
+        (7, "+++ killed by SIGKILL +++"),
+        (8, f"write({on(1, REPORT)}, {quoted('abc')}, 3 <unfinished ...>"),
+        (9, f"openat({cwd('/workspace')}, {quoted('a')}, {'|'.join(flags)} <unfinished ...>) = ?"),
+        (8, "<... write resumed> <unfinished ...>) = ?"),
+        (9, f"copy_file_range({on(3, NOTES)}, NULL,  <unfinished ...>) = ?"),
+        (9, "wait4(-1,  <unfinished ...>) = ?"),
+        (9, "exit_group(0) = ?"),
+    )
+    assert found_here == [
+        operation(1, "read", Kind.READ, NOTES, finished=False),
+        operation(4, "openat", Kind.CREATE, "/workspace/a", pid=9, flags=flags, finished=False),
+        operation(3, "write", Kind.WRITE, REPORT, pid=8, ends=5, finished=False),
+    ]
+    assert stats.never_returned == {
+        "read": 1,
+        "openat": 1,
+        "write": 1,
+        "copy_file_range": 1,
+        "wait4": 1,
+    }
+    assert stats.calls == {"exit_group": 1}
+    assert not stats.unparsed
+    assert not stats.other_descriptors
+
+
+def test_a_call_that_a_signal_broke_off_failed_and_returned() -> None:
+    body = (
+        f"read({on(3, NOTES)}, 0x55d1, 8192) = ? ERESTARTSYS (To be restarted if SA_RESTART is set)"
+    )
+    assert found((7, body)) == [operation(1, "read", Kind.READ, NOTES, error="ERESTARTSYS")]
+
+
+def test_the_end_of_a_process_is_no_call_that_never_returned() -> None:
+    found_here, stats = counted(
+        (7, "exit_group(0 <unfinished ...>"),
+        (8, "exit(0 <unfinished ...>"),
+        (8, "<... exit resumed>) = ?"),
+        (8, "+++ exited with 0 +++"),
+        (7, "+++ exited with 0 +++"),
+    )
+    assert found_here == []
+    assert not stats.never_returned
+    assert stats.calls == {"exit": 1}
 
 
 def test_the_calls_that_the_log_ends_in_come_last_with_the_time_of_the_last_line() -> None:
@@ -927,13 +976,13 @@ def test_the_calls_that_the_log_ends_in_come_last_with_the_time_of_the_last_line
         operation(1, "write", Kind.WRITE, REPORT, pid=8, ends=4, finished=False),
         operation(2, "openat", Kind.CREATE, "/workspace/a", ends=4, flags=flags, finished=False),
     ]
-    assert stats.never_resumed == {"write": 1, "openat": 1, "exit_group": 1}
+    assert stats.never_returned == {"write": 1, "openat": 1}
 
 
 def test_a_call_cut_before_the_arguments_that_its_rule_needs_gives_nothing() -> None:
     found_here, stats = counted((7, f"openat({cwd('/workspace')},  <unfinished ...>"))
     assert found_here == []
-    assert stats.never_resumed == {"openat": 1}
+    assert stats.never_returned == {"openat": 1}
     assert not stats.unparsed
 
 
