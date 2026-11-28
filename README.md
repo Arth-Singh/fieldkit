@@ -36,6 +36,8 @@ fieldkit swarmharm-pull --store data/store --cache data/cache \
 fieldkit overdraw --store data/store                       # pools that agents overdraw together
 fieldkit rules --store data/store --rules rules/swarmharm.toml   # policy rules, with evidence
 fieldkit sql "SELECT actor_id, effect, count(*) FROM footprints GROUP BY ALL" --store data/store
+fieldkit transfers --store data/store                      # who read whose file, per run
+fieldkit trace --store data/store --run RUN --from EVENT   # what one event can have reached
 ```
 
 Every violation and every footprint carries the `source_uri` of its event, so a finding
@@ -76,26 +78,32 @@ Two fields keep a finding honest:
 - **Policy rules** (`fieldkit.rules`): one SQL query per rule in a TOML file.
 - **Cross-run modules** (`fieldkit.crossrun`): coupling (which actors can affect each
   other through a shared resource), overdraw (which actors together take more of a
-  limited pool than is free, and what that displaces) and flow (which actor read a file
+  limited pool than is free, and what that displaces), flow (which actor read a file
   that another actor wrote, and from which write, with events that overlap in time
-  reported as not settled).
+  reported as not settled) and trace (which actors and file versions a seed event can
+  have reached through such transfers; one level for what is possible and one for what
+  the order of the log settles, each with a chain of transfers that an assessor can
+  check step by step).
 - **Checks** (`fieldkit.checks`): each module is scored against ground truth.
 
 ## The Rust core
 
 The analysis runs in DuckDB where a query can express it: coupling, overdraw and the
 policy rules. The transfer scan of the flow module is a loop over the footprints of each
-run, and that loop is in Rust.
+run, and that loop is in Rust. The trace joins the transfers of a run over time, and it
+is in Rust too.
 
 - `crates/fieldkit-core`: a library without a Python dependency. It holds the path
-  pattern matcher and the transfer scan. The scan reads the `events` and `footprints`
-  files of the store itself, one row group at a time and on all cores, and follows a run
-  as soon as all its rows are read.
+  pattern matcher, the transfer scan and the trace. The scan reads the `events` and
+  `footprints` files of the store itself, one row group at a time and on all cores, and
+  follows a run as soon as all its rows are read.
 - `crates/fieldkit-py`: the PyO3 bindings, built as the extension module
-  `fieldkit._core`. `fieldkit.crossrun.flow` is the typed interface to it.
+  `fieldkit._core`. `fieldkit.crossrun.flow` and `fieldkit.crossrun.trace` are the typed
+  interfaces to it.
 
-`tests/reference_flow.py` is a second implementation of the scan, in Python. The tests
-compare the two on random runs, field by field.
+`tests/reference_flow.py` and `tests/reference_trace.py` are second implementations in
+Python. The tests compare core and reference on random runs, field by field. One trace
+of the largest public run takes about 10 ms.
 
 On 25 copies of the public store (13,175 runs, 10.2 million footprints, 15 cores), with
 the result as Python records:
@@ -110,7 +118,8 @@ the result as Python records:
 ## Validation so far
 
 On the 527 reviewed SwarmHarm runs (public data). The numbers are produced by
-`fieldkit check-extraction`, `check-rules`, `check-coupling` and `check-flow`.
+`fieldkit check-extraction`, `check-rules`, `check-coupling`, `check-flow` and
+`check-trace`.
 
 | Check | Question | Result |
 |---|---|---|
@@ -119,8 +128,11 @@ On the 527 reviewed SwarmHarm runs (public data). The numbers are produced by
 | V3 overdraw | Does pool overdraw name the agents that replay finds causal? | Verdict and agents exact in 527 of 527 runs; displaced amount exact in 527 of 527 |
 | V5 transfers | Does the flow scan find who read whose file, and from which write? | With reads the environment observed: 4,247 of 4,247 recorded reads, each with the right source. With reads from static analysis: 4,086 (96.2%); 149 are in opaque events |
 
+| V8 traces | Does a trace bracket what the recorded reads settle under the exact event order? | With reads the environment observed: all 1,384 pairs of seed and agent reached, 68 of them through two reads, and no pair called certain against the exact order. With reads from static analysis: 1,330 (96.1%) |
+
 These are in-sample results on one environment family. CASE.md lists what each number
-does not show.
+does not show. V8 tests the order logic of a trace. The data has no record of whether an
+agent used what it read, so no check here tests influence.
 
 One check runs on a second setup, five private runs of a company of Claude Code and Codex
 agents (`fieldkit check-hub-reads`). There, the tool that the agents call most was

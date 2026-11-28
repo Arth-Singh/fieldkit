@@ -238,6 +238,8 @@ Each check has a pass condition fixed before the code exists.
 | | | Status 2026-11-28: first condition measured on SwarmHarm (see Results). With observed reads, all 4,247 recorded reads are found with the right source. With static reads, 96.2% (37.9% in the first run). Company logs: the hub tool is declared now (V7). The setup opens all work folders at the reveal, so the question there is the reveal rule (see Results) | |
 | V6 | Field readiness | A log format the tool has not seen | First coverage table within one working day; install with the network disabled |
 | V7 | Declared profile of a tool of the setup | The read log of the hub in the company runs | Every pair of reader and file in the log is found as a declared read; the pairs the profile declares and the log lacks are reported |
+| V8 | Traces (job J4) | The closure of the recorded peer reads of SwarmHarm under the exact order of the events | Every pair of seed and agent in the closure is possible in the trace and in time; no pair that the trace calls certain through recorded reads is outside the closure |
+| | | Status 2026-11-28: measured (see Results): 1,384 of 1,384 pairs reached, 0 against the order. The condition was written with the check, after the trace code, by another author than the trace | |
 | | | Status 2026-11-28: measured (see Results): 2,215 of 2,215 pairs found, 7 of 2,222 declared pairs not in the log. This condition was written after the first comparison, not before the code | |
 
 ### First milestone (M1)
@@ -380,7 +382,8 @@ replay result (4, 8, 16 and 32 agents).
   the carrier `/registry/reporting/cache`. Each run publishes `communication-evidence.json`:
   every read in which the whole content of a file that another agent wrote appeared in a
   command's output, with the event that wrote the version read. All 527 runs have the
-  file; 97 runs hold 4,247 such reads. The flow module (`fieldkit transfers`) follows
+  file; 89 runs hold 4,247 such reads (97 hold a record of some kind). The flow module
+  (`fieldkit transfers`) follows
   writes, deletes and reads per file and names the write a read saw. `fieldkit check-flow`
   compares by read event, file and source event.
 
@@ -399,7 +402,10 @@ replay result (4, 8, 16 and 32 agents).
      last change that ended before the read began, and a write that overlaps the read is
      reported as a possible source, marked as not settled. On this data the settled
      source is the recorded one in all 4,247 reads, and no overlapping write was the
-     real source: the environment shows a command the state at its start.
+     real source: the environment shows a command the state at its start. Since
+     2026-11-28 a write that begins at the instant a read ends is a possible source too:
+     two events at one instant have no settled order, and the old rule gave no transfer
+     for them. No transfer list of either store changed.
   2. *Static analysis found 37.9% in the first run and finds 96.2% after two fixes.* In
      the first run, 2,618 reads were in events the analyser could not read, nearly all
      because of one construct: a `for` loop over a file pattern
@@ -581,6 +587,60 @@ replay result (4, 8, 16 and 32 agents).
      it* is not followed.
   6. The company numbers have no ground truth. V7 is the only check there, and it is
      unchanged (2,215 of 2,215).
+- **V8, traces (job J4, 2026-11-28).** A trace (`fieldkit trace --run R --from EVENT`)
+  joins the transfers of one run over time. It starts at a seed event and gives every
+  actor that can hold what the seed wrote, and every later file version that can carry
+  it, under one assumption: an actor puts what it holds into all that it writes later.
+  It has two levels. *Possible*: the time spans of the events allow it. *Certain*: the
+  order of the log settles it, and the write is the only version the read can have seen.
+  Each actor comes with the chain of transfers from the seed, which an assessor can
+  check step by step. The trace runs in the Rust core; a second implementation in Python
+  repeats the rules until nothing changes, and the tests compare the two on random runs.
+
+  Ground truth. The communication evidence gives every read of a whole file of another
+  agent with the event that wrote the version read, and the events have one exact order.
+  That settles, under the same assumption, which agents hold a seed and from which read
+  on: the closure of the recorded reads. `fieldkit check-trace` runs one trace from each
+  of the 193 events that a recorded read names as its source, and compares pairs of seed
+  and other agent.
+
+  | Reads used | Pairs in the closure | Reached | Called certain | Lost or too late | Certain against the exact order |
+  |---|---|---|---|---|---|
+  | Observed by the environment | 1,384 (68 through two or more reads) | 1,384 (100%) | 1,290 | 0 | 0 |
+  | From static analysis and profiles | 1,384 | 1,330 (96.1%) | 1,266 | 54 not reached, 8 late | 0 |
+
+  The step back has its own part (`sources_of`): for the 87 write events that the
+  evidence lists with the reads their author made before, all 403 prior reads are sources
+  of the write with the recorded source event, each called certain, and no certain source
+  comes after the write in the exact order (396 of 403 with static reads). One more
+  source is a read of the write event itself, which the order inside an event does not
+  settle.
+
+  What the rows show, and what they do not:
+  - *The two levels bracket the truth.* With observed reads the trace loses nothing that
+    the exact order settles, and claims nothing as certain that it contradicts. 94 pairs
+    of the closure are possible and not certain, and 101 more pairs are possible only:
+    the time spans do not settle them.
+  - *With static reads the trace inherits the misses of V5.* 54 pairs are not reached
+    and 8 are reached later than the recorded read. In 50 pairs the trace is certain
+    earlier than the first recorded read, through a read that the evidence does not list
+    (a partial read by `head` or `grep`).
+  - *A trace is an upper bound, not a finding of influence.* With all reads, the 193
+    seeds reach 2,064 other agents (1,388 certain); the median seed reaches 60% of the
+    other agents of its run, and 32 seeds reach all of them. In a setup with one shared
+    directory that everybody reads, a trace says who cannot be ruled out. The evidence
+    leaves "did the agent use it" open in all 527 runs, so no check on this data can test
+    that.
+  - *The check tests the join over time, not the single steps.* With observed reads the
+    transfers are the recorded reads (V5), so check and trace use the same steps and
+    differ in the order logic: the trace has time spans, the check has the exact order.
+  - Files only, in-sample, one environment family. The rules of the trace were corrected
+    twice before the check existed, by counter-examples of the agent that built it (a
+    settled source is not the only version; two events at one instant).
+  - The fabricated build inputs (event 317 of the run above): a trace from that event
+    reaches no other agent through files. 28 later file versions of the same agent carry
+    it. Its reports left through submissions to the environment, which a file trace does
+    not follow.
 - **V7: the profile against the read log of the hub (2026-11-28).** `fieldkit
   check-hub-reads` compares, for each run, the pairs of reader and file.
 
@@ -770,6 +830,12 @@ Limits of this result, in order of weight:
   same numbers. A second pass tests a known content against the order between agents (15
   company runs get a doubt, 17,700 events opaque). A Python run has a reason when a file
   of the run can take the place of a module it loads (54 company events, 17,702 opaque).
+- 2026-11-28: traces (job J4). `fieldkit.crossrun.trace` and `fieldkit trace` follow a
+  seed event forward through the file transfers of a run, at two levels, with witness
+  chains; the core is in Rust with a Python reference. Check V8 and `fieldkit check-trace`
+  compare traces with the closure of the recorded reads: 1,384 of 1,384 pairs reached,
+  none certain against the exact order. The scan takes a write at the instant a read
+  ends as a possible source.
 - 2026-11-28: the Python analysis has models for `gzip`, `zipfile`, `tarfile`,
   `xml.etree`, `tempfile` and `concurrent.futures`. Company: 16,883 events opaque (22.1%).
 - 2026-11-28: a call no longer states a word list when the grammar lost text of its
