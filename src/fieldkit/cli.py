@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated
 
@@ -21,7 +23,16 @@ from fieldkit.checks.trace import (
 from fieldkit.crossrun.coupling import coupling_groups
 from fieldkit.crossrun.flow import scan_transfers
 from fieldkit.crossrun.overdraw import PoolUse, pool_uses
-from fieldkit.crossrun.trace import Reach, trace_forward
+from fieldkit.crossrun.trace import (
+    BackwardTrace,
+    CarryingVersion,
+    Feed,
+    Reach,
+    Step,
+    Trace,
+    trace_backward,
+    trace_forward,
+)
 from fieldkit.enrich import NO_PROFILES, infer_shell_footprints
 from fieldkit.model import Origin
 from fieldkit.profiles import load_profiles
@@ -277,10 +288,16 @@ def transfers(
 @app.command()
 def trace(
     store: StoreOption,
-    run: Annotated[str, typer.Option("--run", help="The run of the seed events.")],
+    run: Annotated[str, typer.Option("--run", help="The run of the events.")],
     seeds: Annotated[
-        list[str], typer.Option("--from", help="Id of a seed event of the run; repeatable.")
-    ],
+        list[str] | None,
+        typer.Option(
+            "--from", help="Id of a seed event: show what it may have reached; repeatable."
+        ),
+    ] = None,
+    to: Annotated[
+        str | None, typer.Option("--to", help="Id of an event: show what may have fed it.")
+    ] = None,
     reads: Annotated[
         list[Origin] | None,
         typer.Option("--reads", help="Origin of the reads to follow; repeatable. Default: all."),
@@ -288,14 +305,33 @@ def trace(
     show: Annotated[
         int, typer.Option("--show", help="Actors to print the chains of transfers for.")
     ] = 0,
+    versions: Annotated[
+        bool, typer.Option("--versions", help="Print the file versions, one on a line.")
+    ] = False,
 ) -> None:
-    """Show which actors and files the seed events of a run may have reached."""
+    """Follow the file transfers of a run from seed events, or back from one event."""
+    if bool(seeds) == (to is not None):
+        raise typer.BadParameter("give --from or --to, and not both")
     read_origins = tuple(reads) if reads else tuple(Origin)
-    found = trace_forward(Store(store), run_id=run, seeds=seeds, read_origins=read_origins)
+    if to is not None:
+        _echo_backward(
+            trace_backward(Store(store), run_id=run, event_id=to, read_origins=read_origins),
+            show,
+            versions,
+        )
+    else:
+        _echo_forward(
+            trace_forward(Store(store), run_id=run, seeds=seeds or [], read_origins=read_origins),
+            show,
+            versions,
+        )
+
+
+def _echo_forward(found: Trace, show: int, versions: bool) -> None:
     certain_actors = sum(actor.certain is not None for actor in found.actors)
     certain_versions = sum(version.certain for version in found.versions)
     typer.echo(
-        f"{run}\tfrom {', '.join(found.seeds)}"
+        f"{found.run_id}\tfrom {', '.join(found.seeds)}"
         f"\tclock: {'time' if found.timed else 'sequence numbers'}"
     )
     typer.echo(
@@ -311,26 +347,89 @@ def trace(
         )
     for actor in found.actors[:show]:
         typer.echo(f"{actor.actor}: may hold it from event {actor.possible.event}")
-        _echo_chain(actor.possible)
+        _echo_chain(actor.possible.steps)
         if actor.certain:
             typer.echo(f"{actor.actor}: holds it from event {actor.certain.event}")
-            _echo_chain(actor.certain)
+            _echo_chain(actor.certain.steps)
+    if versions:
+        _echo_versions(found.versions)
+
+
+def _echo_backward(found: BackwardTrace, show: int, versions: bool) -> None:
+    certain_actors = sum(actor.certain is not None for actor in found.actors)
+    certain_versions = sum(version.certain for version in found.versions)
+    typer.echo(
+        f"{found.run_id}\tto {found.event_id}"
+        f"\tclock: {'time' if found.timed else 'sequence numbers'}"
+    )
+    typer.echo(
+        f"{len(found.actors)} actors may have fed the event, {certain_actors} fed its actor by"
+        f" the order of the log\t{len(found.versions)} file versions lie on a chain into it,"
+        f" {certain_versions} by the order of the log"
+    )
+    for actor in found.actors:
+        own = [version for version in found.versions if version.writer == actor.actor]
+        possible = (
+            f"its writes that began by {_moment(found, actor.possible.moment)}"
+            f" ({_steps_from(actor.possible)})"
+        )
+        certain = "-"
+        if actor.certain:
+            settled = _count(sum(version.certain for version in own), "version")
+            certain = (
+                f"its {settled} and its writes that ended before"
+                f" {_moment(found, actor.certain.moment)} ({_steps_from(actor.certain)})"
+            )
+        typer.echo(
+            f"{actor.actor}\tmay have fed it: {possible}\tby the order of the log: {certain}"
+            f"\t{_count(len(own), 'version')} on a chain"
+        )
+    for actor in found.actors[:show]:
+        typer.echo(f"{actor.actor}: may have fed it")
+        _echo_chain(actor.possible.steps)
+        if actor.certain:
+            typer.echo(f"{actor.actor}: fed its actor by the order of the log")
+            _echo_chain(actor.certain.steps)
+    if versions:
+        _echo_versions(found.versions)
 
 
 def _event_and_steps(reach: Reach) -> str:
     if not reach.steps:
         return f"event {reach.event} (seed)"
-    steps = "1 step" if len(reach.steps) == 1 else f"{len(reach.steps)} steps"
-    return f"event {reach.event} ({steps} from event {reach.seed})"
+    return f"event {reach.event} ({_count(len(reach.steps), 'step')} from event {reach.seed})"
 
 
-def _echo_chain(reach: Reach) -> None:
-    if not reach.steps:
+def _steps_from(feed: Feed) -> str:
+    return f"{_count(len(feed.steps), 'step')} from event {feed.steps[0].write_event}"
+
+
+def _count(number: int, noun: str) -> str:
+    return f"{number} {noun}" if number == 1 else f"{number} {noun}s"
+
+
+def _moment(found: BackwardTrace, moment: float) -> str:
+    """A moment on the clock of the run, as an assessor reads it in the log."""
+    if not found.timed:
+        return f"sequence number {moment:g}"
+    return datetime.fromtimestamp(moment, UTC).isoformat().replace("+00:00", "Z")
+
+
+def _echo_chain(steps: Sequence[Step]) -> None:
+    if not steps:
         typer.echo("    the event is a seed")
-    for step in reach.steps:
+    for step in steps:
         typer.echo(
             f"    {step.writer} (event {step.write_event}) -> "
             f"{step.reader} (event {step.read_event})\t{step.resource}"
+        )
+
+
+def _echo_versions(versions: Sequence[CarryingVersion]) -> None:
+    for version in versions:
+        level = "by the order of the log" if version.certain else "possible"
+        typer.echo(
+            f"version\t{version.writer} (event {version.write_event})\t{version.resource}\t{level}"
         )
 
 

@@ -4,7 +4,9 @@ import pytest
 from test_flow import POOL, START, Fp, Spans, Step, delete, make_run, read, write
 from test_flow_reference import Step as TimedStep
 from test_flow_reference import bundle_of
+from typer.testing import CliRunner
 
+from fieldkit.cli import app
 from fieldkit.crossrun.trace import (
     BackwardTrace,
     Feed,
@@ -502,3 +504,65 @@ def test_a_call_without_origins_or_with_one_string_for_the_events_is_an_error(
 def test_a_store_directory_that_does_not_exist_is_an_error(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
         trace_backward(Store(tmp_path / "missing"), run_id="r", event_id="1")
+
+
+def test_the_command_prints_the_source_actors_the_chains_and_the_versions(tmp_path: Path) -> None:
+    Store(tmp_path).write_run(make_run("r", RELAY, RELAY_SPANS))
+    arguments = ["trace", "--store", str(tmp_path), "--run", "r", "--to", "5", "--show", "1"]
+    result = CliRunner().invoke(app, [*arguments, "--versions"])
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines() == [
+        "r\tto 5\tclock: time",
+        "2 actors may have fed the event, 2 fed its actor by the order of the log"
+        "\t2 file versions lie on a chain into it, 2 by the order of the log",
+        "b\tmay have fed it: its writes that began by 2026-11-27T12:00:05Z (1 step from event 3)"
+        "\tby the order of the log: its 1 version and its writes that ended before"
+        " 2026-11-27T12:00:04Z (1 step from event 3)\t1 version on a chain",
+        "a\tmay have fed it: its writes that began by 2026-11-27T12:00:01Z (2 steps from event 1)"
+        "\tby the order of the log: its 1 version and its writes that ended before"
+        " 2026-11-27T12:00:00Z (2 steps from event 1)\t1 version on a chain",
+        "b: may have fed it",
+        f"    b (event 3) -> c (event 4)\t{POOL}{G}",
+        "b: fed its actor by the order of the log",
+        f"    b (event 3) -> c (event 4)\t{POOL}{G}",
+        f"version\ta (event 1)\t{POOL}{F}\tby the order of the log",
+        f"version\tb (event 3)\t{POOL}{G}\tby the order of the log",
+    ]
+
+
+def test_the_command_prints_sequence_numbers_for_a_run_without_times(tmp_path: Path) -> None:
+    Store(tmp_path).write_run(make_run("r", RELAY))
+    arguments = ["trace", "--store", str(tmp_path), "--run", "r", "--to", "4", "--versions"]
+    result = CliRunner().invoke(app, arguments)
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines() == [
+        "r\tto 4\tclock: sequence numbers",
+        "2 actors may have fed the event, 0 fed its actor by the order of the log"
+        "\t2 file versions lie on a chain into it, 0 by the order of the log",
+        "b\tmay have fed it: its writes that began by sequence number 3 (1 step from event 3)"
+        "\tby the order of the log: -\t1 version on a chain",
+        "a\tmay have fed it: its writes that began by sequence number 1 (2 steps from event 1)"
+        "\tby the order of the log: -\t1 version on a chain",
+        f"version\ta (event 1)\t{POOL}{F}\tpossible",
+        f"version\tb (event 3)\t{POOL}{G}\tpossible",
+    ]
+
+
+def test_the_command_prints_the_carrying_versions_of_a_trace_forward(tmp_path: Path) -> None:
+    Store(tmp_path).write_run(make_run("r", RELAY))
+    arguments = ["trace", "--store", str(tmp_path), "--run", "r", "--from", "1", "--versions"]
+    result = CliRunner().invoke(app, arguments)
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines()[-2:] == [
+        f"version\ta (event 1)\t{POOL}{F}\tby the order of the log",
+        f"version\tb (event 3)\t{POOL}{G}\tby the order of the log",
+    ]
+
+
+def test_the_command_needs_one_direction_and_refuses_both(tmp_path: Path) -> None:
+    Store(tmp_path).write_run(make_run("r", RELAY))
+    arguments = ["trace", "--store", str(tmp_path), "--run", "r"]
+    for directions in ([], ["--from", "1", "--to", "5"]):
+        result = CliRunner().invoke(app, [*arguments, *directions])
+        assert result.exit_code == 2, result.output
+        assert "give --from or --to, and not both" in result.output
