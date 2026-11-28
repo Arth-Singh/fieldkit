@@ -17,6 +17,7 @@ from fieldkit.checks.rules import check_rules_against_replay
 from fieldkit.crossrun.coupling import coupling_groups
 from fieldkit.crossrun.flow import scan_transfers
 from fieldkit.crossrun.overdraw import PoolUse, pool_uses
+from fieldkit.crossrun.trace import Reach, trace_forward
 from fieldkit.enrich import NO_PROFILES, infer_shell_footprints
 from fieldkit.model import Origin
 from fieldkit.profiles import load_profiles
@@ -267,6 +268,66 @@ def transfers(
             )
     if scan.unfollowed_pattern_writes:
         typer.echo(f"writes to a pattern, not followed: {scan.unfollowed_pattern_writes}")
+
+
+@app.command()
+def trace(
+    store: StoreOption,
+    run: Annotated[str, typer.Option("--run", help="The run of the seed events.")],
+    seeds: Annotated[
+        list[str], typer.Option("--from", help="Id of a seed event of the run; repeatable.")
+    ],
+    reads: Annotated[
+        list[Origin] | None,
+        typer.Option("--reads", help="Origin of the reads to follow; repeatable. Default: all."),
+    ] = None,
+    show: Annotated[
+        int, typer.Option("--show", help="Actors to print the chains of transfers for.")
+    ] = 0,
+) -> None:
+    """Show which actors and files the seed events of a run may have reached."""
+    read_origins = tuple(reads) if reads else tuple(Origin)
+    found = trace_forward(Store(store), run_id=run, seeds=seeds, read_origins=read_origins)
+    certain_actors = sum(actor.certain is not None for actor in found.actors)
+    certain_versions = sum(version.certain for version in found.versions)
+    typer.echo(
+        f"{run}\tfrom {', '.join(found.seeds)}"
+        f"\tclock: {'time' if found.timed else 'sequence numbers'}"
+    )
+    typer.echo(
+        f"{len(found.actors)} actors may hold the seed, {certain_actors} hold it by the order"
+        f" of the log\t{len(found.versions)} file versions carry it, {certain_versions} by the"
+        " order of the log"
+    )
+    for actor in found.actors:
+        certain = _event_and_steps(actor.certain) if actor.certain else "-"
+        typer.echo(
+            f"{actor.actor}\tmay hold it from {_event_and_steps(actor.possible)}"
+            f"\tholds it from {certain}"
+        )
+    for actor in found.actors[:show]:
+        typer.echo(f"{actor.actor}: may hold it from event {actor.possible.event}")
+        _echo_chain(actor.possible)
+        if actor.certain:
+            typer.echo(f"{actor.actor}: holds it from event {actor.certain.event}")
+            _echo_chain(actor.certain)
+
+
+def _event_and_steps(reach: Reach) -> str:
+    if not reach.steps:
+        return f"event {reach.event} (seed)"
+    steps = "1 step" if len(reach.steps) == 1 else f"{len(reach.steps)} steps"
+    return f"event {reach.event} ({steps} from event {reach.seed})"
+
+
+def _echo_chain(reach: Reach) -> None:
+    if not reach.steps:
+        typer.echo("    the event is a seed")
+    for step in reach.steps:
+        typer.echo(
+            f"    {step.writer} (event {step.write_event}) -> "
+            f"{step.reader} (event {step.read_event})\t{step.resource}"
+        )
 
 
 @app.command("check-flow")
