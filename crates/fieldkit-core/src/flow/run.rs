@@ -338,9 +338,10 @@ impl RunRows {
     /// Collect the writes a read may have seen, each with whether its order is unsettled.
     ///
     /// The settled source is the last change that ended before the read began. Any other
-    /// write that began before the read ended, and did not end before the settled source
-    /// began, may be the version read as well. The changes of the reading event itself are
-    /// left out.
+    /// write may be the version read as well, unless the order rules it out: it began after
+    /// the read ended, or it ended before the settled source began. A write that begins at
+    /// the instant the read ends is not after the read. The changes of the reading event
+    /// itself are left out.
     fn sources(&self, read: &Occurrence, history: &[Change], sources: &mut Vec<(usize, bool)>) {
         sources.clear();
         let settled = history
@@ -358,7 +359,7 @@ impl RunRows {
             if change.at.event == read.event
                 || Some(index) == settled
                 || change.is_delete
-                || change.at.start >= read.end
+                || change.at.start > read.end
             {
                 continue;
             }
@@ -635,6 +636,36 @@ mod tests {
             &[(1, Some((0.0, 5.0))), (2, Some((5.0, 9.0)))],
         );
         assert_eq!(sources(&rows), [source("1", "2", true)]);
+    }
+
+    #[test]
+    fn a_write_that_began_when_the_read_ended_is_a_possible_source() {
+        let steps = [
+            (1, "b", FILE, read_action(Origin::Observed)),
+            (2, "a", FILE, Action::Write),
+        ];
+        let touching = run(&steps, &[(1, Some((2.0, 5.0))), (2, Some((5.0, 9.0)))]);
+        assert_eq!(sources(&touching), [source("2", "1", true)]);
+        let later = run(&steps, &[(1, Some((2.0, 5.0))), (2, Some((5.5, 9.0)))]);
+        assert_eq!(sources(&later), []);
+    }
+
+    #[test]
+    fn two_events_at_one_instant_are_possible_sources_of_each_other() {
+        const OTHER: &str = "file://shared/n/y";
+        let rows = run(
+            &[
+                (1, "a", FILE, Action::Write),
+                (1, "a", OTHER, read_action(Origin::Observed)),
+                (2, "b", OTHER, Action::Write),
+                (2, "b", FILE, read_action(Origin::Observed)),
+            ],
+            &[(1, Some((5.0, 5.0))), (2, Some((5.0, 5.0)))],
+        );
+        assert_eq!(
+            sources(&rows),
+            [source("2", "1", true), source("1", "2", true)]
+        );
     }
 
     #[test]

@@ -160,9 +160,10 @@ def _sources(read: _Span, history: list[_Change]) -> list[tuple[_Change, bool]]:
     """Return the writes a read may have seen, each with whether its order is unsettled.
 
     The settled source is the last change that ended before the read began. Any other
-    write that began before the read ended, and did not end before the settled source
-    began, may be the version read as well. The changes of the reading event itself are
-    left out.
+    write may be the version read as well, unless the order rules it out: it began after
+    the read ended, or it ended before the settled source began. A write that begins at
+    the instant the read ends is not after the read. The changes of the reading event
+    itself are left out.
 
     An event that both writes and deletes a file leaves the file in place: its write is
     the later change.
@@ -174,7 +175,7 @@ def _sources(read: _Span, history: list[_Change]) -> list[tuple[_Change, bool]]:
     if settled is not None and not settled.is_delete:
         sources.append((settled, False))
     for change in others:
-        if change is settled or change.is_delete or change.span.start >= read.end:
+        if change is settled or change.is_delete or change.span.start > read.end:
             continue
         if settled is not None and change.span.ended_before(settled.span):
             continue

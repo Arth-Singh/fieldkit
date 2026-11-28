@@ -184,29 +184,37 @@ def test_random_runs_give_the_transfers_of_the_reference(
     assert found == expected
 
 
-# A write and a read whose spans touch: the middle of the write in microseconds, the
-# microseconds from there to the middle of the read, how far the error is from that gap
-# in units in the last place, and whether the write or the read carries the error.
+# A write and a read whose spans touch: the middle of the earlier event in microseconds,
+# the microseconds from there to the middle of the later event, how far the error is from
+# that gap in units in the last place, whether the earlier or the later event carries the
+# error, and whether the write or the read is the earlier event.
 touching_spans = st.tuples(
-    st.integers(0, 10**7), st.integers(1, 10**7), st.integers(-2, 2), st.booleans()
+    st.integers(0, 10**7),
+    st.integers(1, 10**7),
+    st.integers(-2, 2),
+    st.booleans(),
+    st.booleans(),
 )
 
 
 @settings(max_examples=60, deadline=None)
 @given(pairs=st.lists(touching_spans, min_size=1, max_size=30))
 def test_spans_that_touch_within_rounding_are_ordered_as_in_the_reference(
-    pairs: list[tuple[int, int, int, bool]],
+    pairs: list[tuple[int, int, int, bool, bool]],
 ) -> None:
-    # Each write ends, and its read starts, within a few units in the last place of the
-    # same instant. Whether the write is the settled source depends on the last bit of
-    # the arithmetic on the time span. Each pair has its own file.
+    # The earlier event of each pair ends, and the later one starts, within a few units in
+    # the last place of the same instant. With the write first, the last bit of the
+    # arithmetic on the time span decides whether the write is the settled source. With
+    # the read first, it decides whether the write is a source at all. Each pair has its
+    # own file.
     steps = []
-    for number, (write_middle, gap, ulps, error_on_write) in enumerate(pairs):
+    for number, (middle, gap, ulps, error_on_earlier, write_first) in enumerate(pairs):
         error = gap / MICROSECONDS
         for _ in range(abs(ulps)):
             error = math.nextafter(error, math.inf if ulps > 0 else 0.0)
-        write_time = (write_middle, error if error_on_write else 0.0)
-        read_time = (write_middle + gap, 0.0 if error_on_write else error)
+        earlier = (middle, error if error_on_earlier else 0.0)
+        later = (middle + gap, 0.0 if error_on_earlier else error)
+        write_time, read_time = (earlier, later) if write_first else (later, earlier)
         steps.append(Step("a", [Fp(Effect.WRITE, f"/n/{number}")], write_time))
         steps.append(Step("b", [Fp(Effect.READ, f"/n/{number}")], read_time))
     with tempfile.TemporaryDirectory() as directory:
@@ -214,7 +222,10 @@ def test_spans_that_touch_within_rounding_are_ordered_as_in_the_reference(
         store.write_run(bundle_of("r", steps))
         found, expected = both_scans(store)
     assert found == expected
-    assert len(found.transfers) == len(pairs)
+    # A write that comes first is a source, settled or not. A write that comes second is
+    # a source only when it does not begin after the read ended.
+    writes_first = sum(write_first for *_, write_first in pairs)
+    assert writes_first <= len(found.transfers) <= len(pairs)
 
 
 def test_the_fields_of_a_transfer_have_the_types_of_the_record() -> None:

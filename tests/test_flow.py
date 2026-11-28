@@ -322,8 +322,46 @@ def test_a_write_that_overlaps_a_read_logged_before_it_is_a_possible_source(
 
 
 def test_a_write_that_began_after_the_read_ended_is_no_source(tmp_path: Path) -> None:
-    found = scan(tmp_path, ("b", [read("/n/x")]), ("a", [write("/n/x")]), spans=[(2, 3), (3, 9)])
+    found = scan(tmp_path, ("b", [read("/n/x")]), ("a", [write("/n/x")]), spans=[(2, 3), (4, 9)])
     assert sources(found) == []
+
+
+def test_a_write_that_begins_at_the_instant_the_read_ends_is_a_possible_source(
+    tmp_path: Path,
+) -> None:
+    found = scan(tmp_path, ("b", [read("/n/x")]), ("a", [write("/n/x")]), spans=[(2, 3), (3, 9)])
+    assert sources(found) == [("2", "1", True)]
+
+
+def test_a_write_that_ends_at_the_instant_the_read_begins_is_a_possible_source(
+    tmp_path: Path,
+) -> None:
+    # The write did not end before the read began, so it is not the settled source.
+    found = scan(tmp_path, ("a", [write("/n/x")]), ("b", [read("/n/x")]), spans=[(0, 3), (3, 9)])
+    assert sources(found) == [("1", "2", True)]
+
+
+def test_two_events_at_one_instant_are_possible_sources_of_each_other(tmp_path: Path) -> None:
+    # Neither event has a length, and both are at second 5: the log does not settle their
+    # order. Each one reads the file that the other one writes.
+    found = scan(
+        tmp_path,
+        ("a", [write("/n/x"), read("/n/y")]),
+        ("b", [write("/n/y"), read("/n/x")]),
+        spans=[(5, 5), (5, 5)],
+    )
+    assert sources(found) == [("2", "1", True), ("1", "2", True)]
+
+
+def test_events_at_one_instant_do_not_make_an_actor_its_own_source(tmp_path: Path) -> None:
+    found = scan(
+        tmp_path,
+        ("a", [write("/n/x")]),
+        ("a", [read("/n/x")]),
+        ("b", [read("/n/x")]),
+        spans=[(5, 5), (5, 5), (5, 5)],
+    )
+    assert sources(found) == [("1", "3", True)]
 
 
 def test_two_writes_whose_order_is_unsettled_are_both_sources(tmp_path: Path) -> None:

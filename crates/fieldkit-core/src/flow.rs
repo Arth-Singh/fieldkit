@@ -15,11 +15,17 @@
 //!
 //! Events of different actors overlap in time, so the order of the log does not always say
 //! which version a read saw. Each event has a time span, from `ts - ts_error_s` to
-//! `ts + ts_error_s`. A read sees the last change that ended before the span of the read
-//! began: that is the settled source. A write whose span overlaps the read, or overlaps
-//! the settled source, is a possible source too, and is reported with `concurrent` set. A
-//! run in which an event has no time uses the sequence numbers as its clock, and then no
-//! two events overlap.
+//! `ts + ts_error_s`, both ends included. One event is before another only when it ended
+//! before the other began. Two events whose spans overlap, or meet at one instant, have no
+//! settled order: each may be the earlier one.
+//!
+//! A read sees the last change that ended before the span of the read began: that is the
+//! settled source. A write is a possible source too, and is reported with `concurrent` set,
+//! when the order does not rule it out: it is not after the read (it began when the read
+//! ended, or earlier) and it is not before the settled source. So a write and a read at one
+//! instant, each with a span of no length, give a possible transfer. A run in which an
+//! event has no time uses the sequence numbers as its clock, and then the order of any two
+//! events is settled.
 //!
 //! Limits of the model:
 //!
