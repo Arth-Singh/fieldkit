@@ -3122,6 +3122,193 @@ def test_a_content_that_may_have_changed_is_analysed_and_reported(
     check(command, effects, opaque)
 
 
+OTHER_TEXT = script("s.py", "open('b.txt').read()")
+
+# A job that the shell does not wait for can start a file after the statements that follow
+# it. A later change of the file, or a later opaque reason, is then a doubt about the
+# content that ran.
+RUN_BESIDE_CASES: list[Row] = [
+    (
+        "later-write-of-the-file",
+        script("s.py", READS_A) + "python3 s.py &\n" + OTHER_TEXT + "wait",
+        S + ", R /work/a.txt",
+        [MAY_HAVE_CHANGED],
+    ),
+    (
+        "later-write-and-a-run-of-the-new-text",
+        script("s.py", READS_A) + "python3 s.py &\n" + OTHER_TEXT + "python3 s.py",
+        S + ", R /work/a.txt, R /work/b.txt",
+        [MAY_HAVE_CHANGED],
+    ),
+    (
+        "later-delete-with-a-pattern",
+        script("s.py", READS_A) + "python3 s.py &\nrm -f *.py",
+        S + ", R /work/a.txt, D /work/*.py",
+        [MAY_HAVE_CHANGED],
+    ),
+    (
+        "later-change-in-a-branch",
+        script("s.py", READS_A) + "python3 s.py &\nif [ -f q ]; then rm s.py; fi",
+        S + ", R /work/a.txt, R /work/q, D /work/s.py",
+        [MAY_HAVE_CHANGED],
+    ),
+    (
+        "later-opaque-statement",
+        script("s.py", READS_A) + "python3 s.py &\nfrobnicate",
+        S + ", R /work/a.txt",
+        ["unknown-command:frobnicate", MAY_HAVE_CHANGED],
+    ),
+    (
+        "process-substitution",
+        script("s.py", READS_A) + "cat <(python3 s.py)\ndate > s.py",
+        S + ", R /work/a.txt",
+        [MAY_HAVE_CHANGED],
+    ),
+    (
+        "job-that-writes-and-runs-its-file",
+        f"({WRITE}; python3 s.py) &\ndate > s.py",
+        S + ", R /work/a.txt",
+        [MAY_HAVE_CHANGED],
+    ),
+    (
+        "job-that-a-known-program-starts",
+        script("a.sh", "python3 s.py &") + script("s.py", READS_A) + "bash a.sh\nrm s.py",
+        "W /work/a.sh, X /work/a.sh, " + S + ", R /work/a.txt, D /work/s.py",
+        [MAY_HAVE_CHANGED],
+    ),
+    (
+        "handler-of-trap",
+        script("s.py", READS_A) + "trap 'python3 s.py' EXIT\ndate > s.py",
+        S + ", R /work/a.txt",
+        [MAY_HAVE_CHANGED],
+    ),
+    (
+        "command-of-setsid",
+        script("s.py", READS_A) + "setsid python3 s.py\ndate > s.py",
+        S + ", R /work/a.txt",
+        [MAY_HAVE_CHANGED],
+    ),
+    (
+        "command-of-sudo-in-the-background",
+        script("s.py", READS_A) + "sudo -b python3 s.py\ndate > s.py",
+        S + ", R /work/a.txt",
+        [MAY_HAVE_CHANGED],
+    ),
+    (
+        "program-that-inline-python-starts",
+        script("s.py", READS_A)
+        + "python3 -c \"import subprocess; subprocess.Popen(['python3', 's.py'])\"\n"
+        + "date > s.py",
+        S + ", R /work/a.txt",
+        [MAY_HAVE_CHANGED],
+    ),
+    (
+        "command-of-setsid-that-waits",
+        script("s.py", READS_A) + "setsid --wait python3 s.py\ndate > s.py",
+        S + ", R /work/a.txt",
+        [],
+    ),
+    (
+        "command-of-a-wrapper-that-waits",
+        script("s.py", READS_A) + "timeout 5 nohup sudo python3 s.py\ndate > s.py",
+        S + ", R /work/a.txt",
+        [],
+    ),
+    (
+        "later-change-of-another-file",
+        script("s.py", READS_A) + "python3 s.py &\ndate > t.py",
+        S + ", R /work/a.txt, W /work/t.py",
+        [],
+    ),
+    (
+        "nothing-after-the-job",
+        script("s.py", READS_A) + "python3 s.py & wait",
+        S + ", R /work/a.txt",
+        [],
+    ),
+    (
+        "change-after-a-run-that-is-no-job",
+        script("s.py", READS_A) + "python3 s.py\nrm s.py",
+        S + ", R /work/a.txt, D /work/s.py",
+        [],
+    ),
+    (
+        "change-after-a-pipeline",
+        script("s.py", READS_A) + "python3 s.py | sort\nrm s.py",
+        S + ", R /work/a.txt, D /work/s.py",
+        [],
+    ),
+]
+
+
+@pytest.mark.parametrize(("command", "effects", "opaque"), table(RUN_BESIDE_CASES))
+def test_a_file_that_ran_in_a_job_beside_later_statements(
+    command: str, effects: Effects, opaque: set[str]
+) -> None:
+    check(command, effects, opaque)
+
+
+WRITES_SAFE = "open('/w/safe.txt','w').write('x')"
+DELETES_VICTIM = "import os; os.remove('/data/victim')"
+
+
+@pytest.mark.parametrize(
+    ("command", "files", "path", "effect"),
+    [
+        pytest.param(
+            script("s.py", WRITES_SAFE)
+            + "python3 s.py &\n"
+            + script("s.py", DELETES_VICTIM)
+            + "wait",
+            None,
+            "/w/s.py",
+            (W, "/w/safe.txt"),
+            id="later-write-then-wait",
+        ),
+        pytest.param(
+            script("s.py", WRITES_SAFE) + "nohup python3 s.py > log 2>&1 &\nsed -i 's/a/b/' s.py",
+            None,
+            "/w/s.py",
+            (W, "/w/safe.txt"),
+            id="nohup-then-edit-in-place",
+        ),
+        pytest.param(
+            "python3 g.py &\n" + script("g.py", WRITES_SAFE),
+            {"/w/g.py": DELETES_VICTIM + "\n"},
+            "/w/g.py",
+            (D, "/data/victim"),
+            id="content-from-the-caller-then-write",
+        ),
+        pytest.param(
+            script("s.py", WRITES_SAFE)
+            + "python3 s.py & pid=$!\n"
+            + script("s.py", DELETES_VICTIM)
+            + "wait $pid",
+            None,
+            "/w/s.py",
+            (W, "/w/safe.txt"),
+            id="later-write-then-wait-for-the-job",
+        ),
+    ],
+)
+def test_a_job_beside_can_start_its_file_after_a_later_change(
+    command: str, files: dict[str, str] | None, path: str, effect: tuple[Effect, str]
+) -> None:
+    result = analyse(command, cwd="/w", files=files)
+    reason = f"script-may-have-changed:{path}"
+    assert effect in effects_of(result)
+    assert result.opaque == (reason,)
+    assert result.doubts == (ScriptDoubt(path, (reason,)),)
+
+
+def test_an_opaque_reason_after_a_job_beside_is_the_cause_of_the_doubt() -> None:
+    result = run(script("s.py", READS_A) + "python3 s.py &\nfrobnicate; ./tool")
+    assert result.doubts == (
+        ScriptDoubt("/work/s.py", ("unknown-command:frobnicate",)),
+        ScriptDoubt("/work/s.py", ("exec:/work/tool",)),
+    )
+
+
 def test_a_known_content_is_not_a_program_call() -> None:
     result = run(script("s.py", READS_A) + "python3 s.py")
     assert result.calls == ()

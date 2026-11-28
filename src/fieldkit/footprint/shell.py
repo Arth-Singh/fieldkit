@@ -71,8 +71,14 @@ File contents:
   file or has an opaque reason.
 - Python reads all of its program file before it runs it. A shell reads its program while it
   runs: a shell program that changes its own file has the reason
-  `script-may-have-changed:<path>`. A change of the file of a shell program that still runs
-  as a background job is not followed.
+  `script-may-have-changed:<path>`.
+- A job that the shell does not wait for can start a file after the statements that follow
+  it: a background job, a process substitution, the handler of `trap`, the command of
+  `setsid` without `--wait` and of `sudo -b`, and a program that Python source starts. When
+  a file ran in such a job with a known content, and a later statement of the command
+  changes the file or has an opaque reason, the command has the reason
+  `script-may-have-changed:<path>`: the other content can be the one that ran. A change by a
+  later command, while a job of this command still runs the file, is not followed.
 """
 
 from __future__ import annotations
@@ -1033,6 +1039,8 @@ class _Part:
     changed: dict[int, set[tuple[str, bool]]] = field(default_factory=dict)
     # The elements with an opaque reason.
     doubted: set[int] = field(default_factory=set)
+    # The paths that ran with a known content in the part.
+    ran: set[str] = field(default_factory=set)
 
     def raced(self) -> list[tuple[str, bool]]:
         """Return the files that ran with a content that another run of the part can change.
@@ -1151,6 +1159,9 @@ class _Analyser:
         self._parts: list[_Part] = []
         # False from the point after which a write is not certain to run in sequence.
         self._sets_contents = True
+        # The files that ran with a known content in a job beside the statements that
+        # follow it. Such a job can start the file after a later statement.
+        self._ran_beside: dict[str, None] = {}
         self._statements = 0
         self._active_functions: set[str] = set()
         self._handlers: dict[str, Callable[[Node, Stdin], None]] = {
@@ -1208,6 +1219,10 @@ class _Analyser:
         self._reason_times[reason] = self._clock
         for part in self._parts:
             part.doubted.add(part.element)
+        for path in self._ran_beside:
+            # The job may start the file only now, after what the reason stands for.
+            self._opaque.setdefault(changed_script_reason(path))
+            self._doubts.setdefault(ScriptDoubt(path, (reason,)))
 
     def _reasons_since(self, time: int) -> list[str]:
         """Return the opaque reasons that came up after `time`."""
@@ -1261,6 +1276,13 @@ class _Analyser:
             part.changed.setdefault(part.element, set()).add((changed, is_pattern))
             for path in reached:
                 part.set_by.pop(path, None)
+        started_late = [
+            path for path in self._ran_beside if change_reaches(changed, is_pattern, path)
+        ]
+        for path in started_late:
+            # A job beside this statement may start the file only now, with another content.
+            del self._ran_beside[path]
+            self._doubt_script(path, [changed_script_reason(path)])
 
     def set_content(self, target: Argument, text: str) -> None:
         """A command made `text` the content of the file `target`, after its write effect."""
@@ -1349,6 +1371,7 @@ class _Analyser:
         if content.has_changed:
             causes.append(changed_script_reason(path))
         for part in self._parts:
+            part.ran.add(path)
             if part.set_by.get(path) != part.element:
                 part.used.setdefault(part.element, set()).add(path)
         if causes:
@@ -1533,6 +1556,8 @@ class _Analyser:
                 self._run_python_command(command, environment)
         finally:
             self._end_part(part)
+            # The source can start a program and not wait for it.
+            self._ran_beside.update(dict.fromkeys(sorted(part.ran)))
 
     def _run_python_command(self, command: PythonCommand, environment: _Environment) -> None:
         """Analyse a program that inline Python starts, in the state of a child process."""
@@ -1594,19 +1619,21 @@ class _Analyser:
                 continue
             following = node.next_sibling
             if following is not None and following.type == "&":
-                with self._beside():
+                with self.beside():
                     self._statement(node, stdin)
             else:
                 self._statement(node, stdin)
 
     @contextmanager
-    def _beside(self) -> Iterator[None]:
+    def beside(self) -> Iterator[None]:
         """Analyse what the caller does inside as a job that runs beside what follows it.
 
-        A background job and a process substitution run in a shell of their own. When their
-        writes run is not known, so what they set is not known after them. A job that can
-        change a file can do so at any later time, so the command sets no content from
-        here on.
+        A background job and a process substitution run in a shell of their own, and so
+        does what a command starts and does not wait for. When their writes run is not
+        known, so what they set is not known after them. A job that can change a file can
+        do so at any later time, so the command sets no content from here on. A file that
+        the job runs can start at any later time, so a later change of the file is a doubt
+        about the content that ran.
         """
         saved = self._state
         self._state = saved.fork()
@@ -1618,6 +1645,7 @@ class _Analyser:
             self._state = saved
             if part.changed or part.doubted:
                 self._sets_contents = False
+            self._ran_beside.update(dict.fromkeys(sorted(part.ran)))
 
     def _children(self, node: Node, stdin: Stdin) -> None:
         self._block(node.children, stdin)
@@ -1663,7 +1691,7 @@ class _Analyser:
             if current.type == "command_substitution":
                 self._run_isolated(current.children, Stdin(StdinKind.INHERITED))
             elif current.type == "process_substitution":
-                with self._beside():
+                with self.beside():
                     self._block(current.children, Stdin(StdinKind.INHERITED))
             elif current.type in _RAW_PATTERN_TYPES and not current.children:
                 self._report_unparsed_command(self._text(current))
@@ -2146,7 +2174,7 @@ class _Analyser:
                 self._run_isolated(current.children, stdin)
                 continue
             if current.type == "process_substitution":
-                with self._beside():
+                with self.beside():
                     self._block(current.children, stdin)
                 continue
             operator = current.child_by_field_name("operator")
@@ -2662,7 +2690,7 @@ class _Analyser:
             self._weaken(self._mutations(node))
             word.unresolved.append(brief(self._text(node)))
         elif kind == "process_substitution":
-            with self._beside():
+            with self.beside():
                 self._block(node.children, Stdin(StdinKind.INHERITED))
             word.add(_PROCESS_SUBSTITUTION_PATH, _Kind.QUOTED)
             word.streams.append(brief(self._text(node)))
@@ -2888,13 +2916,17 @@ class _Context:
     def forget_variables(self, names: Sequence[str] | None) -> None:
         self._analyser.forget_variables(names)
 
-    def run_argv(self, argv: Sequence[Argument], *, stdin: Stdin | None = None) -> None:
-        self._analyser.dispatch(argv, stdin or self._stdin, self._environment)
+    def run_argv(
+        self, argv: Sequence[Argument], *, stdin: Stdin | None = None, beside: bool = False
+    ) -> None:
+        with self._analyser.beside() if beside else nullcontext():
+            self._analyser.dispatch(argv, stdin or self._stdin, self._environment)
 
-    def run_shell(self, script: Argument, *, isolated: bool) -> None:
-        self._analyser.run_shell(
-            script, isolated=isolated, environment=self._environment, stdin=self._stdin
-        )
+    def run_shell(self, script: Argument, *, isolated: bool, beside: bool = False) -> None:
+        with self._analyser.beside() if beside else nullcontext():
+            self._analyser.run_shell(
+                script, isolated=isolated, environment=self._environment, stdin=self._stdin
+            )
 
     def run_python(self, source: Argument) -> None:
         self._analyser.run_python(source, self._environment)

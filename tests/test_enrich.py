@@ -917,6 +917,22 @@ def test_a_program_that_its_profile_does_not_explain_in_full_is_a_doubt() -> Non
     }
 
 
+RUN_BESIDE_THEN_BUILD = "echo 'rm -f old.txt' > s.sh; bash s.sh & python3 tool/build.py"
+
+
+def test_a_program_that_its_profile_explains_is_no_doubt_for_a_job_that_runs_beside_it() -> None:
+    enriched = infer_shell_footprints(make_bundle(event(1, "a", RUN_BESIDE_THEN_BUILD)), PROFILES)
+    assert opaque_reasons(enriched) == {}
+    assert ("1", "file://a/workspace/old.txt", "delete", "private") in inferred(enriched)
+
+
+def test_a_program_without_a_profile_is_a_doubt_for_a_job_that_runs_beside_it() -> None:
+    enriched = infer_shell_footprints(make_bundle(event(1, "a", RUN_BESIDE_THEN_BUILD)))
+    assert opaque_reasons(enriched) == {
+        "1": ["exec:/workspace/tool/build.py", "script-may-have-changed:/workspace/s.sh"]
+    }
+
+
 # The profile `build` declares a write of `tool/out/*.bin`.
 WRITE_JOB = "echo 'rm -f old.txt' > tool/out/job.bin"
 RUN_JOB = "bash tool/out/job.bin"
@@ -968,3 +984,12 @@ def test_no_footprint_and_no_annotation_holds_a_content() -> None:
     records = [*enriched.footprints, *enriched.annotations]
     assert reads_a("3") in inferred(enriched)
     assert not [record for record in records if marker in record.model_dump_json()]
+
+
+def test_a_declared_change_after_a_job_started_the_file_is_a_doubt() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(event(1, "a", f"{WRITE_JOB}; {RUN_JOB} & {RUN_BUILD}")), PROFILES
+    )
+    assert opaque_reasons(enriched) == {
+        "1": ["script-may-have-changed:/workspace/tool/out/job.bin"]
+    }

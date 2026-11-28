@@ -216,14 +216,21 @@ class CommandContext(Protocol):
     def forget_variables(self, names: Sequence[str] | None) -> None:
         """Mark shell variables as unknown. None means all of them."""
 
-    def run_argv(self, argv: Sequence[Argument], *, stdin: Stdin | None = None) -> None:
+    def run_argv(
+        self, argv: Sequence[Argument], *, stdin: Stdin | None = None, beside: bool = False
+    ) -> None:
         """Analyse another command given as a list of words.
 
         The command reads the standard input of this command, or `stdin` when that is given.
+        `beside` is true when this command does not wait for the other one: it can run at
+        any time after this point.
         """
 
-    def run_shell(self, script: Argument, *, isolated: bool) -> None:
-        """Analyse shell source. `isolated` is true when it runs in a child shell."""
+    def run_shell(self, script: Argument, *, isolated: bool, beside: bool = False) -> None:
+        """Analyse shell source. `isolated` is true when it runs in a child shell.
+
+        `beside` is true when the source can run at any time after this point.
+        """
 
     def run_python(self, source: Argument) -> None:
         """Analyse Python source."""
@@ -2246,7 +2253,8 @@ def _trap(context: CommandContext, arguments: Sequence[Argument]) -> None:
         if argument.value is None or not argument.value.startswith("-") or argument.value == "-"
     ]
     if len(operands) >= 2 and operands[0].value not in {"", "-"}:
-        context.run_shell(operands[0], isolated=True)
+        # The handler runs when its signal comes, after statements that follow.
+        context.run_shell(operands[0], isolated=True, beside=True)
 
 
 _ENV_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.DOTALL)
@@ -2314,7 +2322,16 @@ def _run_wrapper(
             _unmodelled_option(context, name, option)
     command = parsed.operands[wrapper.leading_operands :]
     if command:
-        context.run_argv(command)
+        context.run_argv(command, beside=_returns_early(name, parsed))
+
+
+def _returns_early(name: str, parsed: _Parsed) -> bool:
+    """True when the wrapper can return before the command that it starts ends."""
+    if name == "setsid":
+        # `setsid` starts the command in a new process when it leads a process group, and
+        # waits for it only with `--wait`.
+        return not parsed.has("-w", "--wait")
+    return name == "sudo" and parsed.has("-b")
 
 
 _COMMAND_OPTIONS = _options("pvV")
