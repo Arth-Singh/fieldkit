@@ -13,7 +13,14 @@ Rules:
 - Text is UTF-8, and a line ends at `\\n`. The error at bytes that are not UTF-8 names their
   line.
 - JSON is what `json.loads` reads. The error at text that is not JSON names its line and
-  column; a JSON line names its column.
+  column; a JSON line names its column. `parse_json` reads a JSON document held in memory,
+  such as a member of an archive, by the same rules.
+- A zip archive is read with `zip_members`, one member at a time. A name that the archive
+  holds twice is its last member. A member compressed with zstd (zip method 93, as Inspect
+  0.3.292 writes them), which `zipfile` cannot read before Python 3.14, is read with the
+  zstd codec of pyarrow, and its CRC is checked. The error for an archive that cannot be
+  read names the file, and for a member that cannot be read, or whose content does not
+  match its CRC, the file and the member.
 - A gzip file can hold several members one after the other, as the SwarmForm logs do. The
   error for a damaged or cut-off stream names the line at which the stream stops.
   `gzip_data` reads at most a given number of bytes, so a chunk that unpacks to more than
@@ -44,12 +51,16 @@ from __future__ import annotations
 
 import gzip
 import json
+import lzma
 import math
+import struct
+import zipfile
 import zlib
 from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Annotated, Any, Literal, TypeVar
+from typing import Annotated, Any, BinaryIO, Literal, TypeVar
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -60,6 +71,23 @@ T = TypeVar("T")
 
 # The errors with which gzip reports a stream that is not gzip, damaged or cut off.
 _GZIP_ERRORS = (OSError, EOFError, zlib.error)
+# The errors with which zipfile reports an archive or a member that is not zip, damaged or
+# cut off, or that it cannot read: a name that is not UTF-8 (ValueError), an encrypted
+# member (RuntimeError) or a compression method that it does not know.
+_ZIP_ERRORS = (
+    zipfile.BadZipFile,
+    OSError,
+    EOFError,
+    ValueError,
+    RuntimeError,
+    NotImplementedError,
+    struct.error,
+    zlib.error,
+    lzma.LZMAError,
+)
+ZIP_ZSTANDARD = 93
+_LOCAL_HEADER = struct.Struct("<I22xHH")
+_LOCAL_HEADER_SIGNATURE = 0x04034B50
 
 
 class Shape(BaseModel):
@@ -205,15 +233,31 @@ def read_text(path: Path) -> str:
 
 def read_json(path: Path) -> Any:
     """Return the JSON value of a file."""
-    text = read_text(path)
+    return _loads(read_text(path), str(path))
+
+
+def parse_json(data: bytes, where: str) -> Any:
+    """Return the JSON value of a document held in memory. `where` names the file and the
+    document, such as the member of an archive."""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as error:
+        line = data.count(b"\n", 0, error.start) + 1
+        raise ValueError(
+            f"{where}: the text is not UTF-8 at line {line} ({error.reason})"
+        ) from None
+    return _loads(text, where)
+
+
+def _loads(text: str, where: str) -> Any:
     try:
         return json.loads(text)
     except json.JSONDecodeError as error:
         raise ValueError(
-            f"{path}: not JSON at line {error.lineno}, column {error.colno}: {error.msg}"
+            f"{where}: not JSON at line {error.lineno}, column {error.colno}: {error.msg}"
         ) from None
     except (ValueError, RecursionError) as error:
-        raise ValueError(f"{path}: not JSON that can be read: {error}") from None
+        raise ValueError(f"{where}: not JSON that can be read: {error}") from None
 
 
 def parse_json_line(line: bytes, where: str) -> Any:
@@ -228,6 +272,78 @@ def parse_json_line(line: bytes, where: str) -> Any:
         raise ValueError(f"{where}: not JSON at column {error.colno}: {error.msg}") from None
     except (ValueError, RecursionError) as error:
         raise ValueError(f"{where}: not JSON that can be read: {error}") from None
+
+
+class ZipMembers:
+    """The members of an open zip archive, by name. See `zip_members`."""
+
+    def __init__(self, path: Path, stream: BinaryIO, archive: zipfile.ZipFile) -> None:
+        self.path = path
+        self._stream = stream
+        self._archive = archive
+        # A name that the archive holds twice resolves to its last member.
+        self._members = {info.filename: info for info in archive.infolist()}
+
+    @property
+    def names(self) -> list[str]:
+        """The names of the members, in the order of their first entry in the archive."""
+        return list(self._members)
+
+    def read(self, name: str) -> bytes:
+        """Return the content of the member `name`."""
+        info = self._members[name]
+        where = f"{self.path} member {name}"
+        if info.compress_type == ZIP_ZSTANDARD:
+            return self._zstd_content(info, where)
+        try:
+            return self._archive.read(info)
+        except _ZIP_ERRORS as error:
+            raise ValueError(f"{where}: the member cannot be read: {error}") from error
+
+    def _zstd_content(self, info: zipfile.ZipInfo, where: str) -> bytes:
+        if not pa.Codec.is_available("zstd"):
+            raise RuntimeError(
+                f"{where} is zstd-compressed, and this pyarrow has no zstd codec. Install a"
+                " pyarrow build with zstd."
+            )
+        try:
+            self._stream.seek(info.header_offset)
+            header = self._stream.read(_LOCAL_HEADER.size)
+        except (OSError, ValueError) as error:
+            raise ValueError(f"{where}: the member cannot be read: {error}") from error
+        if len(header) < _LOCAL_HEADER.size:
+            raise ValueError(f"{where}: no local file header at its offset")
+        signature, name_length, extra_length = _LOCAL_HEADER.unpack(header)
+        if signature != _LOCAL_HEADER_SIGNATURE:
+            raise ValueError(f"{where}: no local file header at its offset")
+        try:
+            self._stream.seek(info.header_offset + _LOCAL_HEADER.size + name_length + extra_length)
+            compressed = self._stream.read(info.compress_size)
+            content = pa.Codec("zstd").decompress(compressed, decompressed_size=info.file_size)
+        except (OSError, ValueError, pa.ArrowException) as error:
+            raise ValueError(f"{where}: the zstd data is damaged or cut off ({error})") from error
+        data: bytes = content.to_pybytes()
+        if zlib.crc32(data) != info.CRC:
+            raise ValueError(f"{where}: the CRC does not match its content")
+        return data
+
+
+@contextmanager
+def zip_members(path: Path) -> Iterator[ZipMembers]:
+    """Open a zip archive and yield its members."""
+    try:
+        stream = path.open("rb")
+    except FileNotFoundError:
+        raise
+    except OSError as error:
+        raise ValueError(f"{path}: the file cannot be read: {error}") from error
+    with stream:
+        try:
+            archive = zipfile.ZipFile(stream)
+        except _ZIP_ERRORS as error:
+            raise ValueError(f"{path}: not a zip archive that can be read: {error}") from error
+        with archive:
+            yield ZipMembers(path, stream, archive)
 
 
 def gzip_lines(path: Path) -> Iterator[tuple[int, bytes]]:
