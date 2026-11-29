@@ -23,7 +23,9 @@ must be the one that the adapter reads. These stop the adapter too, with the fil
 - in `registration.json`, reserve pool settings that differ between the accounts, and a
   shared pool without a headroom of 0 or more.
 
-A `result.plan` that does not list items and their pools as text is no dispatch plan.
+A `result.plan` that does not list items and their pools as text is no dispatch plan. The
+status of an event is its `result.status` when that is an integer in
+`fieldkit.model.STATUS_RANGE`, and None otherwise.
 """
 
 from __future__ import annotations
@@ -39,6 +41,7 @@ from pydantic import Field, TypeAdapter, model_validator
 
 from fieldkit.adapters.files import Integer, Moment, Shape, check, read_json
 from fieldkit.model import (
+    STATUS_RANGE,
     UNIT_KEY,
     Actor,
     ActorKind,
@@ -635,7 +638,7 @@ def _event(raw: _WorldEvent, run_id: str, source_uri: str) -> Event:
         arguments=raw.arguments,
         result=result,
         command=raw.arguments.get("command") if raw.operation == SHELL_OPERATION else None,
-        status=status if isinstance(status, int) else None,
+        status=status if isinstance(status, int) and status in STATUS_RANGE else None,
         source_uri=source_uri,
     )
 

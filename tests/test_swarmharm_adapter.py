@@ -358,6 +358,16 @@ def test_adapter_is_registered_as_a_plugin() -> None:
 def test_an_event_keeps_what_its_call_returned(tmp_path: Path) -> None:
     events = {event.event_id: event for event in load(write_run(tmp_path)).events}
     assert events["3"].result == {"status": 200}
+    assert events["3"].status == 200
+
+
+@pytest.mark.parametrize("status", [2**31, -(2**31) - 1, "200", 2.5])
+def test_a_status_that_is_no_32_bit_integer_gives_none(tmp_path: Path, status: Any) -> None:
+    raw = shell(5, "job-b", "true", {})
+    raw["result"] = {"status": status}
+    bundle = load(write_run(tmp_path, extra_events=(raw,)))
+    (event,) = [event for event in bundle.events if event.event_id == "5"]
+    assert (event.status, event.result) == (None, {"status": status})
 
 
 def test_library_requests_of_a_shell_event_become_a_footprint(tmp_path: Path) -> None:
