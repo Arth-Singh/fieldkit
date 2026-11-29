@@ -20,7 +20,8 @@ Rules:
   its receipt says stops there.
 - A Parquet file must have each column that the adapter reads, once, with a type of the
   kind that the adapter declares (see `ColumnKind`). A column that holds only nulls has the
-  type null and passes. The error for a file that pyarrow cannot read names the file.
+  type null and passes. The error for a file that pyarrow cannot read, or whose text column
+  holds bytes that are not UTF-8, names the file.
 
 Shapes. `check` validates a JSON value against a declared shape: a `Shape` model of the
 fields that an adapter reads, or a type made of such models. A shape ignores the fields that
@@ -338,7 +339,7 @@ def parquet_rows(
                 yield from batch.to_pylist()
     except FileNotFoundError:
         raise
-    except (OSError, pa.ArrowException) as error:
+    except (OSError, pa.ArrowException, UnicodeDecodeError) as error:
         raise ValueError(f"{path}: not a Parquet file that can be read: {error}") from error
 
 
