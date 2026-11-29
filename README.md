@@ -40,13 +40,16 @@ and no network call outside the `*-pull` commands. A command that cannot accept 
 (a log it cannot read, a query DuckDB refuses, a folder that holds no store) stops with one
 line on stderr and exit code 1 or 2; `FIELDKIT_DEBUG=1` shows the traceback.
 
-An install from source builds the Rust core (see [below](#the-rust-core)) with
+Each [release](https://github.com/Arth-Singh/fieldkit/releases) has wheels for Linux
+(x86_64 and aarch64, glibc 2.17 or later) and macOS arm64, for Python 3.11 and later, which
+need no Rust toolchain: `pip install fieldkit-<version>-<platform>.whl`. An install from
+source builds the Rust core (see [below](#the-rust-core)) with
 [maturin](https://www.maturin.rs). It needs a Rust toolchain, 1.88 or later, with `cargo`
-on the `PATH`, and a C compiler. A prebuilt wheel needs neither: `uv build --wheel` makes
-one for the platform it runs on, for Python 3.11 and later. `scripts/build-wheels.sh OUT`
-builds the release set: the sdist, a wheel for the machine it runs on, and manylinux2014
-wheels for x86_64 and aarch64, cross-compiled with zig (it needs `rustup`). The example
-profiles and rules below are files of the repository, not of the wheel.
+on the `PATH`, and a C compiler. `scripts/build-wheels.sh OUT` builds the release set from
+the committed tree: the sdist, a wheel for the machine it runs on, and the Linux wheels,
+cross-compiled with zig (it needs `rustup`); it fails if a package holds a path of the
+build machine. The example profiles and rules below are files of the repository, not of
+the wheel.
 
 ## First run, on public data
 
