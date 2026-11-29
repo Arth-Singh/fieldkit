@@ -39,6 +39,8 @@ from fieldkit.footprint.shell import (
 )
 from fieldkit.model import (
     FILE_NAME_LABEL,
+    OPAQUE_LABEL,
+    OPAQUE_READS_LABEL,
     Annotation,
     Effect,
     Event,
@@ -64,7 +66,6 @@ from fieldkit.resources import (
 
 EXTRACTOR = "shell.static"
 PROFILE_EXTRACTOR = "profile"
-OPAQUE_LABEL = "shell.opaque"
 # The run annotation that names the profiles and launchers an analysis was given.
 PROFILES_LABEL = "shell.profiles"
 CHANGE_EFFECTS = (Effect.WRITE.value, Effect.DELETE.value)
@@ -152,7 +153,13 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
     program goes away when the profile explains every call of the program in the event. A
     call that it does not explain puts its own reason in that place. An event whose command
     still has effects nobody can state gets a `shell.opaque` annotation that lists the
-    reasons. When the analysis is given profiles, the run gets a `shell.profiles` annotation
+    reasons. When some of them stand only for reads (see `fieldkit.footprint.scope`), the
+    event also gets a `shell.opaque-reads` annotation that lists those, in the same order.
+    Every other reason, and each reason that this function adds, can stand for a change. An
+    event whose reasons all stand for reads changed no file beyond its footprints. Without a
+    `shell.opaque-reads` annotation, as in a store analysed before it existed, every reason
+    counts as one that can stand for a change (see `hidden_changes`). When the analysis is
+    given profiles, the run gets a `shell.profiles` annotation
     with the names of its programs and launchers, so a later analysis of the stored run can
     tell when one is missing (`fieldkit reanalyse`).
 
@@ -172,9 +179,11 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
     such a file is analysed with that content, also when another actor wrote the file. A
     file has the content of its last change. Every other known change makes the content
     unknown: a change that a footprint of the bundle records, an inferred change, a declared
-    change, also through a pattern or a directory that reaches the file. An opaque event can
-    have changed every file that its actor can reach, and the log cannot say. A file that
-    runs after such an event is still analysed with the content that is known, and the event
+    change, also through a pattern or a directory that reaches the file. An opaque event with
+    a reason that can stand for a change can have changed every file that its actor can
+    reach, and the log cannot say; an event whose reasons all stand for reads changed none.
+    A file that runs after such an event is still analysed with the content that is known,
+    and the event
     of the run has the reason `script-may-have-changed:<path>`. The reason `exec:<path>` of
     a program that its profile explains in full is not such a doubt, unless a change that
     the profile declares reaches the file. The contents live only during this call: no
@@ -199,7 +208,8 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
     with the content that an earlier event wrote. The content is certain only when the log
     settles that the write was the last thing before the run that can have changed the
     file. The write must have ended before the run began. Each other known change that
-    reaches the file, and each opaque event of an actor that can reach it, must have ended
+    reaches the file, and each event of an actor that can reach it with a reason that can
+    stand for a change, must have ended
     before the write began or must have begun after the run ended. If not, the event of
     the run has the reason `script-may-have-changed:<path>`, and the effects of the known
     content stay. Such an event is an opaque event for the other runs. The analysis of
@@ -221,8 +231,9 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
     # decided it: it may have moved, or the log recorded its directory.
     next_start: dict[tuple[str, str | None], tuple[str, str | None]] = {}
     footprints: list[Footprint] = []
-    # `seq` of an event -> its opaque reasons.
+    # `seq` of an event -> its opaque reasons, and those of them that stand only for reads.
     opaque: dict[int, list[str]] = {}
+    opaque_reads: dict[int, set[str]] = {}
     known_runs: list[_KnownRun] = []
     launchers = tuple((launcher.path, launcher.runs) for launcher in profiles.launchers)
     bindings = _name_bindings(bundle)
@@ -321,6 +332,10 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
             add(network_resource(host), ResourceKind.NETWORK, Scope.EXTERNAL, Effect.SEND, {})
 
         reasons = list(analysis.opaque)
+        # The reasons that stand only for reads. Each reason that the walk puts in place is of
+        # a family that the analysis never gives as a read (`exec-modified:`, a reason of a
+        # profile, `python:import-shadowed:`), so it can stand for a change.
+        reads = set(analysis.opaque_reads)
         names = _NamesAt(bindings, event.seq)
         # The reasons `exec:<path>` that a profile takes away in full, and the changes
         # that the profiles declare, each with the reason of its program.
@@ -396,28 +411,47 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
             seq=event.seq,
             actor_id=event.actor_id,
             shared_path_prefixes=run.shared_path_prefixes,
-            is_opaque=bool(reasons),
+            hides_changes=any(reason not in reads for reason in reasons),
         )
         if reasons:
             opaque[event.seq] = reasons
+            opaque_reads[event.seq] = reads & set(reasons)
 
     counted_changes = contents.finish()
     moments = _moments(bundle.events)
     if moments is not None:
-        for doubted in _runs_in_doubt_between_actors(known_runs, counted_changes, opaque, moments):
+        hiding = {
+            seq: [reason for reason in reasons if reason not in opaque_reads[seq]]
+            for seq, reasons in opaque.items()
+        }
+        hiding = {seq: reasons for seq, reasons in hiding.items() if reasons}
+        for doubted in _runs_in_doubt_between_actors(known_runs, counted_changes, hiding, moments):
             opaque.setdefault(doubted.seq, []).append(changed_script_reason(doubted.path))
     event_ids = {seq: event_id for event_id, seq in seq_of.items()}
-    annotations = [
-        Annotation(
-            run_id=run.run_id,
-            subject_kind=SubjectKind.EVENT,
-            subject_id=event_ids[seq],
-            label=OPAQUE_LABEL,
-            value=reasons,
-            source=EXTRACTOR,
+    annotations: list[Annotation] = []
+    for seq, reasons in sorted(opaque.items()):
+        annotations.append(
+            Annotation(
+                run_id=run.run_id,
+                subject_kind=SubjectKind.EVENT,
+                subject_id=event_ids[seq],
+                label=OPAQUE_LABEL,
+                value=reasons,
+                source=EXTRACTOR,
+            )
         )
-        for seq, reasons in sorted(opaque.items())
-    ]
+        reads_only = [reason for reason in reasons if reason in opaque_reads.get(seq, ())]
+        if reads_only:
+            annotations.append(
+                Annotation(
+                    run_id=run.run_id,
+                    subject_kind=SubjectKind.EVENT,
+                    subject_id=event_ids[seq],
+                    label=OPAQUE_READS_LABEL,
+                    value=reads_only,
+                    source=EXTRACTOR,
+                )
+            )
     given_profiles = profile_names(profiles)
     if given_profiles:
         annotations.append(
@@ -526,13 +560,14 @@ def _follow_contents(
     seq: int,
     actor_id: str,
     shared_path_prefixes: tuple[str, ...],
-    is_opaque: bool,
+    hides_changes: bool,
 ) -> None:
     """Bring the known contents to the state after one event.
 
     The steps go from what is certain to what is new: every known change makes its files
-    unknown, then an opaque event puts the files that its actor can reach in doubt, then
-    each file that the command left behind has its new content.
+    unknown, then an event with a reason that can stand for a change (`hides_changes`)
+    puts the files that its actor can reach in doubt, then each file that the command left
+    behind has its new content.
     """
 
     namespaces = _reachable_namespaces(actor_id)
@@ -544,7 +579,7 @@ def _follow_contents(
         (changed, is_pattern) for _, changed, is_pattern in explained.changes
     }:
         contents.forget(namespaces, changed, is_pattern, seq)
-    if is_opaque:
+    if hides_changes:
         for namespace in namespaces:
             contents.doubt(namespace)
     for path, written in analysis.files.items():

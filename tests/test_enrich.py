@@ -9,12 +9,13 @@ from fieldkit.enrich import (
     CWD_MAY_HAVE_CHANGED,
     CWD_UNKNOWN,
     EXTRACTOR,
-    OPAQUE_LABEL,
     PROFILE_EXTRACTOR,
     infer_shell_footprints,
 )
 from fieldkit.model import (
     FILE_NAME_LABEL,
+    OPAQUE_LABEL,
+    OPAQUE_READS_LABEL,
     Actor,
     ActorKind,
     Annotation,
@@ -247,6 +248,37 @@ def declared(bundle: RunBundle, event_id: str) -> set[tuple[str, str]]:
 
 def opaque_reasons(bundle: RunBundle) -> dict[str, list[str]]:
     return {a.subject_id: a.value for a in bundle.annotations if a.label == OPAQUE_LABEL}
+
+
+def read_reasons(bundle: RunBundle) -> dict[str, list[str]]:
+    return {a.subject_id: a.value for a in bundle.annotations if a.label == OPAQUE_READS_LABEL}
+
+
+def test_the_reasons_that_stand_only_for_reads_get_an_annotation_of_their_own() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", 'cat "$f"'),
+            event(2, "a", 'cat "$f"; frobnicate "$g"'),
+            event(3, "a", 'rm "$f"'),
+        )
+    )
+    assert opaque_reasons(enriched) == {
+        "1": ["unresolved:$f"],
+        "2": ["unresolved:$f", "unknown-command:frobnicate", "unresolved:$g"],
+        "3": ["unresolved:$f"],
+    }
+    assert read_reasons(enriched) == {"1": ["unresolved:$f"], "2": ["unresolved:$f"]}
+
+
+def test_a_reason_that_the_walk_puts_in_place_can_stand_for_a_change() -> None:
+    tool = ProgramProfile(name="tool", path="/workspace/tool", source="test", effects=())
+    profiles = ProfileSet(programs=(tool,))
+    enriched = infer_shell_footprints(
+        make_bundle(event(1, "a", "date > /workspace/tool"), event(2, "a", 'cat "$f"; ./tool')),
+        profiles,
+    )
+    assert opaque_reasons(enriched) == {"2": ["unresolved:$f", "exec-modified:/workspace/tool"]}
+    assert read_reasons(enriched) == {"2": ["unresolved:$f"]}
 
 
 def test_a_cd_in_one_call_makes_a_relative_path_of_the_next_call_unknown() -> None:
@@ -1005,6 +1037,19 @@ def test_an_opaque_event_between_write_and_run_keeps_the_effects_and_the_run_opa
     assert reads_a("3") in inferred(enriched)
 
 
+@pytest.mark.parametrize("actor", ["a", "b"])
+def test_an_opaque_event_that_only_reads_between_write_and_run_is_no_doubt(actor: str) -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", write_tool("/registry/tool.py")),
+            event(2, actor, 'cat "$f"; python3 -c "open(input()).read()"'),
+            event(3, "a", "python3 /registry/tool.py"),
+        )
+    )
+    assert opaque_reasons(enriched) == {"2": ["unresolved:$f", "python:dynamic-path"]}
+    assert read_reasons(enriched) == opaque_reasons(enriched)
+
+
 def test_an_opaque_event_in_front_of_the_write_is_no_doubt() -> None:
     enriched = infer_shell_footprints(
         make_bundle(
@@ -1295,6 +1340,17 @@ def test_a_later_change_of_another_actor_that_did_not_begin_after_the_run_ended_
     )
     assert opaque_reasons(enriched) == {"2": [SHARED_MAY_HAVE_CHANGED]}
     assert reads_a("2") in inferred(enriched)
+
+
+def test_an_event_of_another_actor_that_only_reads_during_the_run_is_no_doubt() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", WRITE_SHARED, at=10),
+            event(2, "a", RUN_SHARED, at=20, error=1),
+            event(3, "b", 'cat "$f"', at=21, error=1),
+        )
+    )
+    assert opaque_reasons(enriched) == {"3": ["unresolved:$f"]}
 
 
 @pytest.mark.parametrize("change", CHANGES_OF_THE_SHARED_TOOL)

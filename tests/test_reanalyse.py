@@ -9,14 +9,13 @@ from fieldkit import store as store_module
 from fieldkit.cli import app
 from fieldkit.enrich import (
     EXTRACTOR,
-    OPAQUE_LABEL,
     PROFILE_EXTRACTOR,
     PROFILES_LABEL,
     analysed_profile_names,
     infer_shell_footprints,
     without_shell_analysis,
 )
-from fieldkit.model import Event, EventKind, RunBundle
+from fieldkit.model import OPAQUE_LABEL, Event, EventKind, RunBundle
 from fieldkit.profiles import load_profiles
 from fieldkit.store import Store
 

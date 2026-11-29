@@ -17,8 +17,8 @@ from fieldkit.adapters.sessions import (
 )
 from fieldkit.adapters.transcripts import LABEL_IGNORED
 from fieldkit.cli import app
-from fieldkit.enrich import CWD_MAY_HAVE_CHANGED, OPAQUE_LABEL, infer_shell_footprints
-from fieldkit.model import TABLES, Event, RunBundle
+from fieldkit.enrich import CWD_MAY_HAVE_CHANGED, infer_shell_footprints
+from fieldkit.model import OPAQUE_LABEL, TABLES, Event, RunBundle
 from fieldkit.store import Store
 from fieldkit.streams.claude_code import parse_claude_code
 from fieldkit.streams.codex_session import parse_codex_session

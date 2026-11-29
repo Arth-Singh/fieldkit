@@ -10,8 +10,8 @@ from typer.testing import CliRunner
 from fieldkit import adapters
 from fieldkit.adapters.transcripts import LABEL_IGNORED, ClaudeCodeAdapter, CodexAdapter
 from fieldkit.cli import app
-from fieldkit.enrich import OPAQUE_LABEL, infer_shell_footprints
-from fieldkit.model import Event, RunBundle
+from fieldkit.enrich import infer_shell_footprints
+from fieldkit.model import OPAQUE_LABEL, Event, RunBundle
 from fieldkit.store import Store
 
 RUN_ID = "plain/demo"

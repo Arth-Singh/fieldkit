@@ -28,13 +28,8 @@ from fieldkit.adapters.inspect_log import (
     actor_id_of,
     python_command,
 )
-from fieldkit.enrich import (
-    CWD_MAY_HAVE_CHANGED,
-    CWD_UNKNOWN,
-    OPAQUE_LABEL,
-    infer_shell_footprints,
-)
-from fieldkit.model import Effect, RunBundle, SubjectKind
+from fieldkit.enrich import CWD_MAY_HAVE_CHANGED, CWD_UNKNOWN, infer_shell_footprints
+from fieldkit.model import OPAQUE_LABEL, Effect, RunBundle, SubjectKind
 from fieldkit.resources import file_path
 from fieldkit.store import Store
 

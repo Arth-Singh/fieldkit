@@ -212,6 +212,18 @@ class Footprint(Record):
 # the id of a ticket that has a file attached.
 FILE_NAME_LABEL = "file.name"
 
+# Labels of the annotations that the static analysis of shell commands gives an event (see
+# `fieldkit.enrich.infer_shell_footprints`). `OPAQUE_LABEL`: the command has effects that the
+# analysis cannot state. The value lists one reason for each part it could not settle.
+# `OPAQUE_READS_LABEL`: the reasons of that list that stand only for reads of files, in the
+# same order (see `fieldkit.footprint.scope`). Every other reason can stand for a change: a
+# write, a delete, a run of an unknown program, a send. An event without an
+# `OPAQUE_READS_LABEL` annotation has no reason that stands only for reads, so an event
+# with no reason that can stand for a change changed no file beyond its footprints. The
+# view `shell_opacity` of the store (`fieldkit.store.DERIVED_VIEWS`) gives both lists.
+OPAQUE_LABEL = "shell.opaque"
+OPAQUE_READS_LABEL = "shell.opaque-reads"
+
 
 class Annotation(Record):
     """A label on a run, an actor or an event, such as ground truth from a replay."""

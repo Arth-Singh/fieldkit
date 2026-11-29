@@ -16,15 +16,32 @@ import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from fieldkit.model import TABLES, Record, ResourceKind, RunBundle, Scope, TableSpec
+from fieldkit.model import (
+    OPAQUE_LABEL,
+    OPAQUE_READS_LABEL,
+    TABLES,
+    Record,
+    ResourceKind,
+    RunBundle,
+    Scope,
+    SubjectKind,
+    TableSpec,
+)
 
 _FILE_PATH = "regexp_extract(f.resource, '^file://[^/]*(/.*)$', 1)"
+_REASONS = """from_json({column}, '["VARCHAR"]')"""
 # Views that every connection has on top of the stored tables.
 #
 # `file_footprints`: the footprints on files, with the `path` of the file and its `owner`.
 # The owner of a private file is the actor whose sandbox holds it. The owner of a shared
 # file is the actor with the longest owned path prefix that the path starts with, or NULL
 # when no actor owns the path.
+#
+# `shell_opacity`: one row for each event with an `OPAQUE_LABEL` annotation. `reasons` are
+# its reasons, and `hidden_changes` those of them that can stand for a change: the reasons
+# that the `OPAQUE_READS_LABEL` annotation of the event does not list. An event with an
+# empty `hidden_changes` changed no file beyond its footprints; its reads are not known in
+# full.
 DERIVED_VIEWS = {
     "file_footprints": f"""
         SELECT f.*,
@@ -42,6 +59,22 @@ DERIVED_VIEWS = {
                END AS owner
         FROM footprints AS f
         WHERE f.resource_kind = '{ResourceKind.FILE.value}'
+    """,
+    "shell_opacity": f"""
+        SELECT o.run_id, o.subject_id AS event_id,
+               {_REASONS.format(column="o.value")} AS reasons,
+               list_filter(
+                   {_REASONS.format(column="o.value")},
+                   lambda reason: NOT list_contains(
+                       coalesce({_REASONS.format(column="r.value")}, []::VARCHAR[]), reason
+                   )
+               ) AS hidden_changes
+        FROM annotations AS o
+        LEFT JOIN annotations AS r
+          ON r.run_id = o.run_id AND r.subject_kind = o.subject_kind
+         AND r.subject_id = o.subject_id AND r.source = o.source
+         AND r.label = '{OPAQUE_READS_LABEL}'
+        WHERE o.subject_kind = '{SubjectKind.EVENT.value}' AND o.label = '{OPAQUE_LABEL}'
     """,
 }
 

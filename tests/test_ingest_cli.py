@@ -5,7 +5,8 @@ import pytest
 from typer.testing import CliRunner
 
 from fieldkit.cli import app
-from fieldkit.enrich import CWD_UNKNOWN, OPAQUE_LABEL
+from fieldkit.enrich import CWD_UNKNOWN
+from fieldkit.model import OPAQUE_LABEL
 from fieldkit.store import Store
 
 INSPECT_LOG = Path(__file__).parent / "data" / "inspect" / "clean.eval"

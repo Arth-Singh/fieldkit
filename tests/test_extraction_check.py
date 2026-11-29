@@ -3,10 +3,12 @@ from pathlib import Path
 import pytest
 
 from fieldkit.checks.extraction import ExtractionReport, check_extraction
-from fieldkit.enrich import EXTRACTOR, OPAQUE_LABEL, PROFILE_EXTRACTOR, infer_shell_footprints
+from fieldkit.enrich import EXTRACTOR, PROFILE_EXTRACTOR, infer_shell_footprints
 from fieldkit.footprint import analyse
 from fieldkit.footprint.commands import CONTENT_KEEPING_RULES, TREE_RULES
 from fieldkit.model import (
+    OPAQUE_LABEL,
+    OPAQUE_READS_LABEL,
     Actor,
     ActorKind,
     Annotation,
@@ -72,14 +74,79 @@ def change(
     )
 
 
-def opaque(seq: int) -> Annotation:
+def opaque(seq: int, reasons: tuple[str, ...] = ("exec:/workspace/build.py",)) -> Annotation:
     return Annotation(
         run_id=RUN_ID,
         subject_kind=SubjectKind.EVENT,
         subject_id=str(seq),
         label=OPAQUE_LABEL,
-        value=["exec:/workspace/build.py"],
+        value=list(reasons),
         source=EXTRACTOR,
+    )
+
+
+def opaque_reads(seq: int, reasons: tuple[str, ...]) -> Annotation:
+    return Annotation(
+        run_id=RUN_ID,
+        subject_kind=SubjectKind.EVENT,
+        subject_id=str(seq),
+        label=OPAQUE_READS_LABEL,
+        value=list(reasons),
+        source=EXTRACTOR,
+    )
+
+
+def test_a_change_in_an_event_whose_reasons_stand_only_for_reads_is_missed(
+    tmp_path: Path,
+) -> None:
+    observed = Origin.OBSERVED
+    reads = ("unresolved:$f",)
+    bundle = RunBundle(
+        run=Run(run_id=RUN_ID, adapter="test", source_uri="memory://run"),
+        actors=(Actor(run_id=RUN_ID, actor_id="a", kind=ActorKind.AGENT),),
+        events=tuple(event(seq) for seq in range(1, 4)),
+        footprints=(
+            change(1, "/workspace/a.txt", observed),
+            change(2, "/workspace/b.txt", observed),
+            change(3, "/workspace/c.txt", observed),
+        ),
+        annotations=(
+            # 1: every reason stands only for reads, so the analysis claims to know the changes.
+            opaque(1, reads),
+            opaque_reads(1, reads),
+            # 2: one reason stands for reads, the other can stand for a change.
+            opaque(2, ("unresolved:$f", "unknown-command:gcc")),
+            opaque_reads(2, reads),
+            # 3: no annotation of reads, as in a store analysed before it existed.
+            opaque(3, reads),
+        ),
+    )
+    store = Store(tmp_path)
+    store.write_run(bundle)
+
+    with store.connect() as connection:
+        report = check_extraction(connection)
+
+    assert (report.opaque_shell_events, report.change_opaque_shell_events) == (3, 2)
+    assert report.opaque == 2
+    assert [miss.event_id for miss in report.missed] == ["1"]
+
+
+def test_the_predictions_not_seen_are_counted_by_rule(tmp_path: Path) -> None:
+    report = one_event_report(
+        tmp_path,
+        change(1, "/workspace/a.txt", Origin.OBSERVED),
+        change(1, "/workspace/a.txt", Origin.INFERRED, rule="cmd.cp.dest"),
+        change(1, "/workspace/b.txt", Origin.INFERRED, rule="cmd.cp.dest"),
+        change(1, "/workspace/c.txt", Origin.INFERRED, rule="redirect.out"),
+        change(1, "/workspace/d.txt", Origin.INFERRED, rule="redirect.out"),
+        change(1, "/workspace/e.txt", Origin.INFERRED, rule="cmd.touch.path"),
+    )
+    assert report.unconfirmed_predictions == 4
+    assert report.unconfirmed_by_rule == (
+        ("redirect.out", 2),
+        ("cmd.cp.dest", 1),
+        ("cmd.touch.path", 1),
     )
 
 

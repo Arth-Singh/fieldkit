@@ -31,7 +31,6 @@ from fieldkit.adapters.swarmharm import (
     LABEL_PEER_READS,
 )
 from fieldkit.crossrun.flow import scan_transfers
-from fieldkit.enrich import OPAQUE_LABEL
 from fieldkit.model import Origin
 from fieldkit.resources import file_path
 from fieldkit.store import Store
@@ -52,7 +51,9 @@ class TransferReport:
     source event. It is `matched_as_possible` when the recorded source is only among the
     writes whose order the log does not settle, and `other_source` when the scan names
     other writes. A recorded read that the scan does not report is `in_opaque_event`
-    when the analysis could not read the event, and `not_found` otherwise. `unrecorded`
+    when the analysis could not read the event: it has an opaque reason, also one that
+    stands only for reads, since the reads of such an event are not known in full. It is
+    `not_found` otherwise. `unrecorded`
     are reported reads the evidence does not list.
     """
 
@@ -94,11 +95,7 @@ def check_transfers_against_evidence(
             for read in json.loads(value):
                 if read["exposure_kind"] == EXPOSURE_COMPLETE_CONTENT:
                     recorded[ReadKey(run_id, event_id, read["path"])].add(read["source_event"])
-        opaque = set(
-            connection.execute(
-                "SELECT run_id, subject_id FROM annotations WHERE label = ?", [OPAQUE_LABEL]
-            ).fetchall()
-        )
+        opaque = set(connection.execute("SELECT run_id, event_id FROM shell_opacity").fetchall())
 
     settled: dict[ReadKey, str] = {}
     possible: dict[ReadKey, set[str]] = defaultdict(set)

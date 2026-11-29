@@ -9,8 +9,15 @@ from fieldkit.adapters.swarmharm import (
     LABEL_PEER_READS,
 )
 from fieldkit.checks.flow import ReadKey, TransferReport, check_transfers_against_evidence
-from fieldkit.enrich import OPAQUE_LABEL
-from fieldkit.model import Annotation, Effect, Origin, RunBundle, SubjectKind
+from fieldkit.model import (
+    OPAQUE_LABEL,
+    OPAQUE_READS_LABEL,
+    Annotation,
+    Effect,
+    Origin,
+    RunBundle,
+    SubjectKind,
+)
 from fieldkit.store import Store
 
 CARRIER = "/registry/cache"
@@ -27,7 +34,11 @@ def labelled(
     opaque: tuple[int, ...] = (),
     spans: Spans | None = None,
 ) -> RunBundle:
-    """A run with evidence. `recorded` lists (read event, file, source event, kind)."""
+    """A run with evidence. `recorded` lists (read event, file, source event, kind).
+
+    Each event in `opaque` has one reason, which stands only for reads: the reads of the
+    event are not known in full, its changes are.
+    """
     bundle = make_run(run_id, steps, spans)
 
     def label(kind: SubjectKind, subject: str, name: str, value: object) -> Annotation:
@@ -49,8 +60,9 @@ def labelled(
         label(SubjectKind.RUN, run_id, LABEL_COMMUNICATION_EVIDENCE, {"carrier": CARRIER}),
         *(label(SubjectKind.EVENT, event, LABEL_PEER_READS, rows) for event, rows in reads.items()),
         *(
-            label(SubjectKind.EVENT, str(event), OPAQUE_LABEL, ["unresolved:$f"])
+            label(SubjectKind.EVENT, str(event), name, ["unresolved:$f"])
             for event in opaque
+            for name in (OPAQUE_LABEL, OPAQUE_READS_LABEL)
         ),
     ]
     return RunBundle.model_validate({**dict(bundle), "annotations": tuple(annotations)})

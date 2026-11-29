@@ -260,24 +260,33 @@ def coverage_command(
     typer.echo(f"shell commands                       {found.shell_events}")
     unread = f"{found.opaque_events}{_share(found.opaque_share)}"
     typer.echo(f"  the analysis cannot fully read     {unread}")
+    known = found.shell_events - found.change_opaque_events
+    typer.echo(f"  changes known in full              {known}{_share(found.changes_known_share)}")
     typer.echo("footprints, by how the tool knows them")
     for origin, count in found.footprints_by_origin.items():
         typer.echo(f"  {origin:<34} {count}")
     if found.families:
-        typer.echo("reasons, by family (an event counts once for each of its reasons)")
+        typer.echo(
+            "reasons, by family (an event counts once for each of its reasons): events, "
+            "of them where it can hide a change"
+        )
         for item in found.families:
-            typer.echo(f"  {item.reason:<34} {item.events}")
+            typer.echo(f"  {item.reason:<34} {item.events:>7} {item.change_events:>7}")
         shown = min(reasons, len(found.reasons))
         typer.echo(f"reasons, the {shown} most common of {len(found.reasons)}")
         for item in found.reasons[:reasons]:
-            typer.echo(f"  {item.reason:<34} {item.events}")
+            typer.echo(f"  {item.reason:<34} {item.events:>7} {item.change_events:>7}")
     if run is None and found.by_run:
         typer.echo(
-            f"runs with the largest share of opaque commands ({min(runs, len(found.by_run))})"
+            "runs with the largest share of commands whose changes are not known "
+            f"({min(runs, len(found.by_run))})"
         )
         for entry in found.by_run[:runs]:
-            share = _share(entry.opaque_share)
-            typer.echo(f"  {entry.run_id}  {entry.opaque_events} of {entry.shell_events}{share}")
+            share = _share(entry.change_opaque_share)
+            typer.echo(
+                f"  {entry.run_id}  {entry.change_opaque_events} of {entry.shell_events}{share}"
+                f", {entry.opaque_events} opaque"
+            )
 
 
 @app.command("rules")
@@ -333,12 +342,17 @@ def check_extraction_command(
     show_missed: Annotated[
         int, typer.Option("--show-missed", help="Number of missed changes to print.")
     ] = 20,
+    show_rules: Annotated[
+        int,
+        typer.Option("--show-rules", help="Rules to print with their predictions not seen."),
+    ] = 10,
 ) -> None:
     """Score predicted footprints against the file changes the environment recorded."""
     with Store(store).connect() as connection:
         report = check_extraction(connection)
     typer.echo(f"shell events                 {report.shell_events}")
     typer.echo(f"  flagged opaque             {report.opaque_shell_events}")
+    typer.echo(f"    can hide a change        {report.change_opaque_shell_events}")
     typer.echo(f"observed file changes        {report.changes}")
     typer.echo(f"  explained                  {report.explained} ({report.explained_share:.1%})")
     typer.echo(f"    by static analysis       {report.explained_static}")
@@ -347,6 +361,8 @@ def check_extraction_command(
     typer.echo(f"  missed                     {len(report.missed)}")
     typer.echo(f"left out as ambiguous        {report.ambiguous_changes}")
     typer.echo(f"predicted changes not seen   {report.unconfirmed_predictions}")
+    for rule, count in report.unconfirmed_by_rule[:show_rules]:
+        typer.echo(f"  {rule:<26} {count}")
     for miss in report.missed[:show_missed]:
         command = " ".join(miss.command.split())[:160]
         typer.echo(f"MISSED {miss.run_id} event {miss.event_id} {miss.effect} {miss.resource}")
