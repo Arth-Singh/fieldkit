@@ -1119,6 +1119,26 @@ Limits of this result, in order of weight:
   directory of its sandbox, so since a relative path without a known directory is
   unknown, every shell command of an Inspect run was opaque. A proven directory wins over
   a declared one, and a conflict stops the ingest.
+- 2026-11-29: `fieldkit reanalyse` runs the shell analysis again on a stored run, without
+  the raw logs (`Store.read_run` reads a run back; the records of the analysis are taken
+  away first). With unchanged code it gave every table of seven stores back row for row
+  (SwarmHarm 527 runs, SwarmForm 64 and 4, company 5, two stores of local session logs). A
+  run analysed with a profile that `--profiles` does not declare stops the command before
+  it writes, since the profile's footprints would be lost silently.
+- 2026-11-29: a crash of tree-sitter-bash on Linux, found by the hypothesis test of
+  arbitrary text on the Linux wheel: `{` and U+EE563 crashed 15 of 20 fresh processes, with
+  every release pair back to tree-sitter 0.24.0 and tree-sitter-bash 0.23.3, and not on
+  macOS. All crashes in scans of every code point were on unassigned ones. The parser now
+  gets unassigned and private-use characters as assigned symbols of the same UTF-8 length;
+  four scans of every code point through the analysis on Linux gave no crash.
+- 2026-11-29: Linux wheels. `scripts/build-wheels.sh` cross-compiles manylinux2014 wheels
+  for x86_64 and aarch64 with zig. The x86_64 wheel with the fix above passed the full
+  suite on Ubuntu 24.04 (glibc 2.39); the aarch64 wheel is checked by auditwheel only.
+- 2026-11-29: the commands that read a store refuse a folder without one (a typo read as
+  an empty store, and check V1 then printed an explained share of 100%). Errors in input
+  print as one line with exit code 1 (`FIELDKIT_DEBUG=1` keeps the traceback), and
+  tracebacks never show local variables. Each write of a store table has its own temporary
+  file, so two writers of one run cannot mix their files.
 
 ## 12. Sources
 
