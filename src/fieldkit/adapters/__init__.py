@@ -19,7 +19,15 @@ class Adapter(Protocol):
     name: str
 
     def load(self, location: Path, *, run_id: str, source_uri: str) -> RunBundle:
-        """Read the files of one run under `location` and return its records."""
+        """Read the files of one run under `location` and return its records.
+
+        The files can be cut off, half written, of a newer version of their format, or
+        written by an agent under test. A file that the adapter cannot read, or whose
+        content does not have the shape that the adapter declares, raises `ValueError`
+        with a message that names the file, and the line, row or field where it can, and
+        says what is wrong. A required file that is absent raises `FileNotFoundError` with
+        its path. No other error comes out. `fieldkit.adapters.files` has the readers.
+        """
         ...
 
 
