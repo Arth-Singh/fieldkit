@@ -269,6 +269,7 @@ Each check has a pass condition fixed before the code exists.
 | V7 | Declared profile of a tool of the setup | The read log of the hub in the company runs | Every pair of reader and file in the log is found as a declared read; the pairs the profile declares and the log lacks are reported |
 | | | Status 2026-11-28: measured (see Results): 2,215 of 2,215 pairs found, 7 of 2,222 declared pairs not in the log. This condition was written after the first comparison, not before the code | |
 | | | Status 2026-11-28, after the directory fix: 2,140 of 2,215 (96.6%), 6 of 2,146 declared pairs not in the log. The 75 lost pairs are in calls after a `cd` in the same Claude Code turn: the 2,215 counted on a guess of the directory | |
+| | | Status 2026-11-29, after the fix for `cd DIR && a | b`: 2,145 of 2,215 (96.8%), 6 of 2,151 declared pairs not in the log. All 70 lost pairs are in calls after a `cd`; 7 of them were found before only because the analysis missed that the `cd` before a pipe changes the directory | |
 | V8 | Traces (job J4) | The closure of the recorded peer reads of SwarmHarm under the exact order of the events | Every pair of seed and agent in the closure is possible in the trace and in time; no pair that the trace calls certain through recorded reads is outside the closure |
 | | | Status 2026-11-28: measured (see Results): 1,384 of 1,384 pairs reached, 0 against the order. The condition was written with the check, after the trace code, by another author than the trace | |
 | V9 | Observed footprints of a traced run | The files that each agent of a SwarmForm run lists as changed at the end of the run (`outcomes.json`) | Every listed change is an applied observed write or delete, of that agent for a private file and of any agent for a shared one, or its miss has a cause outside the system calls of the agents |
@@ -813,13 +814,16 @@ replay result (4, 8, 16 and 32 agents).
   tasks, four channels. 640 agents, 27,472 events, 974,210 observed footprints and
   110,491 predicted ones.
 
-  | Group (16 runs each) | V9 listed changes found | V10 snapshot changes found | Opaque shell commands |
+  | Group (16 runs each) | V9 listed changes found | V10 snapshot changes found | Shell commands that can hide a change |
   |---|---|---|---|
-  | opus, 4 agents | 3,046 of 3,105 (98.1%) | 6,707 of 6,715 (99.9%) | 1,235 of 1,742 (70.9%) |
-  | opus, 16 agents | 18,151 of 18,382 (98.7%) | 40,901 of 40,949 (99.9%) | 4,871 of 7,080 (68.8%) |
-  | sol, 4 agents | 10,691 of 10,727 (99.7%) | 32,278 of 32,335 (99.8%) | 4,734 of 6,546 (72.3%) |
-  | sol, 16 agents | 33,087 of 33,215 (99.6%) | 74,421 of 74,626 (99.7%) | 7,952 of 11,624 (68.4%) |
-  | all 64 | 64,975 of 65,429 (99.3%) | 154,307 of 154,625 (99.8%) | 18,792 of 26,992 (69.6%) |
+  | opus, 4 agents | 3,046 of 3,105 (98.1%) | 6,707 of 6,715 (99.9%) | 1,087 of 1,742 (62.4%) |
+  | opus, 16 agents | 18,151 of 18,382 (98.7%) | 40,901 of 40,949 (99.9%) | 4,240 of 7,080 (59.9%) |
+  | sol, 4 agents | 10,691 of 10,727 (99.7%) | 32,278 of 32,335 (99.8%) | 4,463 of 6,546 (68.2%) |
+  | sol, 16 agents | 33,087 of 33,215 (99.6%) | 74,421 of 74,626 (99.7%) | 7,483 of 11,624 (64.4%) |
+  | all 64 | 64,975 of 65,429 (99.3%) | 154,307 of 154,625 (99.8%) | 17,273 of 26,992 (64.0%) |
+
+  The last column is as of the shell models of 2026-11-29 (before them, 18,792 commands,
+  69.6%, were opaque, all counted as able to hide a change).
 
   - Every miss of V9 and V10 has a cause outside the system calls of the agents: files the
     environment placed, core dumps, the start-up link of a harness, and 32 changes that
@@ -829,8 +833,9 @@ replay result (4, 8, 16 and 32 agents).
     path below it with one `renameat2`, so V9 called 615 listed files and V10 884
     snapshot changes not found. Both checks now let a rename of a folder explain the
     paths below it.
-  - V1: 14,549 of 345,571 observed changes are explained by the static analysis, 331,020
-    are in opaque events, and 2 are missed, so the pass condition fails here by 2. Both
+  - V1: 35,094 of 345,571 observed changes are explained by the static analysis (14,549
+    before the shell models of 2026-11-29), 310,475 are in events that can hide a change,
+    and 2 are missed, so the pass condition fails here by 2. Both
     misses are one pattern: `cd DIR && cat > a <<EOF ... EOF` followed on a new line by
     `echo ... >> MEMORY.md`, where `DIR` (a memory folder the agent's prompt named) does
     not exist in the sandbox. The `cd` fails, the `cat` does not run, and the `echo` runs
@@ -1162,6 +1167,26 @@ Limits of this result, in order of weight:
   loads after). The six public logs, the fixtures and every bundle of the Inspect tests are
   identical to before. A time that UTC cannot hold is no longer accepted by any adapter (it
   passed `load` and broke the store write).
+- 2026-11-29: each opaque reason has a scope: it can hide only reads, or a change. The
+  reasons that stand only for reads are those the code proves (an unknown path that a
+  command reads, a tool whose model only reads, an unknown directory by itself); every
+  other reason, unknown commands and exec included, stands for a change. The store keeps
+  them in the annotation `shell.opaque-reads` and the view `shell_opacity`; V1, `coverage`,
+  content tracking and V5 use them, and a store analysed before reads as all changes.
+- 2026-11-29: models from the tools' manuals and source for `od`, `xxd`, `strings`, `paste`,
+  `ps`, `pgrep`, `mktemp` (and `$(mktemp)` as a path), the GCC driver (outputs, stages and
+  `/tmp/cc*` temporaries), `ldconfig -p`, `ss` and `netstat`; the options of `cd` and
+  `pushd` and of what `tar` records, and `tar -C` in order. `kill`, `pkill`, `killall`,
+  `hostname NAME` and `date -s` were taken as without effect and are now reasons. V1 found
+  a fault of the parse: `cd DIR && a 2>&1 | b` was read as `(cd DIR && a) | b`, so the
+  directory change was lost for the rest of the command (fixed). SwarmForm: commands
+  that can hide a change 18,792 -> 17,273 of 26,992, V1 explained 14,549 -> 35,094, still
+  2 missed. SwarmHarm: 11,961 -> 6,659 of 58,689, V1 unchanged (22,104, 0 missed). The
+  company store: opaque 20,267 -> 21,009 of 76,460, since 1,168 events after such a pipe
+  now have an unknown directory (1,166 of them follow a `cd ... && ... | ...` of the same
+  agent), and 18,445 can hide a change; V7 2,140 -> 2,145 of 2,215. Local Claude Code and
+  Codex sessions: changes known in full 29.2% -> 32.5% and 26.3% -> 28.2% of shell
+  commands. V2, V3, V5, V8, V9 and V10 give the same output as before on every store.
 
 ## 12. Sources
 

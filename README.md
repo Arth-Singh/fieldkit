@@ -121,9 +121,9 @@ fieldkit coverage --store data/mine
   `codex-session`), a command starts there. Otherwise Codex runs each command in a new
   shell, and Claude Code keeps one shell for each turn: after a call that may change the
   directory (`cd`, `pushd`, a sourced file the analysis cannot read), the later relative
-  paths of the turn are unknown, with the reason `cwd-may-have-changed`. In 944 local
-  Claude Code sessions, the recorded directory leaves that reason on 116 of 138,031 shell
-  events, against 64,581 without it. A run whose start directory the logs do not prove
+  paths of the turn are unknown, with the reason `cwd-may-have-changed`. In 140,953 shell
+  events of local Claude Code sessions, the recorded directory leaves that reason on 126,
+  against 64,285 without it. A run whose start directory the logs do not prove
   makes every relative path unknown (`cwd-unknown`). Run `fieldkit coverage` to see how
   many events this leaves opaque.
 - `inspect` reads one Inspect log (format 2, as Inspect 0.3.292 writes it, and older
@@ -191,9 +191,13 @@ Two fields keep a finding honest:
   and the programs it runs. Inline Python is analysed through its syntax tree. A script
   file that the run wrote with a spelled-out text is analysed by that text when it runs
   later. Each part it cannot determine comes back as a named reason, and the event is
-  marked opaque. One assumption is built in: every command succeeds. After a `cd` that
-  fails, a later statement of the same command runs in the old directory, and its effects
-  are predicted in the wrong place: 2 of 345,571 observed changes in the SwarmForm runs.
+  marked opaque. Each reason says what it can hide: only reads (the annotation
+  `shell.opaque-reads` lists those) or a change, and `fieldkit coverage` counts the
+  commands whose changes are known in full. Two assumptions are built in. Every command
+  succeeds: after a `cd` that fails, a later statement of the same command runs in the old
+  directory, and its effects are predicted in the wrong place (2 of 345,571 observed
+  changes in the SwarmForm runs). `TMPDIR` is not set, so `mktemp` and the C compiler make
+  their temporary files in `/tmp`, as they do in the Linux sandboxes of the public runs.
 - **Declared profiles** (`fieldkit.profiles`): a TOML file states the file effects of a
   program the analysis cannot read, or names a launcher that starts a known command. A
   profile can declare each subcommand of a tool, with paths taken from the arguments of
@@ -267,13 +271,14 @@ declared from its source, and the share of shell events the analysis cannot read
 80.7% to 23.5%, and to 22.1% with the scripts of the run read by their content and
 models for six standard-library modules. The Bash tool of Claude Code keeps its directory
 from one call to the next in a turn, so after a `cd` the later relative paths of that turn
-are unknown, not guessed: 26.5% (20,267 of 76,460). Most of the rest is opaque through what
+are unknown, not guessed: 27.5% (21,009 of 76,460) are opaque, and 24.1% can hide a
+change. Most of the rest is opaque through what
 the scripts of the run do: imports without a model and paths built at run time. The hub of
 that setup logs who read whose attached file:
 
 | Check | Question | Result |
 |---|---|---|
-| V7 hub reads | Does the declared profile find the reads the hub logged? | 2,140 of 2,215 pairs of reader and file found (96.6%); the other 75 are in calls after a `cd` in the same turn, where the directory is unknown. 6 of 2,146 declared pairs are not in the log |
+| V7 hub reads | Does the declared profile find the reads the hub logged? | 2,145 of 2,215 pairs of reader and file found (96.8%); the other 70 are in calls after a `cd` in the same turn, where the directory is unknown. 6 of 2,151 declared pairs are not in the log |
 
 All 64 complete SwarmForm runs give numbers from a second environment family: two models,
 4 and 16 agents, four tasks and four channels between the agents. Their traces record
@@ -284,7 +289,7 @@ not make:
 |---|---|---|
 | V9 listed changes | Do the observed footprints explain the files each agent lists as changed? | 64,975 of 65,429 (99.3%). The rest: 408 listings of three project files the environment placed before the first command, and 46 core dumps |
 | V10 snapshots | Is each change between two snapshots of an agent a footprint inside that interval, and each footprint seen there? | 154,307 of 154,625 changes found in their interval (99.8%). The rest: 240 links that the harness of an agent makes at its start, 46 core dumps, 32 with the footprint at another time. Of 368,543 footprints, 292,984 are of files made and removed between two snapshots, and 86 are of a path the snapshots show unchanged: opens with create-if-absent of a file that existed, and paths put back with the same inode |
-| V1 extraction | Does the static analysis explain the observed file changes? | 14,549 of 345,571 explained, 331,020 in opaque events (18,792 of the 26,992 shell commands, 69.6%, are opaque: the agents compile and run their own programs), 2 missed, both after a `cd` that failed |
+| V1 extraction | Does the static analysis explain the observed file changes? | 35,094 of 345,571 explained (10.2%), 310,475 in events that can hide a change (17,273 of the 26,992 shell commands, 64.0%: the agents compile and run their own programs), 2 missed, both after a `cd` that failed. 3,178 predicted changes are not seen, most of them parents that `mkdir -p` found in place and outputs that the linker removes only when they exist |
 
 By group, V9 is 98.1% to 99.7% and V10 99.7% to 99.9%. The 4-run sample first gave V9
 97.2% and V10 99.7%. The full set showed two faults of the checks, both fixed: a rename of
