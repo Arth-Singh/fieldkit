@@ -120,6 +120,11 @@ def find_leaks(root: Path, secrets: Iterable[str]) -> list[tuple[str, str]]:
     other = [text for text in texts if not _HEX.fullmatch(text)]
     other_blob = "\n".join(other)
     raw = raw_bytes(root)
+    grams = {
+        data[start : start + RAW_MIN_LENGTH]
+        for data in raw.values()
+        for start in range(len(data) - RAW_MIN_LENGTH + 1)
+    }
     leaks = []
     for secret in secrets:
         if not secret:
@@ -131,7 +136,7 @@ def find_leaks(root: Path, secrets: Iterable[str]) -> list[tuple[str, str]]:
                 if secret in text
                 for where in sorted(places)
             )
-        if len(secret) >= RAW_MIN_LENGTH:
-            encoded = secret.encode()
+        encoded = secret.encode()
+        if len(encoded) >= RAW_MIN_LENGTH and encoded[:RAW_MIN_LENGTH] in grams:
             leaks.extend((secret, where) for where, data in raw.items() if encoded in data)
     return leaks
