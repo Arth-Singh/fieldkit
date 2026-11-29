@@ -5859,6 +5859,34 @@ FUZZ_LAUNCHERS: Launchers = [("**/py", "python3"), ("**/rel", "bash"), ("/abs/*"
 KEEPS_DOLLAR = re.compile(r"""['"\\]|\$(?![A-Za-z0-9_{(@*#?!$-])""")
 
 
+# The families of the reasons that can stand only for reads: an unknown path or directory, a
+# path that Python builds at run time, an option of a tool that only reads, a module or filter
+# file of jq. A reason of any other family always stands for a change.
+READ_ONLY_FAMILIES = (
+    "unresolved:",
+    "cwd-unknown",
+    "cwd-may-have-changed",
+    "python:dynamic-path",
+    "unmodelled-option:",
+    "jq:",
+)
+# The reasons that never stand only for reads: a program that the analysis does not know or
+# whose content may not be the one it read, and a part of the source it could not read.
+CHANGE_FAMILIES = (
+    "unknown-command:",
+    "exec:",
+    "script-may-have-changed:",
+    "python:import-shadowed:",
+    "python:subprocess",
+    "python:dynamic-exec",
+    "parse-error",
+    "unmodelled:",
+    "nesting-limit",
+    "analysis-limit",
+    "internal-error",
+)
+
+
 def check_invariants(
     command: str,
     cwd: str,
@@ -5876,6 +5904,12 @@ def check_invariants(
         assert effect.rule
     assert len(set(result.effects)) == len(result.effects)
     assert len(set(result.opaque)) == len(result.opaque)
+    # A reason stands only for reads where the code that gives it proves it.
+    assert set(result.opaque_reads) <= set(result.opaque)
+    assert set(result.hidden_changes) == set(result.opaque) - set(result.opaque_reads)
+    for reason in result.opaque_reads:
+        assert reason.startswith(READ_ONLY_FAMILIES), reason
+        assert not reason.startswith(CHANGE_FAMILIES), reason
     for call in result.calls:
         assert f"exec:{call.program}" in result.opaque
         assert call.program.startswith("/")
@@ -5890,11 +5924,14 @@ def check_invariants(
         # A content is the text of a file that the command wrote.
         assert path in written
         assert set(file.doubts) <= reasons
+        # A read cannot change the file again.
+        assert not set(file.doubts) & set(result.opaque_reads)
     doubted = {f"script-may-have-changed:{doubt.path}" for doubt in result.doubts}
     assert doubted == {r for r in reasons if r.startswith("script-may-have-changed:")}
     for doubt in result.doubts:
         assert doubt.reasons
         assert set(doubt.reasons) <= reasons
+        assert not set(doubt.reasons) & set(result.opaque_reads)
     executed = {e.path for e in result.effects if e.effect is X}
     assert set(result.given_runs) <= set(files or {}) & executed
     for directory in result.module_directories:

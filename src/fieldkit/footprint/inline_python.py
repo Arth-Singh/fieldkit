@@ -75,6 +75,16 @@ Soundness rests on these rules:
    `sys.path_importer_cache` adds the reason: they hold the modules and the objects that
    load them, so they give a way to every call.
 
+What a reason can stand for (see `fieldkit.footprint.scope`). `python:dynamic-path` stands only
+for reads where the call can only read the path it does not know: `open` and the openers of
+modelled modules with a constant mode that only reads, a call that reads a file
+(`hashlib.file_digest`, `ElementTree.parse`, ...), a call with one path and a read effect
+(`os.listdir`, `os.stat`, ...), the source of a call with two paths whose source it reads, a
+search with `glob`, a method of `pathlib.Path` that reads (`read_text`, `exists`, `iterdir`,
+...) on a path that is not known, the files that `argparse` reads for `fromfile_prefix_chars`,
+and the reads with a relative path that the source makes after it changes its directory. Each
+other reason, `python:dynamic-path` in any other place among them, can stand for a change.
+
 A module in `_PURE_MODULES` is taken to have no file, process or network effect of its own.
 The calls of these modules that have one are modelled or reported: `io.open`, `io.FileIO`,
 `io.open_code`, `argparse.FileType`, the `main` of `ast`, `base64` and `json.tool`,
@@ -168,6 +178,7 @@ from string import Formatter
 from types import ModuleType
 from urllib.parse import urlsplit
 
+from fieldkit.footprint.scope import Hides, Reasons, hides_for
 from fieldkit.model import Effect
 from fieldkit.resources import directories_above
 
@@ -238,9 +249,10 @@ class PythonCommand:
 class PythonAnalysis:
     """The result of `analyse_python`.
 
-    `modules` are the top-level names of the modules that the source imports without a
-    reason, each one time. `changes_directory` is true when the source can change its
-    working directory.
+    `opaque_reads` are the reasons in `opaque` that stand only for reads (see
+    `fieldkit.footprint.scope`). `modules` are the top-level names of the modules that the
+    source imports without a reason, each one time. `changes_directory` is true when the
+    source can change its working directory.
     """
 
     effects: tuple[PythonEffect, ...]
@@ -249,6 +261,7 @@ class PythonAnalysis:
     commands: tuple[PythonCommand, ...]
     modules: tuple[str, ...] = ()
     changes_directory: bool = False
+    opaque_reads: tuple[str, ...] = ()
 
 
 # The modules that Python has loaded before it puts a directory of the run on its import path.
@@ -1126,6 +1139,19 @@ _PATH_PURE_METHODS = frozenset(
 # counted only with one argument, because `str.replace` takes two. `group` and `owner` are
 # left out, because they are common methods of other objects, such as a regular expression match.
 _FILE_METHOD_NAMES = (frozenset(_PATH_METHODS) - {"group", "owner"}) | _PATH_MOVE_METHODS | {"open"}
+
+
+def _path_method_hides(method: str) -> Hides:
+    """Return what a file method on a receiver that is not known can hide.
+
+    A method of `pathlib.Path` that only reads the path hides a read. No object of a modelled
+    module has a method of that name (`_EFFECT_METHODS`). Every other method hides a change:
+    `open` too, since the position of its mode depends on the class of the receiver.
+    """
+    effect = _PATH_METHODS.get(method)
+    return Hides.READS if effect is not None and effect[0] is Effect.READ else Hides.CHANGES
+
+
 _TEXT_METHODS = frozenset(
     {
         "format",
@@ -1520,7 +1546,9 @@ class _Analyser:
         self._arguments = argv
         self._file = file
         self._effects: dict[PythonEffect, None] = {}
-        self._opaque: dict[str, None] = dict.fromkeys(self._bindings.opaque)
+        self._opaque = Reasons()
+        for reason in self._bindings.opaque:
+            self._opaque.add(reason, Hides.CHANGES)
         self._hosts: dict[str, None] = {}
         self._commands: dict[PythonCommand, None] = {}
         self._changes_directory = False
@@ -1566,7 +1594,8 @@ class _Analyser:
                 and node.attr == _ARGUMENT_FILES_NAME
                 and not isinstance(node.ctx, ast.Load)
             ):
-                self._add_opaque(OPAQUE_DYNAMIC_PATH)
+                # The parser reads each file that an argument names after the prefix.
+                self._add_opaque(OPAQUE_DYNAMIC_PATH, Hides.READS)
         for call in calls:
             qualified = self._qualified_name(call.func)
             if qualified in _PROCESS_CALLS:
@@ -1836,17 +1865,20 @@ class _Analyser:
         commands = list(self._commands)
         if self._changes_directory:
             # After `os.chdir` a relative path no longer refers to the caller's directory.
-            if any(not effect.path.startswith("/") for effect in effects):
-                self._opaque.setdefault(OPAQUE_DYNAMIC_PATH)
+            relative = [effect.effect for effect in effects if not effect.path.startswith("/")]
+            if relative:
+                only_reads = all(effect is Effect.READ for effect in relative)
+                self._opaque.add(OPAQUE_DYNAMIC_PATH, Hides.READS if only_reads else Hides.CHANGES)
             effects = [effect for effect in effects if effect.path.startswith("/")]
             commands = list(dict.fromkeys(map(_without_known_directory, commands)))
         return PythonAnalysis(
             effects=tuple(effects),
-            opaque=tuple(self._opaque),
+            opaque=self._opaque.all(),
             hosts=tuple(self._hosts),
             commands=tuple(commands),
             modules=self._bindings.modules,
             changes_directory=self._changes_directory,
+            opaque_reads=self._opaque.reads(),
         )
 
     # -- names and values ---------------------------------------------------------------
@@ -2123,20 +2155,24 @@ class _Analyser:
 
     # -- recording ----------------------------------------------------------------------
 
-    def _add_opaque(self, reason: str) -> None:
-        self._opaque.setdefault(reason)
+    def _add_opaque(self, reason: str, hides: Hides = Hides.CHANGES) -> None:
+        self._opaque.add(reason, hides)
 
     def _add_effect(self, path: str, effect: Effect, rule: str, *, is_glob: bool = False) -> None:
         if path:
             self._effects.setdefault(PythonEffect(path, effect, rule, is_glob))
 
-    def _path(self, node: ast.expr | None) -> str | None:
-        """Return the constant path of an argument and report an argument that is not one."""
+    def _path(self, node: ast.expr | None, effect: Effect) -> str | None:
+        """Return the constant path of an argument and report an argument that is not one.
+
+        `effect` is what the call does with the path. A path that is not known hides a read
+        for `Effect.READ` and a change for any other effect.
+        """
         if node is None:
             return None
         text = self._evaluate_text(node)
         if text is None:
-            self._add_opaque(OPAQUE_DYNAMIC_PATH)
+            self._add_opaque(OPAQUE_DYNAMIC_PATH, hides_for(effect))
         return text
 
     def _can_be_path(self, node: ast.expr | None) -> bool:
@@ -2220,7 +2256,7 @@ class _Analyser:
         elif qualified in _HTTP_CONNECTIONS:
             self._add_host(_argument(call, 0, "host"))
         elif self._is_unbound_path_method(qualified):
-            self._add_opaque(OPAQUE_DYNAMIC_PATH)
+            self._add_opaque(OPAQUE_DYNAMIC_PATH, _path_method_hides(qualified.rpartition(".")[2]))
         elif self._has_no_model(qualified):
             self._add_opaque(f"python:unmodelled-call:{qualified}")
 
@@ -2248,19 +2284,20 @@ class _Analyser:
         return owner in _PATH_CLASSES and method in _FILE_METHOD_NAMES
 
     def _write(self, node: ast.expr, rule: str) -> None:
-        path = self._path(node)
+        path = self._path(node, Effect.WRITE)
         if path is not None:
             self._add_effect(path, Effect.WRITE, rule)
 
     def _builtin_open(self, call: ast.Call) -> None:
         if _has_dynamic_arguments(call):
+            # The mode can be one of the arguments.
             self._add_opaque(OPAQUE_DYNAMIC_PATH)
             return
         target = _argument(call, 0, "file")
         if isinstance(target, ast.Constant) and isinstance(target.value, int):
             # An integer is an open file descriptor such as standard input, not a path.
             return
-        self._open(call, self._path(target), mode_index=1, rule="python.open")
+        self._open(call, target, mode_index=1, rule="python.open")
 
     def _opener(self, opener: _Opener, call: ast.Call) -> None:
         if _has_dynamic_arguments(call):
@@ -2274,7 +2311,7 @@ class _Analyser:
         if self._can_be_path(target):
             self._open(
                 call,
-                self._path(target),
+                target,
                 mode_index=1,
                 rule=opener.rule,
                 effects_of=_archive_mode_effects if opener.is_archive else _mode_effects,
@@ -2283,30 +2320,41 @@ class _Analyser:
     def _file_call(self, call: ast.Call, index: int, name: str, effect: Effect, rule: str) -> None:
         """Record the effect of a call on the file of one argument, which can be an open file."""
         if _has_dynamic_arguments(call):
-            self._add_opaque(OPAQUE_DYNAMIC_PATH)
+            self._add_opaque(OPAQUE_DYNAMIC_PATH, hides_for(effect))
             return
         target = _argument(call, index, name)
         if self._can_be_path(target):
-            path = self._path(target)
+            path = self._path(target, effect)
             if path is not None:
                 self._add_effect(path, effect, rule)
 
     def _open(
         self,
         call: ast.Call,
-        path: str | None,
+        target: ast.expr | str | None,
         *,
         mode_index: int,
         rule: str,
         effects_of: Callable[[str], tuple[bool, bool]] = _mode_effects,
     ) -> None:
-        """Record the effect of opening `path` with the mode argument of `call`."""
+        """Record the effect of opening a file with the mode argument of `call`.
+
+        `target` is the argument that names the file, or its path when that is known. A path
+        that is not known hides a read when the mode only reads.
+        """
         mode_node = _argument(call, mode_index, "mode")
         if mode_node is None or _is_none(mode_node):
-            mode = "r"
+            mode: str | None = "r"
         elif isinstance(mode_node, ast.Constant) and isinstance(mode_node.value, str):
             mode = mode_node.value
         else:
+            mode = None
+        only_reads = mode is not None and effects_of(mode) == (True, False)
+        if isinstance(target, str):
+            path: str | None = target
+        else:
+            path = self._path(target, Effect.READ if only_reads else Effect.WRITE)
+        if mode is None:
             self._add_opaque(OPAQUE_DYNAMIC_MODE)
             return
         if path is None:
@@ -2320,13 +2368,13 @@ class _Analyser:
     def _one_path_call(self, qualified: str, call: ast.Call) -> None:
         effect, rule = _ONE_PATH_CALLS[qualified]
         if _has_dynamic_arguments(call):
-            self._add_opaque(OPAQUE_DYNAMIC_PATH)
+            self._add_opaque(OPAQUE_DYNAMIC_PATH, hides_for(effect))
             return
         target = _argument(call, 0, "path") or _argument(call, 0, "top")
         if target is None and qualified in _DEFAULT_CURRENT_DIRECTORY:
             self._add_effect(".", effect, rule)
             return
-        path = self._path(target)
+        path = self._path(target, effect)
         if path is None:
             return
         if qualified in _PARENT_MAKING_CALLS:
@@ -2345,10 +2393,10 @@ class _Analyser:
             self._add_opaque(OPAQUE_DYNAMIC_PATH)
             return
         if first_effect is not None:
-            source_path = self._path(source)
+            source_path = self._path(source, first_effect)
             if source_path is not None:
                 self._add_effect(source_path, first_effect, f"{rule}.source")
-        destination_path = self._path(destination)
+        destination_path = self._path(destination, second_effect)
         if destination_path is not None:
             self._add_effect(destination_path, second_effect, f"{rule}.dest")
 
@@ -2356,9 +2404,10 @@ class _Analyser:
         if _has_dynamic_arguments(call) or any(
             keyword.arg not in {"pathname", "recursive"} for keyword in call.keywords
         ):
-            self._add_opaque(OPAQUE_DYNAMIC_PATH)
+            # A search lists directories and does nothing else.
+            self._add_opaque(OPAQUE_DYNAMIC_PATH, Hides.READS)
             return
-        pattern = self._path(_argument(call, 0, "pathname"))
+        pattern = self._path(_argument(call, 0, "pathname"), Effect.READ)
         if pattern is not None:
             self._add_effect(pattern, Effect.READ, "python.glob", is_glob=True)
 
@@ -2476,7 +2525,7 @@ class _Analyser:
         elif isinstance(receiver, _Object):
             self._object_method(receiver.made, method, call)
         elif receiver is None and self._is_file_method(method, call):
-            self._add_opaque(OPAQUE_DYNAMIC_PATH)
+            self._add_opaque(OPAQUE_DYNAMIC_PATH, _path_method_hides(method))
 
     def _is_file_method(self, method: str, call: ast.Call) -> bool:
         if method == "replace":

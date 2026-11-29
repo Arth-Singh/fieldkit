@@ -4,7 +4,14 @@
 variables assigned inside the command, and asks the models in `commands` what each command
 does with its arguments. The result has two parts of equal weight: the effects the analysis
 can determine, and an `opaque` list with one reason for everything it cannot determine. An
-empty `opaque` list means the effects are complete under the assumptions below.
+empty `opaque` list means the effects are complete under the assumptions below. Some reasons
+stand only for reads (`ShellAnalysis.opaque_reads`, see `fieldkit.footprint.scope`): when
+every reason does, each change of the command is among the effects, and only reads are not
+known in full. A path that is not known stands for a read when the command reads it; a
+directory that `cd` goes to and that is not known stands for nothing by itself, since each
+relative path after it has a reason of its own; the arguments of a program file whose known
+content has only reasons that stand for reads stand for reads. Every other reason that the
+walk gives can stand for a change.
 
 Assumptions:
 
@@ -58,9 +65,10 @@ File contents:
 - A content is known until the command changes the file in another way: a write, an append, a
   delete, a move, or a pattern or a directory that reaches the path. A change of the
   attributes of the path (`chmod`, `touch`, `mkdir`) keeps it.
-- Every opaque reason stands for something that can change any file. A file that runs after
-  such a reason is still analysed with the content that is known, and the command has the
-  reason `script-may-have-changed:<path>`.
+- Every opaque reason that can stand for a change stands for something that can change any
+  file. A file that runs after such a reason is still analysed with the content that is
+  known, and the command has the reason `script-may-have-changed:<path>`. A reason that
+  stands only for reads changes no file, so it puts no content in doubt.
 - A write counts only where it runs one time and in sequence. The right side of `&&` is
   such a place: the content that it writes is used as if the left side succeeded. That is
   the first assumption above, which the analysis makes for every effect it reports. When
@@ -70,7 +78,7 @@ File contents:
   of a pipeline or a background job writes is known inside that part and not after it.
   After `exit`, `return`, `break`, `continue`, `exec` or `trap`, the command sets no
   content. The same holds after a background job or a process substitution that changes a
-  file or has an opaque reason.
+  file or has an opaque reason that can stand for a change.
 - Python reads all of its program file before it runs it. A shell reads its program while it
   runs: a shell program that changes its own file has the reason
   `script-may-have-changed:<path>`.
@@ -78,7 +86,8 @@ File contents:
   it: a background job, a process substitution, the handler of `trap`, the command of
   `setsid` without `--wait` and of `sudo -b`, and a program that Python source starts. When
   a file ran in such a job with a known content, and a later statement of the command
-  changes the file or has an opaque reason, the command has the reason
+  changes the file or has an opaque reason that can stand for a change, the command has the
+  reason
   `script-may-have-changed:<path>`: the other content can be the one that ran. A change by a
   later command, while a job of this command still runs the file, is not followed.
 
@@ -141,6 +150,7 @@ from fieldkit.footprint.inline_python import (
     shadowed_modules,
     url_host,
 )
+from fieldkit.footprint.scope import Hides, Reasons, hides_for
 from fieldkit.model import Effect
 from fieldkit.resources import path_matches
 
@@ -337,7 +347,10 @@ class ShellAnalysis:
     """The result of `analyse`.
 
     `effects` are de-duplicated and in first-seen order. `opaque` holds one reason for each
-    thing the analysis could not determine. `hosts` are the network hosts the command contacts.
+    thing the analysis could not determine. `opaque_reads` are the reasons in `opaque` that
+    stand only for reads (see `fieldkit.footprint.scope`); `hidden_changes` are the others.
+    When `hidden_changes` is empty, every change the command makes is among `effects`.
+    `hosts` are the network hosts the command contacts.
     `calls` are the calls of program files that the command makes, each one time, in
     first-seen order. What a program does is not known, so each program also has the reason
     `exec_reason(path)` in `opaque`, one time. A program that the command names with a
@@ -375,6 +388,13 @@ class ShellAnalysis:
     given_runs: tuple[str, ...] = ()
     module_directories: Mapping[str | None, frozenset[str]] = field(default_factory=dict)
     changes_directory: bool = False
+    opaque_reads: tuple[str, ...] = ()
+
+    @property
+    def hidden_changes(self) -> tuple[str, ...]:
+        """The reasons in `opaque` that can stand for a change."""
+        reads = set(self.opaque_reads)
+        return tuple(reason for reason in self.opaque if reason not in reads)
 
 
 def exec_reason(path: str) -> str:
@@ -1261,7 +1281,7 @@ class _Analyser:
     ) -> None:
         self._launchers = launchers
         self._effects: dict[PathEffect, None] = {}
-        self._opaque: dict[str, None] = {}
+        self._opaque = Reasons()
         self._hosts: dict[str, None] = {}
         self._calls: dict[ProgramCall, None] = {}
         self._state = _State(cwd=cwd)
@@ -1275,8 +1295,12 @@ class _Analyser:
         self._printed: tuple[int, PathList] | None = None
         self._printed_text: tuple[int, str] | None = None
         self._files = _Files(files or {}, changed)
-        # The clock of opaque reasons: each reason has the time at which it last came up.
+        # The clock of the opaque reasons that can stand for a change: each such reason has
+        # the time at which it last came up. A reason that stands only for reads changes no
+        # file, so it does not move the clock.
         self._clock = 0
+        # The number of opaque reasons of either scope that came up so far, with repeats.
+        self._reported = 0
         self._reason_times: dict[str, int] = {}
         self._doubts: dict[ScriptDoubt, None] = {}
         # The files that ran with a content from the caller.
@@ -1323,17 +1347,22 @@ class _Analyser:
 
     @property
     def clock(self) -> int:
-        """The number of opaque reasons that came up so far, with repeats."""
+        """The number of opaque reasons for a change that came up so far, with repeats."""
         return self._clock
 
+    @property
+    def reported(self) -> int:
+        """The number of opaque reasons of either scope that came up so far, with repeats."""
+        return self._reported
+
     def result(self) -> ShellAnalysis:
-        opaque = dict(self._opaque)
         for name in self._shadowed_modules():
-            opaque.setdefault(import_shadowed_reason(name))
+            self._opaque.add(import_shadowed_reason(name), Hides.CHANGES)
         return ShellAnalysis(
             changes_directory=self._state.changed_directory or self._stopped_early,
             effects=tuple(self._effects),
-            opaque=tuple(opaque),
+            opaque=self._opaque.all(),
+            opaque_reads=self._opaque.reads(),
             hosts=tuple(self._hosts),
             calls=tuple(self._calls),
             files={
@@ -1369,9 +1398,11 @@ class _Analyser:
 
     # -- recording ----------------------------------------------------------------------
 
-    def add_opaque(self, reason: str) -> None:
-        self._opaque.setdefault(reason)
-        self._tick(reason)
+    def add_opaque(self, reason: str, hides: Hides = Hides.CHANGES) -> None:
+        self._opaque.add(reason, hides)
+        self._reported += 1
+        if hides is Hides.CHANGES:
+            self._tick(reason)
 
     def _tick(self, reason: str) -> None:
         """Record that something came up that can change any file."""
@@ -1381,35 +1412,40 @@ class _Analyser:
             part.doubted.add(part.element)
         for path in self._ran_beside:
             # The job may start the file only now, after what the reason stands for.
-            self._opaque.setdefault(changed_script_reason(path))
+            self._opaque.add(changed_script_reason(path), Hides.CHANGES)
             self._doubts.setdefault(ScriptDoubt(path, (reason,)))
 
     def _reasons_since(self, time: int) -> list[str]:
         """Return the opaque reasons that came up after `time`."""
         return [reason for reason, latest in self._reason_times.items() if latest > time]
 
-    def report_unresolved(self, argument: Argument) -> None:
+    def report_unresolved(self, argument: Argument, hides: Hides = Hides.CHANGES) -> None:
+        """Report an argument whose value is unknown. `hides` is what the value can hide."""
         if argument.value is None:
             for text in argument.unresolved or (argument.source,):
-                self.add_opaque(f"unresolved:{brief(text)}")
+                self.add_opaque(f"unresolved:{brief(text)}", hides)
 
-    def text(self, argument: Argument) -> str | None:
+    def text(self, argument: Argument, hides: Hides = Hides.CHANGES) -> str | None:
         """Return the text of an argument that is read as text, or None after reporting it."""
         if argument.text is None:
             for text in argument.unresolved or (argument.source,):
-                self.add_opaque(f"unresolved:{brief(text)}")
+                self.add_opaque(f"unresolved:{brief(text)}", hides)
         return argument.text
 
-    def resolve(self, argument: Argument) -> str | None:
-        """Return the absolute path an argument names, or None after reporting why not."""
+    def resolve(self, argument: Argument, hides: Hides) -> str | None:
+        """Return the absolute path an argument names, or None after reporting why not.
+
+        `hides` is what a path that is not known can hide.
+        """
         if argument.value is None:
-            self.report_unresolved(argument)
+            self.report_unresolved(argument, hides)
             return None
         if not argument.value:
             return None
         path = self._absolute(argument.value)
         if path is None:
-            self.add_opaque(self._state.cwd_reason or f"unresolved:{brief(argument.value)}")
+            reason = self._state.cwd_reason or f"unresolved:{brief(argument.value)}"
+            self.add_opaque(reason, hides)
         return path
 
     def start_in_unknown_directory(self, reason: str | None) -> None:
@@ -1438,7 +1474,7 @@ class _Analyser:
         return normalise_path(posixpath.join(self._state.cwd, value))
 
     def record(self, argument: Argument, effect: Effect, rule: str) -> None:
-        path = self.resolve(argument)
+        path = self.resolve(argument, hides_for(effect))
         if rule in DIRECTORY_RULES and path in ("/", self._state.cwd):
             return
         if path is not None and not _is_stream(path):
@@ -1506,7 +1542,7 @@ class _Analyser:
 
     def _doubt_script(self, path: str, causes: Sequence[str]) -> None:
         """Record that the file ran with a content that may not be the known one."""
-        self._opaque.setdefault(changed_script_reason(path))
+        self._opaque.add(changed_script_reason(path), Hides.CHANGES)
         self._doubts.setdefault(ScriptDoubt(path, tuple(causes)))
         # What ran is not known for certain, so it can change any file as its causes can.
         for cause in causes:
@@ -1642,7 +1678,7 @@ class _Analyser:
 
         `arguments` are the words that the program gets, or None when they are not known.
         """
-        path = self.resolve(program)
+        path = self.resolve(program, Hides.CHANGES)
         if path is not None:
             if not _is_stream(path):
                 self._effects.setdefault(PathEffect(path, Effect.EXECUTE, rule, program.is_glob))
@@ -1668,13 +1704,18 @@ class _Analyser:
             self._hosts.setdefault(host)
 
     def change_directory(self, target: Argument | None) -> None:
+        """Move the shell to `target`. None means the new directory is unknown.
+
+        A directory that is not known hides nothing by itself: a later relative path has a
+        reason of its own, with the scope of its effect.
+        """
         if target is None:
             self._state.move(None)
         elif target.is_glob:
-            self.add_opaque(f"unresolved:{brief(target.source)}")
+            self.add_opaque(f"unresolved:{brief(target.source)}", Hides.READS)
             self._state.move(None)
         elif target.value != "":
-            self._state.move(self.resolve(target))
+            self._state.move(self.resolve(target, Hides.READS))
 
     def forget_variables(self, names: Iterable[str] | None) -> None:
         for name in self._state.variables if names is None else names:
@@ -1784,8 +1825,9 @@ class _Analyser:
         for effect in analysis.effects:
             argument = Argument(value=effect.path, source=effect.path, is_glob=effect.is_glob)
             self.record(argument, effect.effect, effect.rule)
+        reads = set(analysis.opaque_reads)
         for reason in analysis.opaque:
-            self.add_opaque(reason)
+            self.add_opaque(reason, Hides.READS if reason in reads else Hides.CHANGES)
         for host in analysis.hosts:
             self._hosts.setdefault(host)
         # The analysis of Python does not say whether a program starts, how many times, or
@@ -1813,7 +1855,7 @@ class _Analyser:
         elif command.cwd is None:
             directory = saved.cwd
         else:
-            directory = self.resolve(Argument.literal(command.cwd))
+            directory = self.resolve(Argument.literal(command.cwd), Hides.CHANGES)
         # Without the environment of the interpreter, no variable of the program is known.
         child = _State(cwd=None)
         if command.inherits_environment:
@@ -3131,26 +3173,29 @@ class _Context:
         imports: ImportDirectory = ImportDirectory.OF_SCRIPT,
     ) -> bool:
         analyser = self._analyser
-        clock = analyser.clock
+        clock, reported = analyser.clock, analyser.reported
         is_known = analyser.run_script(
             program, arguments, rule, interpreter, self._stdin, self._environment, imports
         )
-        if is_known and analyser.clock == clock:
+        if is_known and analyser.reported == reported:
             # The content says all that the program does with its arguments.
             return True
         if not is_known:
             analyser.record_execution(program, arguments, rule)
-        report_path_arguments(self, arguments or (), RULE_PROGRAM_ARGUMENT)
+        # A known content whose reasons stand only for reads does nothing with its arguments
+        # but read: an argument with an unknown value hides a read then.
+        hides = Hides.READS if is_known and analyser.clock == clock else Hides.CHANGES
+        report_path_arguments(self, arguments or (), RULE_PROGRAM_ARGUMENT, hides)
         return is_known
 
-    def opaque(self, reason: str) -> None:
-        self._analyser.add_opaque(reason)
+    def opaque(self, reason: str, hides: Hides = Hides.CHANGES) -> None:
+        self._analyser.add_opaque(reason, hides)
 
-    def unresolved(self, argument: Argument) -> None:
-        self._analyser.report_unresolved(argument)
+    def unresolved(self, argument: Argument, hides: Hides = Hides.CHANGES) -> None:
+        self._analyser.report_unresolved(argument, hides)
 
-    def text(self, argument: Argument) -> str | None:
-        return self._analyser.text(argument)
+    def text(self, argument: Argument, hides: Hides = Hides.CHANGES) -> str | None:
+        return self._analyser.text(argument, hides)
 
     def contact(self, url: Argument) -> None:
         self._analyser.record_host(url)

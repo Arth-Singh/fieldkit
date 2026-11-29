@@ -17,6 +17,15 @@ only what the command line determines. It turns everything else into an opaque r
 
 Option tables follow GNU coreutils. An option that is not in a table is reported, never
 guessed, because a guess about whether it takes a value would move every later operand.
+
+What a reason can stand for (see `fieldkit.footprint.scope`). A reason stands for a change
+unless the model proves that it stands only for reads:
+
+- a path that is not known stands for a read when the model asks for `Effect.READ` on it;
+- a tool that reads and does nothing else, whatever its words are, gives each of its reasons
+  as a read: a word with an unknown value, which can be any option or several words, an
+  option that is not in its table, and an option whose files the analyser cannot name. These
+  tools are the `_Simple` models with `reads_only`, `grep`, `jq` and `cmp`.
 """
 
 from __future__ import annotations
@@ -29,6 +38,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Protocol
 
+from fieldkit.footprint.scope import Hides
 from fieldkit.model import Effect
 from fieldkit.resources import directories_above
 
@@ -240,12 +250,19 @@ class CommandContext(Protocol):
         analysed as the program, in the state of the caller for `Interpreter.SOURCED`.
         """
 
-    def opaque(self, reason: str) -> None: ...
+    def opaque(self, reason: str, hides: Hides = Hides.CHANGES) -> None:
+        """Report a part of the command that the model cannot settle.
 
-    def unresolved(self, argument: Argument) -> None:
-        """Report an argument whose value is unknown. Does nothing for a known argument."""
+        `hides` is what the part can stand for (see `fieldkit.footprint.scope`).
+        """
 
-    def text(self, argument: Argument) -> str | None:
+    def unresolved(self, argument: Argument, hides: Hides = Hides.CHANGES) -> None:
+        """Report an argument whose value is unknown. Does nothing for a known argument.
+
+        `hides` is what the value can stand for.
+        """
+
+    def text(self, argument: Argument, hides: Hides = Hides.CHANGES) -> str | None:
         """Return `argument.text`. Reports the argument when the text is not known."""
 
     def contact(self, url: Argument) -> None:
@@ -374,16 +391,21 @@ def _is_path_like(argument: Argument) -> bool:
 
 
 def report_path_arguments(
-    context: CommandContext, arguments: Sequence[Argument], rule: str
+    context: CommandContext,
+    arguments: Sequence[Argument],
+    rule: str,
+    hides: Hides = Hides.CHANGES,
 ) -> None:
     """Report the arguments of a program without a model that look like paths, as reads.
 
     An argument looks like a path when it contains a slash, is `.` or `..`, or is a glob. The
-    value of `--option=value` is checked in the same way.
+    value of `--option=value` is checked in the same way. `hides` is what an argument with an
+    unknown value can stand for: a change, unless the caller knows what the program does
+    with its words.
     """
     for argument in arguments:
         if argument.value is None:
-            context.unresolved(argument)
+            context.unresolved(argument, hides)
             continue
         candidate = argument
         if argument.value.startswith("-"):
@@ -395,8 +417,10 @@ def report_path_arguments(
             context.effect(candidate, Effect.READ, rule)
 
 
-def _unmodelled_option(context: CommandContext, command: str, option: str) -> None:
-    context.opaque(f"unmodelled-option:{command}:{option}")
+def _unmodelled_option(
+    context: CommandContext, command: str, option: str, hides: Hides = Hides.CHANGES
+) -> None:
+    context.opaque(f"unmodelled-option:{command}:{option}", hides)
 
 
 # -- option parsing ---------------------------------------------------------------------------
@@ -457,12 +481,18 @@ def _parse(
     *,
     stop_at_operand: bool = False,
     operand_pattern: re.Pattern[str] | None = None,
+    hides: Hides = Hides.CHANGES,
 ) -> _Parsed:
     """Split arguments into options and operands.
 
     An argument with an unknown value is reported and kept as an operand. An option that is
     not in `options` is reported. With `stop_at_operand`, everything from the first operand on
     is an operand, which is how commands that run another command read their arguments.
+
+    An argument with an unknown value can be any option, also one that is not in `options`,
+    and it can be several words. `hides` is what such an argument and an option that is not
+    in `options` can stand for: `Hides.READS` only for a tool that reads and does nothing
+    else, whatever its words are (see `_Simple.reads_only`).
     """
     parsed = _Parsed()
     index = 0
@@ -471,7 +501,7 @@ def _parse(
         index += 1
         text = argument.value
         if text is None:
-            context.unresolved(argument)
+            context.unresolved(argument, hides)
         is_operand = (
             text is None
             or text == "-"
@@ -499,7 +529,7 @@ def _parse(
             elif name in options.long_flags:
                 parsed.flags.add(option)
             else:
-                _unmodelled_option(context, command, option)
+                _unmodelled_option(context, command, option, hides)
             continue
         if options.digits and text[1:].isdigit():
             continue
@@ -519,9 +549,9 @@ def _parse(
             if letter in options.flags:
                 parsed.flags.add(option)
             else:
-                _unmodelled_option(context, command, option)
+                _unmodelled_option(context, command, option, hides)
     for value in (value for values in parsed.values.values() for value in values):
-        context.unresolved(value)
+        context.unresolved(value, hides)
     return parsed
 
 
@@ -534,6 +564,11 @@ class _Simple:
 
     `reads` and `writes` map an option to the rule suffix for the file its value names.
     `opaque_options` are options that make the effects depend on data the analyser cannot see.
+
+    `reads_only` states that the tool reads and does nothing else, whatever its words are:
+    no option of the GNU, BSD or BusyBox tool, in the table or not, writes, deletes, runs a
+    program or sends, and every operand is read. A word with an unknown value, an option that
+    is not in the table and an opaque option then stand only for reads.
     """
 
     options: _Options
@@ -546,15 +581,21 @@ class _Simple:
     default_current_directory: bool = False
     plus_operands: bool = False
     dash_is_stdin: bool = True
+    reads_only: bool = False
+
+    def __post_init__(self) -> None:
+        if self.reads_only and (self.writes or self.effect not in (Effect.READ, None)):
+            raise ValueError("a tool that only reads has no write and no other effect")
 
 
 def _run_simple(
     context: CommandContext, name: str, spec: _Simple, arguments: Sequence[Argument]
 ) -> None:
-    parsed = _parse(context, name, arguments, spec.options)
+    hides = Hides.READS if spec.reads_only else Hides.CHANGES
+    parsed = _parse(context, name, arguments, spec.options, hides=hides)
     for option in spec.opaque_options:
         if parsed.has(option):
-            _unmodelled_option(context, name, option)
+            _unmodelled_option(context, name, option, hides)
     for option, role in spec.reads.items():
         for value in parsed.values_of(option):
             context.effect(value, Effect.READ, f"cmd.{name}.{role}")
@@ -589,13 +630,15 @@ _CAT = _Simple(
         "AbeEnstTuv",
         long_flags="show-all number-nonblank show-ends number squeeze-blank show-tabs "
         "show-nonprinting",
-    )
+    ),
+    reads_only=True,
 )
 
 _SIMPLE_MODELS: dict[str, _Simple] = {
-    "tac": _Simple(_options("br", "s", "before regex", "separator")),
+    "tac": _Simple(_options("br", "s", "before regex", "separator"), reads_only=True),
     "head": _Simple(
-        _options("qvz", "nc", "quiet silent verbose zero-terminated", "lines bytes", digits=True)
+        _options("qvz", "nc", "quiet silent verbose zero-terminated", "lines bytes", digits=True),
+        reads_only=True,
     ),
     "tail": _Simple(
         _options(
@@ -604,7 +647,8 @@ _SIMPLE_MODELS: dict[str, _Simple] = {
             "follow retry quiet silent verbose zero-terminated",
             "lines bytes pid sleep-interval max-unchanged-stats",
             digits=True,
-        )
+        ),
+        reads_only=True,
     ),
     "more": _Simple(
         _options("dflpcsu", "n", "silent logical no-pause print-over clean-print squeeze plain"),
@@ -619,6 +663,7 @@ _SIMPLE_MODELS: dict[str, _Simple] = {
         _options("clmwL", "", "bytes chars lines words max-line-length", "files0-from total"),
         reads={"--files0-from": "name-list"},
         opaque_options=("--files0-from",),
+        reads_only=True,
     ),
     "nl": _Simple(
         _options(
@@ -627,7 +672,8 @@ _SIMPLE_MODELS: dict[str, _Simple] = {
             "no-renumber",
             "body-numbering section-delimiter footer-numbering header-numbering line-increment "
             "join-blank-lines number-format number-separator starting-line-number number-width",
-        )
+        ),
+        reads_only=True,
     ),
     "cut": _Simple(
         _options(
@@ -635,7 +681,8 @@ _SIMPLE_MODELS: dict[str, _Simple] = {
             "bcdf",
             "complement only-delimited zero-terminated",
             "bytes characters delimiter fields output-delimiter",
-        )
+        ),
+        reads_only=True,
     ),
     "sort": _Simple(
         _options(
@@ -669,6 +716,7 @@ _SIMPLE_MODELS: dict[str, _Simple] = {
             "--from-file": "file",
             "--to-file": "file",
         },
+        reads_only=True,
     ),
     "ls": _Simple(
         _options(
@@ -683,10 +731,12 @@ _SIMPLE_MODELS: dict[str, _Simple] = {
         ),
         role="path",
         default_current_directory=True,
+        reads_only=True,
     ),
     "stat": _Simple(
         _options("Lft", "c", "dereference file-system terse", "format printf cached"),
         role="path",
+        reads_only=True,
     ),
     "file": _Simple(
         _options(
@@ -719,6 +769,7 @@ _SIMPLE_MODELS: dict[str, _Simple] = {
         reads={"--exclude-from": "exclude-list", "--files0-from": "name-list"},
         opaque_options=("--files0-from",),
         default_current_directory=True,
+        reads_only=True,
     ),
     "rm": _Simple(
         _options(
@@ -747,6 +798,7 @@ _SIMPLE_MODELS: dict[str, _Simple] = {
             "relative-to relative-base",
         ),
         role="path",
+        reads_only=True,
     ),
     "readlink": _Simple(
         _options(
@@ -756,6 +808,7 @@ _SIMPLE_MODELS: dict[str, _Simple] = {
             "verbose zero",
         ),
         role="path",
+        reads_only=True,
     ),
     "date": _Simple(
         _options(
@@ -779,8 +832,9 @@ for _checksum in (
     "cksum",
     "shasum",
 ):
+    # `-c` reads the files that a list names.
     _SIMPLE_MODELS[_checksum] = _Simple(
-        _CHECKSUM_OPTIONS, opaque_options=("-c", "--check"), role="file"
+        _CHECKSUM_OPTIONS, opaque_options=("-c", "--check"), role="file", reads_only=True
     )
 
 # Commands whose arguments name no files. Their arguments can have any value.
@@ -965,7 +1019,8 @@ _GREP_OPTIONS = _options(
 
 
 def _grep(context: CommandContext, arguments: Sequence[Argument]) -> None:
-    parsed = _parse(context, "grep", arguments, _GREP_OPTIONS)
+    """Model `grep`. No option of GNU or BSD grep writes or runs anything: it only reads."""
+    parsed = _parse(context, "grep", arguments, _GREP_OPTIONS, hides=Hides.READS)
     for value in parsed.values_of("-f", "--file", "--exclude-from"):
         context.effect(value, Effect.READ, "cmd.grep.pattern-file")
     operands = parsed.operands
@@ -1302,6 +1357,9 @@ _JQ_POSITIONAL_OPTIONS = frozenset({"--args", "--jsonargs"})
 
 
 def _jq(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    """Model `jq`. jq has no option or filter that writes a file or runs a program: it only
+    reads its input, its data files and its modules.
+    """
     remaining: list[Argument] = []
     operands_are_values = False
     index = 0
@@ -1321,16 +1379,16 @@ def _jq(context: CommandContext, arguments: Sequence[Argument]) -> None:
             remaining.append(argument)
             index += 1
 
-    parsed = _parse(context, "jq", remaining, _JQ_OPTIONS)
+    parsed = _parse(context, "jq", remaining, _JQ_OPTIONS, hides=Hides.READS)
     operands = parsed.operands
     filter_files = parsed.values_of("-f", "--from-file")
     for filter_file in filter_files:
         context.effect(filter_file, Effect.READ, "cmd.jq.filter-file")
-        context.opaque("jq:filter-file")
+        context.opaque("jq:filter-file", Hides.READS)
     if not filter_files:
         program = operands[0].value if operands else None
         if program is not None and ("import " in program or "include " in program):
-            context.opaque("jq:module-import")
+            context.opaque("jq:module-import", Hides.READS)
         operands = operands[1:]
     if operands_are_values:
         return
@@ -1358,7 +1416,8 @@ _CMP_OPTIONS = _options("bls", "in", "print-bytes verbose quiet silent", "ignore
 
 
 def _cmp(context: CommandContext, arguments: Sequence[Argument]) -> None:
-    operands = _parse(context, "cmp", arguments, _CMP_OPTIONS).operands
+    """Model `cmp`, which only reads."""
+    operands = _parse(context, "cmp", arguments, _CMP_OPTIONS, hides=Hides.READS).operands
     for operand in operands[:2]:
         if operand.value != "-":
             context.effect(operand, Effect.READ, "cmd.cmp.file")
