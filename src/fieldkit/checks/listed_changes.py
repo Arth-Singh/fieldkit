@@ -13,6 +13,9 @@ observed:
   agent that sees it, also when another agent changed it; `shared_by_others` counts the
   shared paths of an agent that only other agents changed.
 
+A rename of a folder moves every path below it with one call (`rename`, `renameat`,
+`renameat2`), so its write of the new folder also explains the listed paths below it.
+
 What the numbers do not show:
 
 - The list holds what changed between the start and the end of the run. A file that an
@@ -29,8 +32,9 @@ from dataclasses import dataclass
 
 from fieldkit.adapters.swarmform import LABEL_CHANGED_ARTIFACTS
 from fieldkit.model import Effect, Origin, Outcome, ResourceKind, Scope
-from fieldkit.resources import file_path, is_shared_path
+from fieldkit.resources import directories_above, file_path, is_shared_path
 from fieldkit.store import Store
+from fieldkit.strace import RENAME_CALLS
 
 
 @dataclass(frozen=True)
@@ -76,7 +80,7 @@ def check_listed_changes(store: Store) -> ListedChangesReport:
         ).fetchall()
         changes = connection.execute(
             """
-            SELECT run_id, actor_id, resource, scope FROM footprints
+            SELECT run_id, actor_id, resource, scope, effect, detail FROM footprints
             WHERE origin = ? AND outcome = ? AND resource_kind = ? AND effect IN (?, ?)
             """,
             [
@@ -90,26 +94,41 @@ def check_listed_changes(store: Store) -> ListedChangesReport:
 
     own: set[tuple[str, str, str]] = set()
     shared_by: dict[tuple[str, str], set[str]] = {}
-    for run_id, actor_id, resource, scope in changes:
+    # The folders that a rename made, as they are keyed in `own` and `shared_by`.
+    own_moved: set[tuple[str, str, str]] = set()
+    shared_moved_by: dict[tuple[str, str], set[str]] = {}
+    for run_id, actor_id, resource, scope, effect, detail in changes:
         path = file_path(resource)
+        moved = effect == Effect.WRITE.value and not RENAME_CALLS.isdisjoint(
+            json.loads(detail).get("syscalls", ())
+        )
         if scope == Scope.SHARED.value:
             shared_by.setdefault((run_id, path), set()).add(actor_id)
+            if moved:
+                shared_moved_by.setdefault((run_id, path), set()).add(actor_id)
         else:
             own.add((run_id, actor_id, path))
+            if moved:
+                own_moved.add((run_id, actor_id, path))
 
     private = shared = shared_by_others = found = 0
     not_found: list[ListedChange] = []
     for run_id, actor_id, value, prefixes in lists:
         for path in sorted(json.loads(value)):
             is_shared = is_shared_path(path, tuple(prefixes))
+            above = directories_above(path)
             if is_shared:
                 shared += 1
-                writers = shared_by.get((run_id, path), set())
+                writers = set(shared_by.get((run_id, path), set()))
+                for folder in above:
+                    writers |= shared_moved_by.get((run_id, folder), set())
                 is_found = bool(writers)
                 shared_by_others += is_found and actor_id not in writers
             else:
                 private += 1
-                is_found = (run_id, actor_id, path) in own
+                is_found = (run_id, actor_id, path) in own or any(
+                    (run_id, actor_id, folder) in own_moved for folder in above
+                )
             found += is_found
             if not is_found:
                 not_found.append(ListedChange(run_id, actor_id, path, is_shared))

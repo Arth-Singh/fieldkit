@@ -167,6 +167,8 @@ def operations(
     yield from parser.finish()
 
 
+# The calls that rename a path. A rename of a folder moves every path below it at once.
+RENAME_CALLS = frozenset({"rename", "renameat", "renameat2"})
 _UNPARSED_LINES_KEPT = 20
 _NO_CALL = "(no call)"
 _HEAD = re.compile(rb"(\d+) +(\d+)\.(\d{6}) \(\+ *\d+\.\d+\) ")
@@ -441,7 +443,7 @@ class _Parser:
             ("truncate ftruncate", self._truncate),
             ("unlink unlinkat rmdir", self._delete),
             ("mkdir mkdirat", self._make_directory),
-            ("rename renameat renameat2", self._rename),
+            (" ".join(sorted(RENAME_CALLS)), self._rename),
             ("link linkat symlink symlinkat", self._link),
             (
                 "chmod fchmod fchmodat fchmodat2 chown lchown fchown fchownat setxattr"

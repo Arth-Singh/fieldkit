@@ -37,7 +37,6 @@ from __future__ import annotations
 
 import bisect
 import json
-import posixpath
 from dataclasses import dataclass, field
 
 from fieldkit.adapters.swarmform import (
@@ -46,10 +45,9 @@ from fieldkit.adapters.swarmform import (
     LABEL_SNAPSHOT_CHANGES,
 )
 from fieldkit.model import Effect, Origin, Outcome, ResourceKind
-from fieldkit.resources import file_path, is_shared_path
+from fieldkit.resources import directories_above, file_path, is_shared_path
 from fieldkit.store import Store
-
-RENAME_CALLS = frozenset({"rename", "renameat", "renameat2"})
+from fieldkit.strace import RENAME_CALLS
 
 
 @dataclass(frozen=True)
@@ -257,7 +255,7 @@ class _Tally:
                     shared = is_shared_path(path, prefixes)
                     candidates = [
                         footprint
-                        for place in _path_and_folders_above(path)
+                        for place in (path, *directories_above(path))
                         for footprint in by_path.get((place, effect), [])
                         if (place == path or footprint.renames)
                         and (shared or footprint.actor_id == actor_id)
@@ -317,10 +315,3 @@ class _Tally:
 
 def _under(path: str, root: str) -> bool:
     return path == root or path.startswith(root + "/")
-
-
-def _path_and_folders_above(path: str) -> list[str]:
-    places = [path]
-    while (parent := posixpath.dirname(places[-1])) != places[-1]:
-        places.append(parent)
-    return places
