@@ -52,6 +52,7 @@ from fieldkit.evidence.digest import tree_digest, with_source_digest
 from fieldkit.evidence.layout import Times
 from fieldkit.evidence.package import build_package, open_names
 from fieldkit.evidence.pseudonym import Kind, create_key
+from fieldkit.evidence.verify import verify_package
 from fieldkit.model import Origin, RunBundle
 from fieldkit.profiles import load_profiles
 from fieldkit.rules import evaluate, load_rules
@@ -359,6 +360,43 @@ def package_open(
     openings = open_names(Store(store), key, kind, names)
     out.write_text(json.dumps(openings, indent=1, sort_keys=True) + "\n", encoding="utf-8")
     typer.echo(f"wrote {len(openings['openings'])} openings of {kind} names to {out}")
+
+
+@app.command("package-verify")
+def package_verify(
+    package: Annotated[
+        Path, typer.Argument(help="Folder of an evidence package.", exists=True, file_okay=False)
+    ],
+    openings: Annotated[
+        list[Path] | None,
+        typer.Option(
+            "--openings", help="JSON file from `fieldkit package-open`; repeatable.", exists=True
+        ),
+    ] = None,
+) -> None:
+    """Check an evidence package: digests, counts, recomputed results and openings.
+
+    It needs no store and no key. Each failure gives one line and the exit code 1. Compare
+    the package digest it prints with the one the report publishes. The checks are listed in
+    `fieldkit.evidence.verify`.
+    """
+    found = verify_package(package, openings or [])
+    for failure in found.failures:
+        typer.echo(failure)
+    if found.digest is not None:
+        typer.echo(f"package digest {found.digest}")
+    if not found.passed:
+        raise typer.Exit(code=1)
+    typer.echo(
+        f"ok: {found.files} files, {found.runs} runs, {found.transfers_recomputed} transfers"
+        f" recomputed, {found.transfers_through_a_pattern} through a pattern checked against"
+        f" the footprints, {found.coupling_groups} coupling groups recomputed (with and without"
+        " the declared channels)"
+    )
+    for opened in found.opened:
+        typer.echo(
+            f"opened {opened.kind} {opened.name!r} = {opened.pseudonym} ({opened.rows} rows)"
+        )
 
 
 @app.command()
