@@ -12,7 +12,9 @@ import pyarrow as pa
 import pytest
 
 from fieldkit import adapters
+from fieldkit.adapters.files import zip_members
 from fieldkit.adapters.inspect_log import (
+    EVENT_DEPTH_LIMIT,
     LABEL_INTERMEDIATE_SCORES,
     LABEL_NO_COMMAND,
     LABEL_RETRIED_ATTEMPTS,
@@ -23,7 +25,6 @@ from fieldkit.adapters.inspect_log import (
     LABEL_TARGET,
     TRIFRAME_WRAPPER,
     InspectAdapter,
-    _member,
     actor_id_of,
     python_command,
 )
@@ -767,6 +768,179 @@ def test_a_file_of_another_kind_is_an_error(tmp_path: Path) -> None:
         load(path)
 
 
+def without(record: Row, key: str) -> Row:
+    return {name: value for name, value in record.items() if name != key}
+
+
+@pytest.mark.parametrize(
+    ("record", "message"),
+    [
+        (
+            sample(1, 1, [tool("bash", {"command": "ls"}, 1, 2, timestamp="soon")]),
+            "#/samples/0/events/0: field timestamp must be a time as ISO 8601 text, not 'soon'",
+        ),
+        (
+            sample(1, 1, [{**tool("bash", {"command": "ls"}, 1, 2), "function": ""}]),
+            '#/samples/0/events/0: field function must have at least 1 character, not ""',
+        ),
+        (
+            sample(1, 1, [tool("bash", ["ls"], 1, 2)]),  # type: ignore[arg-type]
+            "#/samples/0/events/0: field arguments must be an object, not an array",
+        ),
+        (
+            sample(1, 1, [tool("bash", {}, 1, 2, error={"type": ["timeout"]})]),
+            "#/samples/0/events/0: field error.type must be a string, not an array",
+        ),
+        (
+            sample(1, 1, [{"timestamp": at(1)}]),
+            "#/samples/0/events/0: field event is missing",
+        ),
+        (
+            sample(1, 1, [3]),  # type: ignore[list-item]
+            "#/samples/0/events/0: the value must be an object, not a number",
+        ),
+        (
+            sample(1, 1, [{**span("s", "bash", 1), "id": ["s"]}]),
+            "#/samples/0/events/0: field id must be a string, not an array",
+        ),
+        (
+            sample(1, 1, [without(sandbox(None, "ls", 1), "action")]),
+            "#/samples/0/events/0: field action is missing",
+        ),
+        (
+            sample(1, 1, [], completed_at="0001-01-01T00:00:00+01:00"),
+            "#/samples/0: field completed_at must be a time in the years 1 to 9999 in UTC, not"
+            " '0001-01-01T00:00:00+01:00'",
+        ),
+        (
+            sample(1, 1, [], error_retries={"message": "x"}),
+            "#/samples/0: field error_retries must be an array, not an object",
+        ),
+        (
+            sample(1, 1, [], attachments={"h": 3}),
+            "#/samples/0: field attachments.h must be a string, not a number",
+        ),
+        (
+            without(sample(1, 1, []), "events") | {"transcript": {"events": None}},
+            "#/samples/0: field transcript.events must be an array, not null",
+        ),
+    ],
+)
+def test_a_record_of_a_wrong_shape_names_the_file_the_record_and_the_field(
+    tmp_path: Path, record: Row, message: str
+) -> None:
+    path = write_json(tmp_path / "log.json", [record])
+
+    with pytest.raises(ValueError, match=f"^{re.escape(f'{path}{message}')}"):
+        load(path)
+
+
+@pytest.mark.parametrize(
+    ("fields", "message"),
+    [
+        ({"created": 5}, "field eval.created must be a time as ISO 8601 text, not a number"),
+        ({"model": 1}, "field eval.model must be a string, not a number"),
+        ({"packages": ["x"]}, "field eval.packages must be an object, not an array"),
+        ({"config": "x"}, "field eval.config must be an object, not a string"),
+    ],
+)
+def test_a_header_of_a_wrong_shape_names_the_file_and_the_field(
+    tmp_path: Path, fields: Row, message: str
+) -> None:
+    head = header()
+    head["eval"].update(fields)
+    path = write_json(tmp_path / "log.json", [sample(1, 1, [])], head)
+
+    with pytest.raises(ValueError, match=f"^{re.escape(f'{path}: {message}')}"):
+        load(path)
+
+
+def test_samples_that_are_no_list_name_the_file(tmp_path: Path) -> None:
+    path = tmp_path / "log.json"
+    path.write_text(json.dumps({**header(), "samples": {"id": 1}}))
+
+    with pytest.raises(ValueError, match=re.escape(f"{path}: field samples must be an array")):
+        load(path)
+
+
+def test_a_member_that_is_not_json_names_the_file_and_the_member(tmp_path: Path) -> None:
+    path = tmp_path / "log.eval"
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("header.json", json.dumps(header()))
+        archive.writestr("samples/1_epoch_1.json", '{"id": 1,')
+
+    with pytest.raises(
+        ValueError, match=re.escape(f"{path}#samples/1_epoch_1.json: not JSON at line 1, column 10")
+    ):
+        load(path)
+
+
+@pytest.mark.parametrize("zstd", [False, True])
+def test_an_archive_that_is_cut_off_names_the_file(tmp_path: Path, zstd: bool) -> None:
+    path = write_eval(tmp_path / "log.eval", [sample(1, 1, [])], zstd=zstd)
+    path.write_bytes(path.read_bytes()[:-30])
+
+    with pytest.raises(ValueError, match=re.escape(f"{path}: not a zip archive that can be read")):
+        load(path)
+
+
+@pytest.mark.parametrize(
+    ("zstd", "message"),
+    [(False, "the member cannot be read"), (True, "the zstd data is damaged or cut off")],
+)
+def test_a_member_with_damaged_data_names_the_file_and_the_member(
+    tmp_path: Path, zstd: bool, message: str
+) -> None:
+    name = "samples/1_epoch_1.json"
+    record = json.dumps(sample(1, 1, [tool("bash", {"command": "ls"}, 1, 2)]))
+    members = [(name, record.encode()), ("header.json", json.dumps(header()).encode())]
+    path = tmp_path / "log.eval"
+    if zstd:
+        path.write_bytes(zstd_archive(members))
+    else:
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+            for member, data in members:
+                archive.writestr(member, data)
+    # The data of the first member starts after its local header (30 bytes) and its name.
+    start = 30 + len(name) + 4
+    content = bytearray(path.read_bytes())
+    content[start : start + 8] = b"\xff" * 8
+    path.write_bytes(bytes(content))
+
+    with pytest.raises(ValueError, match=re.escape(f"{path} member {name}: {message}")):
+        load(path)
+
+
+def test_an_exit_code_that_the_store_cannot_keep_is_no_exit_code(tmp_path: Path) -> None:
+    bundle = one_sample(tmp_path, *bash_call("ls", 1, exit_code=2**31))
+
+    assert [event.status for event in bundle.events] == [0]
+
+
+def test_arguments_nested_deeper_than_the_recursion_limit_are_read(tmp_path: Path) -> None:
+    deep = json.loads("[" * 1500 + "]" * 1500)
+    bundle = one_sample(tmp_path, tool("deploy", {"plan": deep}, 1, 2))
+
+    assert json.dumps(bundle.events[0].arguments["plan"]) == json.dumps(deep)
+
+
+def nested_subtasks(levels: int) -> Row:
+    """A subtask event that holds a subtask, `levels` subtasks in all."""
+    event: Row = {"event": "subtask", "timestamp": at(1), "events": []}
+    for _ in range(levels - 1):
+        event = {"event": "subtask", "timestamp": at(1), "events": [event]}
+    return event
+
+
+def test_events_nest_at_most_the_depth_limit(tmp_path: Path) -> None:
+    bundle = one_sample(tmp_path, nested_subtasks(EVENT_DEPTH_LIMIT + 1))
+    assert bundle.run.attributes["event_counts"] == {"subtask": EVENT_DEPTH_LIMIT + 1}
+
+    path = write_json(tmp_path / "deep.json", [sample(1, 1, [nested_subtasks(102)])])
+    with pytest.raises(ValueError, match=f"events nest deeper than {EVENT_DEPTH_LIMIT} levels"):
+        load(path)
+
+
 def test_an_actor_id_holds_no_slash() -> None:
     actor_id = actor_id_of("a/b c", 3)
 
@@ -886,12 +1060,8 @@ MACHINE_FOLDERS = re.compile(
     "name", ["session.eval", "files.eval", "metr-tools.eval", "task-tools.eval"]
 )
 def test_a_generated_fixture_names_no_folder_of_the_machine_that_made_it(name: str) -> None:
-    location = DATA / name
-    with location.open("rb") as stream, zipfile.ZipFile(stream) as archive:
-        members = {
-            info.filename: json.dumps(_member(stream, archive, info, location))
-            for info in archive.infolist()
-        }
+    with zip_members(DATA / name) as archive:
+        members = {member: json.dumps(json.loads(archive.read(member))) for member in archive.names}
 
     assert any(name.startswith("samples/") for name in members)
     assert {

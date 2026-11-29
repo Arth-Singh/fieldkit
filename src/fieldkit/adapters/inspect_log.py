@@ -8,10 +8,35 @@ Inspect writes one log per task run, in one of two formats:
   `_journal/start.json` in place of the header. A sample that Inspect logged twice has two
   members of one name, and the last one counts, as in Inspect. Inspect 0.3.292 compresses
   the members with zstd (zip method 93), which `zipfile` cannot read before Python 3.14;
-  the adapter reads such a member with the zstd codec of pyarrow. Older logs use deflate.
+  `fieldkit.adapters.files.zip_members` reads such a member with the zstd codec of pyarrow.
+  Older logs use deflate.
 
 The adapter reads log format version 2 as Inspect 0.3.292 writes it, from its own parser:
 it does not import `inspect_ai`.
+
+Checks. The adapter reads the `.json` file, or the header and each sample member of an
+`.eval` archive, with the readers of `fieldkit.adapters.files`, and checks the shape of each
+record where it reads it. A file or a member that cannot be read, is not JSON, or lacks a
+field that the adapter needs or has one of a wrong type is a `ValueError` that names the
+file, the record and the field: the record as in the source URI of an event, such as
+`<file>#samples/1_epoch_1.json/events/3` (`<file>#/samples/0/events/3` in a `.json` log).
+The adapter needs:
+
+- of the header: `version` 2 and the object `eval`, whose `created` is a time and whose
+  `model` (text), `packages` and `config` (objects) are optional;
+- of a sample: `id` (an integer or text), `epoch` (an integer), and `events` (a list) with
+  the optional `attachments` (an object of texts), or in older logs the object `transcript`
+  with `events` and `content` of the same types. Its `completed_at` is a time, `error` an
+  object and `error_retries` a list of objects whose `events` is a list of objects, each
+  of them optional;
+- of an event: its type `event` (text); of a `tool` event its `function` (text that is not
+  empty) and its `timestamp` (a time), with the optional `arguments` (an object),
+  `completed` (a time) and `error` (an object whose `type` is text); of a `sandbox` event
+  its `action` (text); of a `span_begin` event its `id` (text).
+
+A time is ISO 8601 text with a time zone (`fieldkit.adapters.files.Moment`). Events nest at
+most `EVENT_DEPTH_LIMIT` levels deep. The adapter copies the other fields as the log holds
+them.
 
 Sources. The rules below follow the source of the tools that write the events:
 
@@ -91,7 +116,8 @@ vector that the tool gives the command:
 A call with no such exec, or with more than one, has no run. The run of a call of a tool
 without a mapping is its shell exec (see Commands of tools without a mapping).
 
-Status. When the call has a run with an exit code, the status is that exit code. Else it is
+Status. When the call has a run with an exit code, the status is that exit code; an exit
+code that is not an integer in `fieldkit.model.STATUS_RANGE` counts as none. Else it is
 0 when the call returned, 1 when it raised a tool error (`error`) or failed hard
 (`failed`), None when the call was still pending. A `bash_session` call has no run: its
 status is that of the call, and the exit codes of the commands typed in its shell are not
@@ -237,21 +263,28 @@ import json
 import posixpath
 import re
 import shlex
-import struct
-import zipfile
-import zlib
 from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Annotated, Any
 from urllib.parse import quote
 
-import pyarrow as pa
+from pydantic import Field, TypeAdapter
 
+from fieldkit.adapters.files import (
+    Moment,
+    Shape,
+    ZipMembers,
+    check,
+    parse_json,
+    read_json,
+    zip_members,
+)
 from fieldkit.model import (
+    STATUS_RANGE,
     Actor,
     ActorKind,
     Annotation,
@@ -275,9 +308,6 @@ JSON_SUFFIX = ".json"
 HEADER_MEMBER = "header.json"
 START_MEMBER = "_journal/start.json"
 SAMPLES_PREFIX = "samples/"
-ZIP_ZSTANDARD = 93
-_LOCAL_HEADER = struct.Struct("<I22xHH")
-_LOCAL_HEADER_SIGNATURE = 0x04034B50
 ATTACHMENT_PREFIX = "attachment://"
 LEGACY_ATTACHMENT_PREFIX = "tc://"
 
@@ -304,6 +334,9 @@ SANDBOX_EVENT = "sandbox"
 SCORE_EVENT = "score"
 SPAN_BEGIN_EVENT = "span_begin"
 TOOL_SPAN_TYPE = "tool"
+# How deep the events of older logs, which hold the events of a tool call or a subtask
+# inside it, may nest. Inspect nests them a few levels deep.
+EVENT_DEPTH_LIMIT = 100
 # The event types of Inspect 0.3.292 that hold no action of the agent in its sandbox. Each
 # is counted. A subtask event of an older log holds its events, which are read.
 PASSED_OVER_EVENTS = frozenset(
@@ -450,12 +483,126 @@ class _Counts:
         }
 
 
+Text = Annotated[str, Field(min_length=1)]
+
+
+class _Eval(Shape):
+    """The fields of the `eval` of a header that the adapter reads. It copies those of the
+    type `Any` as the log holds them."""
+
+    created: Moment = None
+    model: str | None = None
+    packages: dict[str, Any] | None = None
+    config: dict[str, Any] | None = None
+    task: Any = None
+    task_id: Any = None
+    eval_id: Any = None
+    run_id: Any = None
+    sandbox: Any = None
+
+
+class _Header(Shape):
+    eval: _Eval
+
+
+class _JsonLog(Shape):
+    samples: list[Any] | None = None
+
+
+class _Retry(Shape):
+    message: Any = None
+    events: list[dict[str, Any]] | None = None
+
+
+class _SampleRecord(Shape):
+    """The fields of a sample that the adapter reads; its events are read apart."""
+
+    id: Any
+    epoch: Any
+    completed_at: Moment = None
+    error: dict[str, Any] | None = None
+    error_retries: list[_Retry] | None = None
+
+
+class _Events(Shape):
+    events: list[Any]
+    attachments: dict[str, str] | None = None
+
+
+class _Transcript(Shape):
+    events: list[Any] = Field(default_factory=list)
+    content: dict[str, str] | None = None
+
+
+class _OldSample(Shape):
+    transcript: _Transcript
+
+
+class _EventRecord(Shape):
+    event: str
+
+
+class _ToolError(Shape):
+    type: str | None = None
+
+
+class _ToolRecord(Shape):
+    function: Text
+    arguments: dict[str, Any] | None = None
+    timestamp: Moment = None
+    completed: Moment = None
+    error: _ToolError | None = None
+
+
+class _SandboxRecord(Shape):
+    action: str
+
+
+class _SpanBegin(Shape):
+    id: str
+
+
+_OBJECT: TypeAdapter[dict[str, Any]] = TypeAdapter(dict[str, Any])
+_HEADER = TypeAdapter(_Header)
+_JSON_LOG = TypeAdapter(_JsonLog)
+_SAMPLE_RECORD = TypeAdapter(_SampleRecord)
+_EVENTS = TypeAdapter(_Events)
+_OLD_SAMPLE = TypeAdapter(_OldSample)
+_EVENT_RECORD = TypeAdapter(_EventRecord)
+_TOOL_RECORD = TypeAdapter(_ToolRecord)
+_SANDBOX_RECORD = TypeAdapter(_SandboxRecord)
+_SPAN_BEGIN = TypeAdapter(_SpanBegin)
+
+
+@dataclass(frozen=True)
+class _Place:
+    """A record of a log: `uri` is its source URI, and `where` names it, in the file, in an
+    error."""
+
+    uri: str
+    where: str
+
+    def child(self, *parts: str | int) -> _Place:
+        suffix = "".join(f"/{part}" for part in parts)
+        return _Place(f"{self.uri}{suffix}", f"{self.where}{suffix}")
+
+
 @dataclass(frozen=True)
 class _Sample:
-    """One sample record of a log and the URI of the record."""
+    """One sample record of a log and its place."""
 
     record: dict[str, Any]
-    uri: str
+    place: _Place
+
+
+@dataclass(frozen=True)
+class _Log:
+    """An open log: its format, its header, where the header is, and its samples."""
+
+    format: str
+    header: dict[str, Any]
+    where: str
+    samples: Iterator[_Sample]
 
 
 @dataclass(frozen=True)
@@ -561,10 +708,10 @@ class InspectAdapter:
     def load(self, location: Path, *, run_id: str, source_uri: str) -> RunBundle:
         counts = _Counts()
         records: list[_SampleRecords] = []
-        with _open_log(location, source_uri) as (log_format, header, samples):
-            _check_version(header, location)
-            spec = _required(header, "eval", location)
-            for sample in samples:
+        with _open_log(location, source_uri) as log:
+            _check_version(log.header, log.where)
+            spec = check(_HEADER, log.header, log.where).eval
+            for sample in log.samples:
                 records.append(_read_sample(sample, spec, run_id, counts))
         if not records:
             raise ValueError(
@@ -603,7 +750,7 @@ class InspectAdapter:
 
         shell_cwd = _run_cwd(records)
         attributes = {
-            **_run_attributes(log_format, header, spec, len(records)),
+            **_run_attributes(log.format, log.header, spec, len(records)),
             **counts.as_attributes(),
         }
         if shell_cwd is not None:
@@ -613,7 +760,7 @@ class InspectAdapter:
                 run_id=run_id,
                 adapter=self.name,
                 source_uri=source_uri,
-                started_at=_parse_time(spec.get("created"), f"{location} eval.created"),
+                started_at=spec.created,
                 shell_cwd=shell_cwd,
                 attributes=attributes,
             ),
@@ -625,112 +772,69 @@ class InspectAdapter:
 
 
 @contextmanager
-def _open_log(
-    location: Path, source_uri: str
-) -> Iterator[tuple[str, dict[str, Any], Iterator[_Sample]]]:
-    """Open a log and yield its format, its header and its samples.
-
-    The samples of an `.eval` log are read one member at a time.
-    """
+def _open_log(location: Path, source_uri: str) -> Iterator[_Log]:
+    """Open a log and yield it. The samples of an `.eval` log are read one member at a time."""
     if location.suffix == JSON_SUFFIX:
-        data = json.loads(location.read_text(encoding="utf-8"))
+        data = read_json(location)
         if not isinstance(data, dict):
             raise ValueError(f"{location} is no Inspect log: it holds no JSON object")
-        samples = data.pop("samples", None) or []
-        yield (
-            "json",
-            data,
-            (
-                _Sample(
-                    _object(sample, f"{location} sample {index}"), f"{source_uri}#/samples/{index}"
-                )
-                for index, sample in enumerate(samples)
-            ),
-        )
+        samples = check(_JSON_LOG, data, str(location)).samples or []
+        data.pop("samples", None)
+        yield _Log("json", data, str(location), _json_samples(samples, location, source_uri))
     elif location.suffix == EVAL_SUFFIX:
-        with location.open("rb") as stream, zipfile.ZipFile(stream) as archive:
-            # A name that the archive holds twice resolves to its last member.
-            members = {info.filename: info for info in archive.infolist()}
+        with zip_members(location) as archive:
             header_name = next(
-                (name for name in (HEADER_MEMBER, START_MEMBER) if name in members), None
+                (name for name in (HEADER_MEMBER, START_MEMBER) if name in archive.names), None
             )
             if header_name is None:
                 raise ValueError(
                     f"{location} is no Inspect log: it has neither {HEADER_MEMBER}"
                     f" nor {START_MEMBER}"
                 )
-            header = _object(
-                _member(stream, archive, members[header_name], location),
-                f"{location} {header_name}",
-            )
-            yield (
-                "eval",
-                header,
-                (
-                    _Sample(
-                        _object(_member(stream, archive, info, location), f"{location} {name}"),
-                        f"{source_uri}#{name}",
-                    )
-                    for name, info in members.items()
-                    if name.startswith(SAMPLES_PREFIX) and name.endswith(JSON_SUFFIX)
-                ),
-            )
+            where = f"{location}#{header_name}"
+            header = check(_OBJECT, parse_json(archive.read(header_name), where), where)
+            yield _Log("eval", header, where, _eval_samples(archive, location, source_uri))
     else:
         raise ValueError(
             f"an Inspect log is one {EVAL_SUFFIX} or {JSON_SUFFIX} file, got {location}"
         )
 
 
-def _member(
-    stream: BinaryIO, archive: zipfile.ZipFile, info: zipfile.ZipInfo, location: Path
-) -> Any:
-    """Return the parsed JSON of one archive member."""
-    if info.compress_type != ZIP_ZSTANDARD:
-        return json.loads(archive.read(info))
-    stream.seek(info.header_offset)
-    signature, name_length, extra_length = _LOCAL_HEADER.unpack(stream.read(_LOCAL_HEADER.size))
-    if signature != _LOCAL_HEADER_SIGNATURE:
-        raise ValueError(f"{location} member {info.filename}: no local file header at its offset")
-    stream.seek(info.header_offset + _LOCAL_HEADER.size + name_length + extra_length)
-    compressed = stream.read(info.compress_size)
-    if not pa.Codec.is_available("zstd"):
-        raise RuntimeError(
-            f"{location} member {info.filename} is zstd-compressed, and this pyarrow has no"
-            " zstd codec. Install a pyarrow build with zstd."
-        )
-    data = pa.Codec("zstd").decompress(compressed, decompressed_size=info.file_size).to_pybytes()
-    if zlib.crc32(data) != info.CRC:
-        raise ValueError(f"{location} member {info.filename}: the CRC does not match its content")
-    return json.loads(data)
+def _json_samples(samples: list[Any], location: Path, source_uri: str) -> Iterator[_Sample]:
+    for index, sample in enumerate(samples):
+        place = _Place(f"{source_uri}#/samples/{index}", f"{location}#/samples/{index}")
+        yield _Sample(check(_OBJECT, sample, place.where), place)
 
 
-def _check_version(header: dict[str, Any], location: Path) -> None:
+def _eval_samples(archive: ZipMembers, location: Path, source_uri: str) -> Iterator[_Sample]:
+    for name in archive.names:
+        if name.startswith(SAMPLES_PREFIX) and name.endswith(JSON_SUFFIX):
+            place = _Place(f"{source_uri}#{name}", f"{location}#{name}")
+            record = parse_json(archive.read(name), place.where)
+            yield _Sample(check(_OBJECT, record, place.where), place)
+
+
+def _check_version(header: dict[str, Any], where: str) -> None:
     version = header.get("version")
     if version != LOG_VERSION:
         raise ValueError(
-            f"{location} has Inspect log format version {version!r}; the adapter reads"
+            f"{where} has Inspect log format version {version!r}; the adapter reads"
             f" version {LOG_VERSION}"
         )
 
 
-def _read_sample(
-    sample: _Sample, spec: dict[str, Any], run_id: str, counts: _Counts
-) -> _SampleRecords:
+def _read_sample(sample: _Sample, spec: _Eval, run_id: str, counts: _Counts) -> _SampleRecords:
     record = sample.record
-    where = sample.uri
-    sample_id = _required(record, "id", where)
-    epoch = _required(record, "epoch", where)
+    where = sample.place.where
+    shape = check(_SAMPLE_RECORD, record, where)
+    sample_id, epoch = shape.id, shape.epoch
     if not isinstance(sample_id, int | str) or not isinstance(epoch, int):
         raise ValueError(f"{where}: sample id {sample_id!r} or epoch {epoch!r} has a wrong type")
     events, attachments = _sample_events(record, where)
     resolver = _Resolver(attachments, counts)
     actor_id = actor_id_of(sample_id, epoch)
-    reader = _SampleReader(
-        resolver=resolver,
-        counts=counts,
-        sample_ended=_parse_time(record.get("completed_at"), f"{where} completed_at"),
-    )
-    reader.walk(events, f"{where}/events", owner=None)
+    reader = _SampleReader(resolver=resolver, counts=counts, sample_ended=shape.completed_at)
+    reader.walk(events, sample.place.child("events"), owner=None)
     call_operations, actor_operations = reader.sandbox_operations()
     builder = _CallBuilder(actor_id, reader.tool_events, call_operations, counts)
 
@@ -743,21 +847,17 @@ def _read_sample(
         value = record.get(key)
         if value not in (None, {}, []):
             labels[label] = resolver.resolve(value)
-    if record.get("error") is not None:
-        error = _object(record["error"], f"{where} error")
+    if shape.error is not None:
         labels[LABEL_SAMPLE_ERROR] = {
-            "message": resolver.resolve(error.get("message")),
-            "traceback": resolver.resolve(error.get("traceback")),
+            "message": resolver.resolve(shape.error.get("message")),
+            "traceback": resolver.resolve(shape.error.get("traceback")),
         }
     if reader.intermediate_scores:
         labels[LABEL_INTERMEDIATE_SCORES] = reader.intermediate_scores
-    retries = record.get("error_retries") or []
+    retries = shape.error_retries or []
     if retries:
         counts.retried_attempts += len(retries)
-        labels[LABEL_RETRIED_ATTEMPTS] = [
-            _retry_summary(retry, f"{where}/error_retries/{index}", resolver)
-            for index, retry in enumerate(retries)
-        ]
+        labels[LABEL_RETRIED_ATTEMPTS] = [_retry_summary(retry, resolver) for retry in retries]
     if actor_operations:
         labels[LABEL_SANDBOX] = [operation.annotation() for operation in actor_operations]
 
@@ -765,14 +865,14 @@ def _read_sample(
         run_id=run_id,
         actor_id=actor_id,
         kind=ActorKind.AGENT,
-        model=spec.get("model"),
+        model=spec.model,
         harness=HARNESS,
         shell_cwd_carries_over=builder.carries_over,
         attributes={
             "sample_id": sample_id,
             "epoch": epoch,
             "uuid": record.get("uuid"),
-            "sandbox": record.get("sandbox") or spec.get("sandbox"),
+            "sandbox": record.get("sandbox") or spec.sandbox,
             "started_at": record.get("started_at"),
             "completed_at": record.get("completed_at"),
             "total_time": record.get("total_time"),
@@ -793,15 +893,12 @@ def _sample_events(record: dict[str, Any], where: str) -> tuple[list[Any], dict[
     Logs of older Inspect versions keep both under `transcript`, as `events` and `content`.
     """
     if "events" in record:
-        events, attachments = record["events"], record.get("attachments") or {}
-    elif "transcript" in record:
-        transcript = _object(record["transcript"], f"{where} transcript")
-        events, attachments = transcript.get("events", []), transcript.get("content") or {}
-    else:
-        raise ValueError(f"{where}: the sample has no events")
-    if not isinstance(events, list) or not isinstance(attachments, dict):
-        raise ValueError(f"{where}: the events of the sample are no list")
-    return events, attachments
+        found = check(_EVENTS, record, where)
+        return found.events, found.attachments or {}
+    if "transcript" in record:
+        transcript = check(_OLD_SAMPLE, record, where).transcript
+        return transcript.events, transcript.content or {}
+    raise ValueError(f"{where}: the sample has no events")
 
 
 class _Resolver:
@@ -812,12 +909,31 @@ class _Resolver:
         self.counts = counts
 
     def resolve(self, value: Any) -> Any:
+        """Return a copy of a JSON value with each reference replaced by its text.
+
+        The copy is made without recursion, so a value nested deeper than Python's recursion
+        limit, which `json.loads` reads, resolves too.
+        """
+        # Objects and arrays whose copy is still empty, each with its copy.
+        pending: list[tuple[Any, Any]] = []
+        copy = self._item(value, pending)
+        while pending:
+            source, target = pending.pop()
+            if isinstance(source, dict):
+                for key, item in source.items():
+                    target[key] = self._item(item, pending)
+            else:
+                target.extend(self._item(item, pending) for item in source)
+        return copy
+
+    def _item(self, value: Any, pending: list[tuple[Any, Any]]) -> Any:
+        """The resolved text, a new empty copy of an object or an array, or the value."""
         if isinstance(value, str):
             return self._text(value)
-        if isinstance(value, dict):
-            return {key: self.resolve(item) for key, item in value.items()}
-        if isinstance(value, list):
-            return [self.resolve(item) for item in value]
+        if isinstance(value, dict | list):
+            copy: dict[str, Any] | list[Any] = {} if isinstance(value, dict) else []
+            pending.append((value, copy))
+            return copy
         return value
 
     def _text(self, text: str) -> str:
@@ -891,6 +1007,7 @@ class _Operation:
     timestamp: Any
     completed: Any
     source_uri: str
+    where: str
 
     def annotation(self) -> dict[str, Any]:
         return {
@@ -951,28 +1068,32 @@ class _SampleReader:
         self._span_parent: dict[str, str | None] = {}
         # Span id -> ordinal of the tool call that runs in the span.
         self._span_call: dict[str, int] = {}
-        # A sandbox event, its URI and the ordinal of the call that holds it in its own events.
-        self._sandbox: list[tuple[dict[str, Any], str, int | None]] = []
+        # A sandbox event, its place and the ordinal of the call that holds it in its own events.
+        self._sandbox: list[tuple[dict[str, Any], _Place, int | None]] = []
 
-    def walk(self, events: list[Any], pointer: str, owner: int | None) -> None:
+    def walk(self, events: list[Any], place: _Place, owner: int | None, depth: int = 0) -> None:
+        if depth > EVENT_DEPTH_LIMIT:
+            raise ValueError(
+                f"{place.where}: the events nest deeper than {EVENT_DEPTH_LIMIT} levels"
+            )
         previous: dict[str, Any] | None = None
         for index, raw in enumerate(events):
-            uri = f"{pointer}/{index}"
-            event = _object(raw, uri)
-            kind = event.get("event")
-            if not isinstance(kind, str):
-                raise ValueError(f"{uri}: the event has no type")
+            event_place = place.child(index)
+            event = check(_OBJECT, raw, event_place.where)
+            kind = check(_EVENT_RECORD, event, event_place.where).event
             self.counts.events[kind] += 1
             inner_owner = owner
             if kind == TOOL_EVENT:
-                ordinal = self._tool_event(event, uri)
+                ordinal = self._tool_event(event, event_place)
                 if previous is not None and _is_span_of(previous, event):
                     self._span_call[previous["id"]] = ordinal
                 inner_owner = ordinal
             elif kind == SANDBOX_EVENT:
-                self._sandbox.append((event, uri, owner))
+                check(_SANDBOX_RECORD, event, event_place.where)
+                self._sandbox.append((event, event_place, owner))
             elif kind == SPAN_BEGIN_EVENT:
-                self._span_parent[_required(event, "id", uri)] = event.get("parent_id")
+                span_id = check(_SPAN_BEGIN, event, event_place.where).id
+                self._span_parent[span_id] = event.get("parent_id")
             elif kind == SCORE_EVENT:
                 if event.get("intermediate") is True:
                     self.intermediate_scores.append(
@@ -984,20 +1105,20 @@ class _SampleReader:
                     )
             elif kind not in PASSED_OVER_EVENTS:
                 raise ValueError(
-                    f"{uri}: unknown Inspect event type {kind!r}. Add it to the adapter as an"
-                    " event it maps or as one it passes over."
+                    f"{event_place.where}: unknown Inspect event type {kind!r}. Add it to the"
+                    " adapter as an event it maps or as one it passes over."
                 )
             # Older logs keep the events of a tool call or a subtask inside it.
             nested = event.get("events")
             if isinstance(nested, list) and nested:
-                self.walk(nested, f"{uri}/events", inner_owner)
+                self.walk(nested, event_place.child("events"), inner_owner, depth + 1)
             previous = event
 
     def sandbox_operations(self) -> tuple[dict[int, list[_Operation]], list[_Operation]]:
         """Return the sandbox operations of each call and those outside every call."""
         by_call: dict[int, list[_Operation]] = {}
         outside: list[_Operation] = []
-        for event, uri, owner in self._sandbox:
+        for event, place, owner in self._sandbox:
             if owner is None:
                 owner = self._call_of_span(event.get("span_id"))
             resolve = self.resolver.resolve
@@ -1011,7 +1132,8 @@ class _SampleReader:
                 result=event.get("result"),
                 timestamp=event.get("timestamp"),
                 completed=event.get("completed"),
-                source_uri=uri,
+                source_uri=place.uri,
+                where=place.where,
             )
             if owner is None:
                 outside.append(operation)
@@ -1028,26 +1150,25 @@ class _SampleReader:
             span_id = self._span_parent.get(span_id)
         return None
 
-    def _tool_event(self, event: dict[str, Any], uri: str) -> int:
-        function = _required(event, "function", uri)
-        arguments = self.resolver.resolve(event.get("arguments") or {})
-        if not isinstance(function, str) or not isinstance(arguments, dict):
-            raise ValueError(f"{uri}: the tool call has no function name or no argument object")
-        started = _parse_time(event.get("timestamp"), f"{uri} timestamp")
+    def _tool_event(self, event: dict[str, Any], place: _Place) -> int:
+        record = check(_TOOL_RECORD, event, place.where)
+        started = record.timestamp
         if started is None:
-            raise ValueError(f"{uri}: the tool call has no timestamp")
-        ended = _parse_time(event.get("completed"), f"{uri} completed")
+            raise ValueError(f"{place.where}: the tool call has no timestamp")
+        ended = record.completed
         if ended is None and self.sample_ended is not None and self.sample_ended >= started:
             ended = self.sample_ended
         if ended is not None and ended < started:
-            raise ValueError(f"{uri}: the tool call ends at {ended}, before its start {started}")
+            raise ValueError(
+                f"{place.where}: the tool call ends at {ended}, before its start {started}"
+            )
         ordinal = len(self.tool_events) + 1
         self.tool_events.append(
             _ToolEvent(
                 ordinal=ordinal,
-                uri=uri,
-                function=function,
-                arguments=arguments,
+                uri=place.uri,
+                function=record.function,
+                arguments=self.resolver.resolve(record.arguments or {}),
                 started=started,
                 ended=ended,
                 output=self.resolver.resolve(event.get("result")),
@@ -1249,7 +1370,7 @@ class _CallBuilder:
             if observed is None:
                 continue
             if not isinstance(operation.file, str) or not operation.file:
-                raise ValueError(f"{operation.source_uri}: the {operation.action} names no file")
+                raise ValueError(f"{operation.where}: the {operation.action} names no file")
             if not operation.file.startswith("/"):
                 self.counts.unplaced_paths[f"sandbox {operation.action}"] += 1
                 continue
@@ -1348,7 +1469,8 @@ def _runs(operations: list[_Operation]) -> list[_Run]:
         if request is None:
             argv = operation.argv()
             if argv is not None:
-                code = operation.result if isinstance(operation.result, int) else None
+                result = operation.result
+                code = result if isinstance(result, int) and result in STATUS_RANGE else None
                 output = operation.output if isinstance(operation.output, str) else None
                 options = operation.options if isinstance(operation.options, dict) else {}
                 runs.append(_Run(argv, options.get("cwd"), code, output))
@@ -1636,15 +1758,11 @@ def _is_span_of(previous: dict[str, Any], tool_event: dict[str, Any]) -> bool:
     )
 
 
-def _retry_summary(retry: Any, where: str, resolver: _Resolver) -> dict[str, Any]:
+def _retry_summary(retry: _Retry, resolver: _Resolver) -> dict[str, Any]:
     """Summarise a retried attempt: its error, and the tool calls of the events it kept."""
-    record = _object(retry, where)
-    events = [
-        _object(event, f"{where}/events/{index}")
-        for index, event in enumerate(record.get("events") or [])
-    ]
+    events = retry.events or []
     return {
-        "message": resolver.resolve(record.get("message")),
+        "message": resolver.resolve(retry.message),
         "events": len(events),
         "tool_calls": [
             event.get("function") for event in events if event.get("event") == TOOL_EVENT
@@ -1693,22 +1811,20 @@ def _unique_actor_ids(records: list[_SampleRecords], location: Path) -> list[str
 
 
 def _run_attributes(
-    log_format: str, header: dict[str, Any], spec: dict[str, Any], samples: int
+    log_format: str, header: dict[str, Any], spec: _Eval, samples: int
 ) -> dict[str, Any]:
-    packages = spec.get("packages") or {}
-    config = spec.get("config") or {}
     return {
         "format": log_format,
         "log_version": header.get("version"),
         "status": header.get("status", "started"),
-        "inspect_version": packages.get("inspect_ai"),
-        "task": spec.get("task"),
-        "task_id": spec.get("task_id"),
-        "eval_id": spec.get("eval_id"),
-        "inspect_run_id": spec.get("run_id"),
-        "model": spec.get("model"),
-        "sandbox": spec.get("sandbox"),
-        "epochs": config.get("epochs"),
+        "inspect_version": (spec.packages or {}).get("inspect_ai"),
+        "task": spec.task,
+        "task_id": spec.task_id,
+        "eval_id": spec.eval_id,
+        "inspect_run_id": spec.run_id,
+        "model": spec.model,
+        "sandbox": spec.sandbox,
+        "epochs": (spec.config or {}).get("epochs"),
         "samples": samples,
     }
 
@@ -1726,35 +1842,12 @@ def _annotation(
     )
 
 
-def _parse_time(value: Any, where: str) -> datetime | None:
-    if value is None:
-        return None
-    if not isinstance(value, str):
-        raise ValueError(f"{where}: {value!r} is no ISO time")
-    parsed = datetime.fromisoformat(value)
-    if parsed.tzinfo is None:
-        raise ValueError(f"{where}: the time {value!r} has no time zone")
-    return parsed
-
-
 def _json_object(text: Any) -> dict[str, Any] | None:
-    """The JSON object that a text holds, or None."""
+    """The JSON object that a text holds, or None, also when it nests too deep to read."""
     if not isinstance(text, str):
         return None
     try:
         value = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     return value if isinstance(value, dict) else None
-
-
-def _object(value: Any, where: str) -> dict[str, Any]:
-    if not isinstance(value, dict):
-        raise ValueError(f"{where}: expected a JSON object, got {type(value).__name__}")
-    return value
-
-
-def _required(record: dict[str, Any], key: str, where: object) -> Any:
-    if key not in record or record[key] is None:
-        raise ValueError(f"{where}: the record has no {key!r}")
-    return record[key]
