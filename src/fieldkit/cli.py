@@ -47,6 +47,7 @@ from fieldkit.enrich import (
     profile_names,
     without_shell_analysis,
 )
+from fieldkit.evidence.digest import tree_digest
 from fieldkit.model import Origin, RunBundle
 from fieldkit.profiles import load_profiles
 from fieldkit.rules import evaluate, load_rules
@@ -248,6 +249,20 @@ def reanalyse(
             f"{bundle.run.run_id}: {_count(len(bundle.events), 'event')},"
             f" {_count(len(bundle.footprints), 'footprint')}"
         )
+
+
+@app.command()
+def digest(
+    location: Annotated[Path, typer.Argument(help="A file, or a folder of files.", exists=True)],
+) -> None:
+    """Print the digest of a file or a folder tree, with its files and bytes.
+
+    It is the digest that `ingest` and the `*-pull` commands keep for each run as the run
+    annotation `source.digest`: give the raw files of a run to check that they are the ones
+    the store was made from. The rule is in `fieldkit.evidence.digest`.
+    """
+    found = tree_digest(location)
+    typer.echo(f"{found.digest}\t{found.files} files\t{found.bytes} bytes")
 
 
 @app.command()
