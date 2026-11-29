@@ -7,7 +7,8 @@ of a private file by a shell event falls into one class:
 - explained: a prediction of the same event names the path or a pattern that matches it,
   with the same effect. A prediction under a tree rule (`TREE_RULES`: `rm`, `cp`, `mv`,
   `shutil.rmtree`, `shutil.copytree`, a rename, ...) also explains a change below its path,
-  since it removes, copies or moves a directory as a whole. Every other prediction, a
+  or below a path that its pattern matches, since it removes, copies or moves a directory
+  as a whole. Every other prediction, a
   declared one too, explains a change of its own path only: a written file or a made
   directory has nothing below it;
 - opaque: no such prediction, but the event has an opaque reason that can stand for a
@@ -25,8 +26,6 @@ rule that predicts changes which do not happen shows up.
 
 Known gaps, each of which can only give a missed change, never a false explained one:
 
-- A pattern of trees, as in `rm -rf out/*`, explains the paths it matches but not a change
-  below one of them, such as `out/sub/x`.
 - `cp -r SRC DIR/` is predicted as a write of `DIR/SRC`, the case where `DIR` exists. Where
   a copy to a missing `DIR` lands is not settled here.
 - `chmod -R` and `chown -R` change attributes below their path. An adapter that records such
@@ -225,7 +224,8 @@ class _Prediction:
     def covers(self, path: str) -> bool:
         if self.path == path:
             return True
-        reaches_below = self.rule in TREE_RULES
-        if reaches_below and path.startswith(self.path.rstrip("/") + "/"):
-            return True
-        return self.is_glob and path_matches(self.path, path)
+        if not self.is_glob:
+            return self.rule in TREE_RULES and path.startswith(self.path.rstrip("/") + "/")
+        if self.rule in TREE_RULES:
+            return path_matches(self.path.rstrip("/") + "/**", path)
+        return path_matches(self.path, path)

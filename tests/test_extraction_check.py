@@ -430,6 +430,46 @@ def test_equal_predictions_of_one_event_are_each_confirmed(tmp_path: Path) -> No
     assert report.unconfirmed_predictions == 0
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "rm -rf out/*",
+        'for d in out/*; do rm -r "$d"; done',
+    ],
+)
+def test_a_pattern_of_trees_explains_a_change_below_a_path_it_matches(
+    tmp_path: Path, command: str
+) -> None:
+    report = one_event_report(
+        tmp_path,
+        change(1, "/workspace/out/t.a1b/x.csv", Origin.OBSERVED, effect=Effect.DELETE),
+        *predictions_of(command),
+    )
+    assert (report.explained, report.missed) == (1, ())
+
+
+def test_a_pattern_of_files_does_not_explain_a_change_below_a_path_it_matches(
+    tmp_path: Path,
+) -> None:
+    report = one_event_report(
+        tmp_path,
+        change(1, "/workspace/out/a", Origin.OBSERVED),
+        change(1, "/workspace/out/a/x.csv", Origin.OBSERVED),
+        change(1, "/workspace/out/*", Origin.INFERRED, is_glob=True, rule="redirect.out"),
+    )
+    assert report.explained == 1
+    assert [miss.resource for miss in report.missed] == ["file://a/workspace/out/a/x.csv"]
+
+
+def test_a_pattern_of_trees_does_not_explain_a_change_beside_it(tmp_path: Path) -> None:
+    report = one_event_report(
+        tmp_path,
+        change(1, "/workspace/other/x.csv", Origin.OBSERVED, effect=Effect.DELETE),
+        *predictions_of("rm -rf out/*"),
+    )
+    assert report.explained == 0
+
+
 def test_a_star_does_not_reach_into_a_directory_below(tmp_path: Path) -> None:
     report = one_event_report(
         tmp_path,
