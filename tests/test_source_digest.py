@@ -1,4 +1,7 @@
-"""Each command that reads raw logs commits the run to them with a `source.digest`."""
+"""Each command that reads raw logs commits the run to them with a `source.digest`.
+
+`ingest` with every installed adapter is in `test_package_adapters`.
+"""
 
 import json
 from pathlib import Path
@@ -6,7 +9,7 @@ from typing import Any
 
 import httpx
 import pytest
-from test_ingest_cli import INSPECT_LOG, claude_code_run
+from test_ingest_cli import claude_code_run
 from test_swarm_company_adapter import write_run as write_company_run
 from test_swarmform_pull import RUN as SWARMFORM_RUN
 from test_swarmform_pull import Bucket, bucket_files
@@ -37,18 +40,6 @@ def invoke(*arguments: str) -> str:
     outcome = CliRunner().invoke(app, list(arguments))
     assert outcome.exit_code == 0, outcome.output
     return outcome.output
-
-
-@pytest.mark.parametrize("kind", ["folder", "file"])
-def test_ingest_commits_the_run_to_its_location(tmp_path: Path, kind: str) -> None:
-    store = tmp_path / "store"
-    if kind == "folder":
-        location = claude_code_run(tmp_path / "run", "/work")
-        invoke("ingest", "claude-code", str(location), "--run-id", "r", "--store", str(store))
-    else:
-        location = INSPECT_LOG
-        invoke("ingest", "inspect", str(location), "--run-id", "r", "--store", str(store))
-    assert stored_digests(store) == {"r": tree_digest(location).as_value()}
 
 
 def test_reanalyse_keeps_the_digest_of_the_inputs(tmp_path: Path) -> None:
