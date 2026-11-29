@@ -37,7 +37,7 @@ payload has none. It counts an item that is not a tool call as `item:<item type>
 records are malformed: one that is not a JSON object with a string `type`, a first
 `session_meta` without its id or directory, a `turn_context` whose model is not a string,
 and an item record that lacks a key that it needs or has a value of the wrong type, such as
-a change of a type that the parser does not know.
+a change of a type that the parser does not know or a time that is no date.
 
 Older versions of Codex logged commands as function calls in `response_item` records, not
 as items. `predates_items` tells such a file, so that a caller can stop and not read a file
@@ -189,8 +189,8 @@ def _take_turn_context(payload: object, state: _State) -> bool:
 
 def _take_item(payload: Mapping[str, Any], position: int, state: _State) -> bool:
     item = payload.get("item")
-    started, completed = payload.get("started_at_ms"), payload.get("completed_at_ms")
-    if not isinstance(item, Mapping) or not _is_int(started) or not _is_int(completed):
+    started, completed = _time(payload.get("started_at_ms")), _time(payload.get("completed_at_ms"))
+    if not isinstance(item, Mapping) or started is None or completed is None:
         return False
     item_id, kind = item.get("id"), item.get("type")
     if not isinstance(item_id, str) or not item_id or not isinstance(kind, str) or not kind:
@@ -218,8 +218,8 @@ def _take_item(payload: Mapping[str, Any], position: int, state: _State) -> bool
             },
             command=command,
             status=status,
-            ts=_time(started),
-            ended=_time(completed),
+            ts=started,
+            ended=completed,
             effects=effects if status == 0 else (),
             position=position,
             call_id=item_id,
@@ -315,5 +315,12 @@ def _is_int(value: object) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def _time(milliseconds: int) -> datetime:
-    return datetime.fromtimestamp(milliseconds / 1000, tz=UTC)
+def _time(milliseconds: object) -> datetime | None:
+    """Return the moment of an integer count of milliseconds since the epoch, or None for
+    another value or a count that is no date."""
+    if not _is_int(milliseconds):
+        return None
+    try:
+        return datetime.fromtimestamp(milliseconds / 1000, tz=UTC)
+    except (OverflowError, OSError, ValueError):
+        return None

@@ -65,14 +65,14 @@ text of messages and the output of calls are not stored.
 
 from __future__ import annotations
 
-import gzip
 import json
 import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any
 
+from fieldkit.adapters.files import text_lines
 from fieldkit.adapters.stream_events import (
     CwdEvidence,
     PendingEvent,
@@ -131,12 +131,13 @@ class TranscriptAdapter:
             )
             pending.extend(self._calls(turns, extractor))
 
-        untimed = sum(1 for item in pending if item.ts is None)
+        untimed = [item for item in pending if item.ts is None]
         if len(actors) > 1 and untimed:
             raise ValueError(
                 f"{location}: {self.untimed_reason}, so the order between agents is unknown: "
-                f"{untimed} of {len(pending)} calls of this run of {len(actors)} agents have no "
-                "time. Ingest each agent as a run of its own."
+                f"{len(untimed)} of {len(pending)} calls of this run of {len(actors)} agents "
+                f"have no time, the first at {untimed[0].source}. Ingest each agent as a run "
+                "of its own."
             )
         ordered = in_time_order(pending) if len(actors) > 1 else pending
         events, footprints = records(ordered, run_id, source_uri)
@@ -153,7 +154,7 @@ class TranscriptAdapter:
                 attributes={
                     "agents": len(actors),
                     "turns": sum(actor.attributes["turns"] for actor in actors),
-                    "calls_without_time": untimed,
+                    "calls_without_time": len(untimed),
                     "cwd_evidence": cwd_evidence,
                 },
             ),
@@ -340,33 +341,22 @@ def _file_turns(
 
 
 def read_records(path: Path) -> Iterator[tuple[int, dict[str, Any]]]:
-    """Yield the line number and the JSON object of each line that is not blank."""
-    for number, line in _lines(path):
+    """Yield the line number and the JSON object of each line that is not blank.
+
+    A line ends at `\\n`, and the text is UTF-8 (see `fieldkit.adapters.files.text_lines`).
+    """
+    for number, line in text_lines(path):
         if not line.strip():
             continue
         try:
             record = json.loads(line)
-        except ValueError as error:
+        except (ValueError, RecursionError) as error:
             raise ValueError(f"{path}:{number}: not a JSON record: {error}") from None
         if not isinstance(record, dict):
             raise ValueError(
                 f"{path}:{number}: a record must be a JSON object, not {type(record).__name__}"
             )
         yield number, record
-
-
-def _lines(path: Path) -> Iterator[tuple[int, str]]:
-    try:
-        with _open(path) as file:
-            yield from enumerate(file, 1)
-    except (OSError, EOFError, UnicodeDecodeError) as error:
-        raise ValueError(f"{path}: the file cannot be read: {error}") from error
-
-
-def _open(path: Path) -> TextIO:
-    if path.name.endswith(".gz"):
-        return gzip.open(path, "rt", encoding="utf-8")
-    return path.open(encoding="utf-8")
 
 
 def count_ignored(counts: Iterable[Mapping[str, int]]) -> dict[str, int]:

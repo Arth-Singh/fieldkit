@@ -352,7 +352,7 @@ def test_a_claude_code_run_of_several_agents_with_an_untimed_call_fails(tmp_path
     assert str(failure.value) == (
         f"{tmp_path}: Claude Code records without a timestamp give calls without a time, so "
         "the order between agents is unknown: 1 of 2 calls of this run of 2 agents have no "
-        "time. Ingest each agent as a run of its own."
+        "time, the first at Bob.jsonl#2. Ingest each agent as a run of its own."
     )
 
 
@@ -470,8 +470,8 @@ def test_a_codex_run_of_two_agents_fails(tmp_path: Path) -> None:
         codex(tmp_path)
     assert str(failure.value) == (
         f"{tmp_path}: Codex exec --json records carry no time, so the order between agents is "
-        "unknown: 2 of 2 calls of this run of 3 agents have no time. Ingest each agent as a "
-        "run of its own."
+        "unknown: 2 of 2 calls of this run of 3 agents have no time, the first at "
+        "Kim.jsonl#3. Ingest each agent as a run of its own."
     )
 
 
