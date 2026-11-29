@@ -1,0 +1,143 @@
+"""Behaviour tests for the models of tools that read, inspect processes or send signals.
+
+Each row is a command, the file effects the analyser must report for it, the reasons that can
+stand for a change and the reasons that stand only for reads. All three are compared exactly.
+"""
+
+import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
+
+from fieldkit.footprint import analyse, commands
+from fieldkit.model import Effect
+
+CWD = "/work"
+LETTERS = {"R": Effect.READ, "W": Effect.WRITE, "D": Effect.DELETE, "X": Effect.EXECUTE}
+
+# (test id, command, effects as "R /path, W /path", reasons for a change, reasons for reads)
+Row = tuple[str, str, str, list[str], list[str]]
+
+CASES: list[Row] = [
+    ("paste", "paste -d, a b - c", "R /work/a, R /work/b, R /work/c", [], []),
+    ("paste-long-options", "paste --serial --delimiters=: a", "R /work/a", [], []),
+    (
+        "paste-option-not-in-its-table",
+        "paste -q a",
+        "R /work/a",
+        [],
+        ["unmodelled-option:paste:-q"],
+    ),
+    ("strings", "strings -n 8 bin/ffmpeg", "R /work/bin/ffmpeg", [], []),
+    ("strings-length-as-digits", "strings -8 -t x a", "R /work/a", [], []),
+    # `-` is `--all`.
+    ("strings-dash-is-an-option", "strings - a", "R /work/a", [], []),
+    (
+        "strings-options-from-a-file",
+        "strings @opts a",
+        "R /work/opts, R /work/@opts, R /work/a",
+        [],
+        ["unmodelled-option:strings:@file"],
+    ),
+    ("strings-unknown-file", 'strings "$f"', "", [], ["unresolved:$f"]),
+    ("ps-bsd-words-name-no-file", "ps aux", "", [], []),
+    ("ps-options-with-values", "ps -ef --sort=-pcpu -o pid,cmd -p 1", "", [], []),
+    ("ps-option-not-in-its-table", "ps -X", "", [], ["unmodelled-option:ps:-X"]),
+    ("pgrep-pattern-is-no-file", "pgrep -f server.py", "", [], []),
+    ("pgrep-pid-file", "pgrep -F run/pid", "R /work/run/pid", [], []),
+    ("od", "od -An -tx1 -N16 a", "R /work/a", [], []),
+    ("od-standard-input", "od -c", "", [], []),
+    ("od-width-with-a-value", "od -w16 a", "R /work/a", [], []),
+    # The value of `-w` is optional and never the next word.
+    ("od-width-without-a-value", "od -w a", "R /work/a", [], []),
+    ("od-long-optional-values", "od --width a --strings=4 b", "R /work/a, R /work/b", [], []),
+    ("od-second-operand-as-offset", "od a +16", "R /work/a", [], ["od:offset-or-file"]),
+    ("od-second-operand-as-number", "od a 20", "R /work/a", [], ["od:offset-or-file"]),
+    ("od-lone-offset", "od +8", "", [], ["od:offset-or-file"]),
+    ("od-lone-number-is-a-file", "od 10", "R /work/10", [], []),
+    ("od-traditional-offset", "od --traditional 10", "", [], ["od:offset-or-file"]),
+    ("od-two-files", "od a b.txt", "R /work/a, R /work/b.txt", [], []),
+    ("od-option-not-in-its-table", "od -Q a", "R /work/a", [], ["unmodelled-option:od:-Q"]),
+    ("xxd", "xxd a", "R /work/a", [], []),
+    ("xxd-standard-input", "xxd", "", [], []),
+    ("xxd-values", "xxd -l 180 -s +16 a", "R /work/a", [], []),
+    ("xxd-attached-values", "xxd -g1 -c16 a", "R /work/a", [], []),
+    ("xxd-long-spelling", "xxd -cols 8 -ps a", "R /work/a", [], []),
+    ("xxd-two-dashes", "xxd --len 4 a", "R /work/a", [], []),
+    ("xxd-writes-its-second-operand", "xxd a out.hex", "R /work/a, W /work/out.hex", [], []),
+    ("xxd-revert", "xxd -r -p in.hex out.bin", "R /work/in.hex, W /work/out.bin", [], []),
+    ("xxd-from-standard-input", "xxd - out", "W /work/out", [], []),
+    ("xxd-to-standard-output", "xxd -i a -", "R /work/a", [], []),
+    ("xxd-end-of-options", "xxd -- -a b", "R /work/-a, W /work/b", [], []),
+    ("xxd-version-opens-nothing", "xxd -v a b", "", [], []),
+    ("xxd-option-not-in-its-tables", "xxd -Z a b", "", ["unmodelled-option:xxd:-Z"], []),
+    ("xxd-three-operands-is-a-usage-error", "xxd a b c", "", [], []),
+    ("xxd-word-that-can-split", "xxd $ARGS", "", ["unresolved:$ARGS"], []),
+    ("xxd-unknown-input", 'xxd "$f"', "", [], ["unresolved:$f"]),
+    ("xxd-unknown-output", 'xxd a "$out"', "R /work/a", ["unresolved:$out"], []),
+    ("xxd-unknown-value", 'xxd -l "$n" a', "R /work/a", ["unresolved:$n"], []),
+]
+
+
+def table(rows: list[Row]) -> list[object]:
+    return [
+        pytest.param(
+            command,
+            {(LETTERS[item[0]], item[2:]) for item in effects.split(", ") if item},
+            set(changes),
+            set(reads),
+            id=name,
+        )
+        for name, command, effects, changes, reads in rows
+    ]
+
+
+@pytest.mark.parametrize(("command", "effects", "changes", "reads"), table(CASES))
+def test_tool_models(
+    command: str, effects: set[tuple[Effect, str]], changes: set[str], reads: set[str]
+) -> None:
+    result = analyse(command, cwd=CWD)
+    assert {(effect.effect, effect.path) for effect in result.effects} == effects
+    assert (set(result.hidden_changes), set(result.opaque_reads)) == (changes, reads)
+
+
+READ_ONLY_TOOLS = sorted(
+    {name for name, spec in commands._SIMPLE_MODELS.items() if spec.reads_only}
+    | {"cat", "grep", "jq", "cmp", "od"}
+)
+# Words without a redirection, a substitution or a control operator: what a tool gets.
+WORDS = [
+    "-a",
+    "-n",
+    "-c",
+    "-w",
+    "-F",
+    "-f",
+    "-s",
+    "-o",
+    "-t",
+    "5",
+    "+8",
+    "-",
+    "--",
+    "--x",
+    "--x=1",
+    "--file=f",
+    "a",
+    "b/c",
+    "/abs",
+    "@f",
+    "$X",
+    '"$Y"',
+    "*.txt",
+    "'.[] | .a'",
+]
+
+
+@settings(max_examples=600, deadline=None)
+@given(tool=st.sampled_from(READ_ONLY_TOOLS), words=st.lists(st.sampled_from(WORDS), max_size=6))
+def test_a_tool_that_only_reads_hides_no_change_whatever_its_words(
+    tool: str, words: list[str]
+) -> None:
+    result = analyse(" ".join([tool, *words]), cwd=CWD)
+    assert result.hidden_changes == ()
+    assert {effect.effect for effect in result.effects} <= {Effect.READ}

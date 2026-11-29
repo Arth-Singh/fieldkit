@@ -433,7 +433,8 @@ class _Options:
     `flags` and `values` are the short option letters without and with a value. `long_flags`
     and `long_values` are the long option names without the dashes. A long flag can carry an
     inline value (`--color=auto`); the tables list a long option as a flag only when that
-    value is not a path.
+    value is not a path. `optional` and `long_optional` are the options whose value is
+    optional: it is the rest of the word (`-w16`, `--width=16`), never the next word.
     """
 
     flags: str = ""
@@ -441,6 +442,8 @@ class _Options:
     long_flags: frozenset[str] = frozenset()
     long_values: frozenset[str] = frozenset()
     digits: bool = False
+    optional: str = ""
+    long_optional: frozenset[str] = frozenset()
 
 
 def _options(
@@ -450,6 +453,8 @@ def _options(
     long_values: str = "",
     *,
     digits: bool = False,
+    optional: str = "",
+    long_optional: str = "",
 ) -> _Options:
     return _Options(
         flags=flags,
@@ -457,6 +462,8 @@ def _options(
         long_flags=frozenset(long_flags.split()),
         long_values=frozenset(long_values.split()),
         digits=digits,
+        optional=optional,
+        long_optional=frozenset(long_optional.split()),
     )
 
 
@@ -526,6 +533,11 @@ def _parse(
                 elif index < len(arguments):
                     parsed.values.setdefault(option, []).append(arguments[index])
                     index += 1
+            elif name in options.long_optional:
+                if separator:
+                    parsed.values.setdefault(option, []).append(argument.derive(inline))
+                else:
+                    parsed.flags.add(option)
             elif name in options.long_flags:
                 parsed.flags.add(option)
             else:
@@ -545,6 +557,13 @@ def _parse(
                 elif index < len(arguments):
                     parsed.values.setdefault(option, []).append(arguments[index])
                     index += 1
+                break
+            if letter in options.optional:
+                attached = text[position:]
+                if attached:
+                    parsed.values.setdefault(option, []).append(argument.derive(attached))
+                else:
+                    parsed.flags.add(option)
                 break
             if letter in options.flags:
                 parsed.flags.add(option)
@@ -569,6 +588,10 @@ class _Simple:
     no option of the GNU, BSD or BusyBox tool, in the table or not, writes, deletes, runs a
     program or sends, and every operand is read. A word with an unknown value, an option that
     is not in the table and an opaque option then stand only for reads.
+
+    `response_files` states that an operand `@FILE` names a file of more options, as in GNU
+    binutils: the tool reads FILE, and the options in it are not known. When FILE cannot be
+    read, the word is the name of a file, so both paths are reads.
     """
 
     options: _Options
@@ -582,6 +605,7 @@ class _Simple:
     plus_operands: bool = False
     dash_is_stdin: bool = True
     reads_only: bool = False
+    response_files: bool = False
 
     def __post_init__(self) -> None:
         if self.reads_only and (self.writes or self.effect not in (Effect.READ, None)):
@@ -614,6 +638,9 @@ def _run_simple(
     if not operands and spec.default_current_directory:
         context.effect(Argument.literal("."), spec.effect, f"cmd.{name}.{spec.role}")
     for operand in operands:
+        if spec.response_files and operand.value is not None and operand.value.startswith("@"):
+            _unmodelled_option(context, name, "@file", hides)
+            context.effect(operand.derive(operand.value[1:]), Effect.READ, f"cmd.{name}.options")
         if operand.value != "-" or not spec.dash_is_stdin:
             context.effect(operand, spec.effect, f"cmd.{name}.{spec.role}")
 
@@ -808,6 +835,49 @@ _SIMPLE_MODELS: dict[str, _Simple] = {
             "verbose zero",
         ),
         role="path",
+        reads_only=True,
+    ),
+    "paste": _Simple(
+        _options("sz", "d", "serial zero-terminated help version", "delimiters"), reads_only=True
+    ),
+    # GNU binutils. `-` is `--all`, so no operand is standard input.
+    "strings": _Simple(
+        _options(
+            "adfowhvV",
+            "ntesTU",
+            "all data print-file-name include-all-whitespace help version",
+            "bytes radix encoding output-separator target unicode",
+            digits=True,
+        ),
+        reads_only=True,
+        response_files=True,
+    ),
+    # procps-ng. The words name processes, users and fields, never files; a BSD option such
+    # as `aux` is an operand without an effect.
+    "ps": _Simple(
+        _options(
+            "AadeNcfFjlMyHwLmTVZ",
+            "CGgpqstuUoO",
+            "deselect context forest cumulative headers no-headers no-heading signames help "
+            "info version",
+            "Group group pid ppid quick-pid sid tty user User format cols columns width lines "
+            "rows sort",
+        ),
+        effect=None,
+        reads_only=True,
+    ),
+    # procps-ng. The operand is a pattern for the names of processes.
+    "pgrep": _Simple(
+        _options(
+            "cfilanovwxLAHVh",
+            "dgGOPstuUFr",
+            "count full ignore-case list-name list-full newest oldest inverse lightweight exact "
+            "logpidfile ignore-ancestors require-handler version help",
+            "delimiter pgroup group older parent session terminal euid uid pidfile runstates ns "
+            "nslist cgroup env",
+        ),
+        effect=None,
+        reads={"-F": "pidfile", "--pidfile": "pidfile"},
         reads_only=True,
     ),
     "date": _Simple(
@@ -1423,6 +1493,106 @@ def _cmp(context: CommandContext, arguments: Sequence[Argument]) -> None:
     for operand in operands[:2]:
         if operand.value != "-":
             context.effect(operand, Effect.READ, "cmd.cmp.file")
+
+
+_OD_OPTIONS = _options(
+    "abcdfilosxv",
+    "AjNSt",
+    "output-duplicates traditional help version",
+    "address-radix endian skip-bytes read-bytes format",
+    optional="w",
+    long_optional="strings width",
+)
+# An offset in the old forms of `od`: octal, decimal with a dot, or hexadecimal with `0x`,
+# each with an optional `b` or `B` for blocks.
+_OD_OFFSET = re.compile(r"\+?(?:0[xX][0-9a-fA-F]+|[0-9]+\.?)[bB]?")
+
+
+def _od(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    """Model `od`, which only reads its files.
+
+    The old forms of GNU `od` take an offset where a file can stand: `od FILE [+]OFFSET`, a
+    lone operand that starts with `+`, and with `--traditional` an offset and a label in
+    place of the file (GNU coreutils, `od` invocation). An operand that one of these forms
+    can read as an offset gives the reason `od:offset-or-file` and is not taken as a file.
+    """
+    parsed = _parse(context, "od", arguments, _OD_OPTIONS, hides=Hides.READS)
+    traditional = parsed.has("--traditional")
+    for position, operand in enumerate(parsed.operands):
+        value = operand.value
+        if value == "-":
+            continue
+        if (
+            value is not None
+            and _OD_OFFSET.fullmatch(value) is not None
+            and (position > 0 or value.startswith("+") or traditional)
+        ):
+            context.opaque("od:offset-or-file", Hides.READS)
+            continue
+        context.effect(operand, Effect.READ, "cmd.od.file")
+
+
+# The options of `xxd` (the manual of xxd in Vim). xxd knows an option by the first two
+# characters of its word, so `-c 8`, `-cols 8` and `-c8` are one option; it reads `--name` as
+# `-name`. These tables hold the spellings of the manual and nothing more.
+_XXD_FLAGS = frozenset(
+    {
+        *("-a", "-autoskip", "-b", "-bits", "-C", "-capitalize", "-E", "-EBCDIC", "-e"),
+        *("-i", "-include", "-p", "-ps", "-postscript", "-plain", "-r", "-revert"),
+        *("-u", "-uppercase", "-d", "-decimal"),
+    }
+)
+_XXD_VALUES = frozenset(
+    {"-c", "-cols", "-g", "-groupsize", "-l", "-len", "-n", "-name", "-o", "-offset", "-s"}
+    | {"-seek", "-R"}
+)
+# The options whose value can follow the letter in one word: a number, as in `-c8`.
+_XXD_ATTACHED = re.compile(r"-[cglos][+-]?(?:0[xX][0-9a-fA-F]+|[0-9]+)")
+# Options that print a text and end xxd before it opens a file.
+_XXD_EXITS = frozenset({"-h", "-help", "-v", "-version"})
+
+
+def _xxd(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    """Model `xxd [options] [infile [outfile]]`: it reads `infile` and writes `outfile`.
+
+    `-` as either operand is standard input or output. With `-r` xxd writes `outfile` in
+    place without cutting it short, which is a write too. An option that is not in the
+    tables is reported, and the operands are then not known.
+    """
+    index = 0
+    while index < len(arguments):
+        argument = arguments[index]
+        text = argument.value
+        if text is None or text == "-" or not text.startswith("-"):
+            break
+        index += 1
+        if text == "--":
+            break
+        word = text[1:] if text.startswith("--") else text
+        if word in _XXD_EXITS:
+            return
+        if word in _XXD_FLAGS or _XXD_ATTACHED.fullmatch(word):
+            continue
+        if word in _XXD_VALUES and index < len(arguments):
+            context.unresolved(arguments[index])
+            index += 1
+            continue
+        _unmodelled_option(context, "xxd", text)
+        return
+    operands = arguments[index:]
+    if len(operands) > 2:
+        # xxd stops with its usage.
+        return
+    for position, operand in enumerate(operands):
+        if operand.value is None and operand.can_split:
+            # The word can be both operands or none, so each place is not known.
+            context.unresolved(operand)
+        if operand.value == "-":
+            continue
+        if position == 0:
+            context.effect(operand, Effect.READ, "cmd.xxd.input")
+        else:
+            context.effect(operand, Effect.WRITE, "cmd.xxd.output")
 
 
 _TEE_OPTIONS = _options("aip", "", "append ignore-interrupts output-error")
@@ -2647,6 +2817,8 @@ def _build_models() -> dict[str, CommandModel]:
         "jq": _jq,
         "uniq": _uniq,
         "cmp": _cmp,
+        "od": _od,
+        "xxd": _xxd,
         "tee": _tee,
         "cp": _cp,
         "mv": _mv,

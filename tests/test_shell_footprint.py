@@ -5743,6 +5743,10 @@ SHELL_FRAGMENTS = [
     "export",
     "unset",
     "source",
+    "od",
+    "xxd",
+    "strings",
+    "ps",
     "-c",
     "-i",
     "-o",
@@ -5869,6 +5873,7 @@ READ_ONLY_FAMILIES = (
     "python:dynamic-path",
     "unmodelled-option:",
     "jq:",
+    "od:",
 )
 # The reasons that never stand only for reads: a program that the analysis does not know or
 # whose content may not be the one it read, and a part of the source it could not read.
