@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from itertools import starmap
 from typing import Any
 
-from fieldkit.model import Effect
+from fieldkit.model import STATUS_RANGE, Effect
 from fieldkit.streams import (
     WEB_SEARCH,
     StreamCall,
@@ -196,9 +196,18 @@ def _call(item: _Item, position: int) -> StreamCall:
 
 
 def item_status(fields: Mapping[str, Any]) -> int | None:
-    """Return the exit code of the item, or 0 or 1 from its state when it has no exit code."""
+    """Return the exit code of the item, or 0 or 1 from its state when it has no exit code.
+
+    An exit code that is not an integer in `fieldkit.model.STATUS_RANGE` counts as none.
+    """
     exit_code = fields.get("exit_code")
-    code = exit_code if isinstance(exit_code, int) and not isinstance(exit_code, bool) else None
+    code = (
+        exit_code
+        if isinstance(exit_code, int)
+        and not isinstance(exit_code, bool)
+        and exit_code in STATUS_RANGE
+        else None
+    )
     state = fields.get("status")
     if isinstance(state, str) and state in FAILED_STATES:
         return ERROR_STATUS if code is None or code == 0 else code

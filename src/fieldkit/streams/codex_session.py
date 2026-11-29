@@ -37,7 +37,8 @@ payload has none. It counts an item that is not a tool call as `item:<item type>
 records are malformed: one that is not a JSON object with a string `type`, a first
 `session_meta` without its id or directory, a `turn_context` whose model is not a string,
 and an item record that lacks a key that it needs or has a value of the wrong type, such as
-a change of a type that the parser does not know or a time that is no date.
+a change of a type that the parser does not know, a time that is no date or an exit code
+outside `fieldkit.model.STATUS_RANGE`.
 
 Older versions of Codex logged commands as function calls in `response_item` records, not
 as items. `predates_items` tells such a file, so that a caller can stop and not read a file
@@ -54,7 +55,7 @@ from datetime import UTC, datetime
 from typing import Any, TypeGuard
 from urllib.parse import unquote, urlsplit
 
-from fieldkit.model import Effect
+from fieldkit.model import STATUS_RANGE, Effect
 from fieldkit.streams import (
     COMMAND_FLAGS,
     SHELL_NAMES,
@@ -262,7 +263,7 @@ def _effects(kind: str, item: Mapping[str, Any]) -> tuple[StreamEffect, ...] | N
 
 def _status_fields_well_formed(item: Mapping[str, Any]) -> bool:
     exit_code, state = item.get("exit_code"), item.get("status")
-    if exit_code is not None and not _is_int(exit_code):
+    if exit_code is not None and (not _is_int(exit_code) or exit_code not in STATUS_RANGE):
         return False
     return state is None or isinstance(state, str)
 

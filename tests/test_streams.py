@@ -453,6 +453,8 @@ def test_a_codex_command_is_one_call_from_its_last_record() -> None:
         (0, "failed", 1),
         (None, "completed", 0),
         (None, "in_progress", None),
+        (2**31, "failed", 1),
+        (2**31, "completed", 0),
     ],
 )
 def test_the_status_of_a_codex_command(

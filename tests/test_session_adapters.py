@@ -900,6 +900,7 @@ def test_the_rollouts_of_several_threads_are_ordered_by_time(tmp_path: Path) -> 
         (completed({"type": "X", "id": "m", "exit_code": "0"}, 1, 2), "event_msg:item_completed"),
         (completed({"type": "X", "id": "m", "status": 0}, 1, 2), "event_msg:item_completed"),
         (completed({"type": "X", "id": "m", "exit_code": True}, 1, 2), "event_msg:item_completed"),
+        (completed({"type": "X", "id": "m", "exit_code": 2**31}, 1, 2), "event_msg:item_completed"),
         (rollout_record("turn_context", 1, {"model": 4}), "turn_context"),
         (rollout_record("turn_context", 1, {}) | {"payload": None}, "turn_context"),
         ("[1, 2]", ""),
