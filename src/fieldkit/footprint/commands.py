@@ -66,6 +66,7 @@ DIRECTORY_RULES = frozenset(
     {
         "cmd.mkdir.parent",
         "cmd.mkdir.path",
+        "cmd.mktemp.directory",
         "python.os.makedirs",
         "python.os.mkdir",
         "python.path.mkdir",
@@ -112,6 +113,10 @@ CONTENT_KEEPING_RULES = DIRECTORY_RULES | frozenset(
         "python.shutil.chown",
     }
 )
+
+# The directory of temporary files. The analysis takes `TMPDIR` as unset (see the
+# assumptions of `fieldkit.footprint.shell`).
+TEMPORARY_DIRECTORY = "/tmp"
 
 _GLOB_CHARACTERS = "*?["
 
@@ -273,6 +278,12 @@ class CommandContext(Protocol):
 
     def print_text(self, text: str) -> None:
         """Record that the standard output of the command is exactly this text."""
+
+    def print_path(self, path: Argument) -> None:
+        """Record that the standard output of the command is one path and a newline.
+
+        `path` is a pattern when the command makes up part of the name, as `mktemp` does.
+        """
 
     def write_text(self, target: Argument, text: str) -> None:
         """Record that the command made exactly this text the content of the file `target`."""
@@ -2059,6 +2070,73 @@ def _find(context: CommandContext, arguments: Sequence[Argument]) -> None:
         context.print_paths(PathList(tuple(printed), is_null_terminated=True in terminators))
 
 
+# -- temporary files --------------------------------------------------------------------------
+
+_MKTEMP_OPTIONS = _options(
+    "dqut", "p", "directory quiet dry-run help version", "suffix", long_optional="tmpdir"
+)
+# The template of GNU mktemp when the command gives none.
+_MKTEMP_TEMPLATE = "tmp.XXXXXXXXXX"
+# The last run of `X` in a template, and the rest of its last part.
+_MKTEMP_RUN = re.compile(r"(X+)([^X/]*)$")
+_MKTEMP_LEAST_RUN = 3
+
+
+def _as_pattern(argument: Argument) -> str:
+    """Return the text of a known argument as a pattern."""
+    assert argument.value is not None
+    return argument.value if argument.is_glob else escape_glob(argument.value)
+
+
+def _mktemp(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    """Model `mktemp` (GNU coreutils): it makes a file, or a directory with `-d`.
+
+    mktemp replaces the last run of `X` in its template with as many letters and digits,
+    and prints the path. The path is reported as a pattern with a `?` for each `X`. Without
+    a template the template is `tmp.XXXXXXXXXX` in the directory of temporary files. With
+    `-p DIR`, `--tmpdir[=DIR]` or `-t`, the template is a name in DIR or, without DIR, in
+    the directory of temporary files. `-u` makes nothing.
+
+    mktemp fails and makes nothing for a template whose last part has fewer than three `X`
+    in its last run, for `--suffix` with a template that does not end in `X`, for an
+    absolute template in a directory, for `-t` with a slash in the template, and for more
+    than one template.
+    """
+    parsed = _parse(context, "mktemp", arguments, _MKTEMP_OPTIONS)
+    if parsed.has("--help", "--version") or len(parsed.operands) > 1:
+        return
+    template = parsed.operands[0] if parsed.operands else Argument.literal(_MKTEMP_TEMPLATE)
+    directories = [value for value in parsed.values_of("-p", "--tmpdir") if value.value != ""]
+    in_directory = not parsed.operands or parsed.has("-t", "-p", "--tmpdir")
+    suffixes = parsed.values_of("--suffix")
+    if any(part.value is None for part in (template, *directories[-1:], *suffixes[-1:])):
+        # `_parse` reported each part that is not known: the place of the path is not known.
+        return
+    name = _as_pattern(template)
+    suffix = _as_pattern(suffixes[-1]) if suffixes else ""
+    run = _MKTEMP_RUN.search(name)
+    if (
+        run is None
+        or len(run.group(1)) < _MKTEMP_LEAST_RUN
+        or (suffix and run.group(2))
+        or "/" in suffix
+        or (in_directory and name.startswith("/"))
+        or (parsed.has("-t") and "/" in name)
+    ):
+        return
+    name = name[: run.start(1)] + "?" * len(run.group(1)) + run.group(2) + suffix
+    if in_directory:
+        directory = _as_pattern(directories[-1]) if directories else TEMPORARY_DIRECTORY
+        name = posixpath.join(directory, name)
+    created = Argument(value=name, source="mktemp", is_glob=True)
+    if not parsed.has("-u", "--dry-run"):
+        if parsed.has("-d", "--directory"):
+            context.effect(created, Effect.WRITE, "cmd.mktemp.directory")
+        else:
+            context.effect(created, Effect.WRITE, "cmd.mktemp.file")
+    context.print_path(created)
+
+
 # -- archives ---------------------------------------------------------------------------------
 
 _TAR_OPTIONS = _options(
@@ -2883,6 +2961,7 @@ def _build_models() -> dict[str, CommandModel]:
         "chgrp": _chown,
         "find": _find,
         "tar": _tar,
+        "mktemp": _mktemp,
         "zip": _zip,
         "unzip": _unzip,
         "gzip": _gzip_compress,

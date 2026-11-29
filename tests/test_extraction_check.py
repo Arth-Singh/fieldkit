@@ -435,6 +435,7 @@ def test_equal_predictions_of_one_event_are_each_confirmed(tmp_path: Path) -> No
     [
         "rm -rf out/*",
         'for d in out/*; do rm -r "$d"; done',
+        'T=$(mktemp -d /workspace/out/t.XXX); rm -rf "$T"',
     ],
 )
 def test_a_pattern_of_trees_explains_a_change_below_a_path_it_matches(

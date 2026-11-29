@@ -22,7 +22,9 @@ Assumptions:
 - Paths are normalised as text. Symbolic links are not followed.
 - Only variables assigned inside the command string are known. A variable from the
   environment, a positional parameter, `~` and the output of a command substitution are not
-  known, and a path that needs one of them is reported as `unresolved:<text>`.
+  known, and a path that needs one of them is reported as `unresolved:<text>`. Two command
+  substitutions have a known output: `$(pwd)` and a single `mktemp` (see Conventions).
+- `TMPDIR` is not set, so a program that makes temporary files makes them in `/tmp`.
 - Option tables follow GNU tools.
 - A launcher that the caller declares starts its command with the arguments it receives, and
   does nothing else.
@@ -51,6 +53,9 @@ Conventions:
   that to `DIR/**/PATTERN`.
 - `cp a b` and `mv a b` report a write to `b`. When `b` is an existing directory the file
   lands inside it; the command line does not say which case applies.
+- `$(mktemp -d)` is the path that `mktemp` made: a pattern with `?` in place of the letters
+  that `mktemp` made up, as `/tmp/tmp.??????????`. A word with it is reported as a pattern,
+  in the same way as the variable of `for f in *.csv`.
 
 File contents:
 
@@ -1294,6 +1299,7 @@ class _Analyser:
         # What the last command printed, with the dispatch depth of that command.
         self._printed: tuple[int, PathList] | None = None
         self._printed_text: tuple[int, str] | None = None
+        self._printed_path: tuple[int, Argument] | None = None
         self._files = _Files(files or {}, changed)
         # The clock of the opaque reasons that can stand for a change: each such reason has
         # the time at which it last came up. A reason that stands only for reads changes no
@@ -1513,6 +1519,9 @@ class _Analyser:
 
     def record_printed_text(self, depth: int, text: str) -> None:
         self._printed_text = (depth, text)
+
+    def record_printed_path(self, depth: int, path: Argument) -> None:
+        self._printed_path = (depth, path)
 
     def _begin_part(self, kind: _PartKind) -> _Part:
         part = _Part(kind, self._clock)
@@ -2080,6 +2089,7 @@ class _Analyser:
         # of this command ran before it.
         self._printed = None
         self._printed_text = None
+        self._printed_path = None
         try:
             self._dispatch(argv, stdin, environment)
         finally:
@@ -3142,7 +3152,23 @@ class _Analyser:
         if is_pwd and self._state.cwd is not None:
             word.add(self._state.cwd, _Kind.QUOTED if quoted else _Kind.EXPANDED)
             return
+        depth = self._dispatch_depth
+        self._printed_path = None
         self._run_isolated(node.children, Stdin(StdinKind.INHERITED))
+        printed = self._printed_path
+        # The output is the one path that a single command prints, without its newline. A
+        # command that this one starts is deeper: its output is not known to be all of it.
+        if (
+            len(statements) == 1
+            and statements[0].type == "command"
+            and printed is not None
+            and printed[0] == depth + 1
+            and printed[1].value is not None
+            and printed[1].is_glob
+        ):
+            word.add(printed[1].value, _Kind.MATCHED)
+            word.matched.append(brief(self._text(node)))
+            return
         word.unresolved.append(brief(self._text(node)))
 
 
@@ -3205,6 +3231,9 @@ class _Context:
 
     def print_text(self, text: str) -> None:
         self._analyser.record_printed_text(self._depth, text)
+
+    def print_path(self, path: Argument) -> None:
+        self._analyser.record_printed_path(self._depth, path)
 
     def write_text(self, target: Argument, text: str) -> None:
         self._analyser.set_content(target, text)

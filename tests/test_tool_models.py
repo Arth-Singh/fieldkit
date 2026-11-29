@@ -1,4 +1,5 @@
-"""Behaviour tests for the models of tools that read, inspect processes or send signals.
+"""Behaviour tests for the models of tools that read, inspect processes, send signals or
+make temporary files.
 
 Each row is a command, the file effects the analyser must report for it, the reasons that can
 stand for a change and the reasons that stand only for reads. All three are compared exactly.
@@ -9,6 +10,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from fieldkit.footprint import analyse, commands
+from fieldkit.footprint.commands import DIRECTORY_RULES
 from fieldkit.model import Effect
 
 CWD = "/work"
@@ -85,6 +87,104 @@ CASES: list[Row] = [
     ("hostname-sets-the-name", "hostname box", "", ["hostname:set"], []),
     ("hostname-from-a-file", "hostname -F /etc/hostname", "R /etc/hostname", ["hostname:set"], []),
     ("hostname-unknown-name", 'hostname "$H"', "", ["unresolved:$H", "hostname:set"], []),
+    ("mktemp-file", "mktemp", "W /tmp/tmp.??????????", [], []),
+    ("mktemp-directory", "mktemp -d /tmp/play.XXXXXX", "W /tmp/play.??????", [], []),
+    ("mktemp-relative-template", "mktemp foo.XXXX.txt", "W /work/foo.????.txt", [], []),
+    ("mktemp-suffix", "mktemp --suffix=.y4m", "W /tmp/tmp.??????????.y4m", [], []),
+    ("mktemp-in-a-directory", "mktemp -p out x.XXX", "W /work/out/x.???", [], []),
+    ("mktemp-t-in-a-directory", "mktemp --tmpdir=d -t foo.XXXXXX", "W /work/d/foo.??????", [], []),
+    ("mktemp-t", "mktemp -t foo.XXXXXX", "W /tmp/foo.??????", [], []),
+    ("mktemp-tmpdir-without-a-directory", "mktemp --tmpdir foo.XXX", "W /tmp/foo.???", [], []),
+    ("mktemp-empty-directory", "mktemp -p '' foo.XXX", "W /tmp/foo.???", [], []),
+    ("mktemp-last-run-of-x", "mktemp aXXXbXXXX", "W /work/aXXXb????", [], []),
+    ("mktemp-dry-run", "mktemp -u", "", [], []),
+    ("mktemp-too-few-x", "mktemp a.XX", "", [], []),
+    ("mktemp-x-not-in-the-last-part", "mktemp XXX/a", "", [], []),
+    ("mktemp-suffix-after-x-only", "mktemp --suffix=.c a.XXX.b", "", [], []),
+    ("mktemp-suffix-without-a-slash", "mktemp --suffix=/c a.XXX", "", [], []),
+    ("mktemp-absolute-template-in-a-directory", "mktemp -p d /abs.XXX", "", [], []),
+    ("mktemp-t-with-a-slash", "mktemp -t a/b.XXX", "", [], []),
+    ("mktemp-two-templates", "mktemp a.XXX b.XXX", "", [], []),
+    ("mktemp-help", "mktemp --help", "", [], []),
+    ("mktemp-quotes-glob-characters", "mktemp 'a*.XXX'", "W /work/a[*].???", [], []),
+    ("mktemp-unknown-directory", 'mktemp -d "$D/x.XXXX"', "", ["unresolved:$D"], []),
+    (
+        "mktemp-option-not-in-its-table",
+        "mktemp -Q",
+        "W /tmp/tmp.??????????",
+        ["unmodelled-option:mktemp:-Q"],
+        [],
+    ),
+    (
+        "mktemp-output-is-a-pattern",
+        'T=$(mktemp -d); echo x > "$T/a"; rm -rf "$T"',
+        "W /tmp/tmp.??????????, W /tmp/tmp.??????????/a, D /tmp/tmp.??????????",
+        [],
+        [],
+    ),
+    (
+        "mktemp-output-in-a-word",
+        'cp b "$(mktemp -d)/"',
+        "R /work/b, W /tmp/tmp.??????????, W /tmp/tmp.??????????/b",
+        [],
+        [],
+    ),
+    (
+        "mktemp-output-of-a-dry-run",
+        'f=$(mktemp -u /tmp/s-XXXXXX); touch "$f"',
+        "W /tmp/s-??????",
+        [],
+        [],
+    ),
+    (
+        "mktemp-output-after-a-redirection-is-not-known",
+        'touch "$(mktemp 2>/dev/null)"',
+        "W /tmp/tmp.??????????",
+        ["unresolved:$(mktemp 2>/dev/null)"],
+        [],
+    ),
+    (
+        "mktemp-output-of-two-commands-is-not-known",
+        'touch "$(mktemp; echo)"',
+        "W /tmp/tmp.??????????",
+        ["unresolved:$(mktemp; echo)"],
+        [],
+    ),
+    (
+        "mktemp-output-through-a-wrapper-is-not-known",
+        'touch "$(nice mktemp)"',
+        "W /tmp/tmp.??????????",
+        ["unresolved:$(nice mktemp)"],
+        [],
+    ),
+    (
+        "mktemp-output-of-an-earlier-command-is-not-known",
+        'touch "$(mktemp; true)" "$(true)"',
+        "W /tmp/tmp.??????????",
+        ["unresolved:$(mktemp; true)", "unresolved:$(true)"],
+        [],
+    ),
+    (
+        "mktemp-output-after-another-command-is-not-known",
+        'touch "$(true; mktemp)"',
+        "W /tmp/tmp.??????????",
+        ["unresolved:$(true; mktemp)"],
+        [],
+    ),
+    (
+        "output-of-an-empty-command-is-not-known",
+        'E=; mktemp; touch "$($E)"',
+        "W /tmp/tmp.??????????",
+        ["unresolved:$($E)"],
+        [],
+    ),
+    (
+        "output-of-a-command-around-mktemp-is-not-known",
+        'cat "$(touch "$(mktemp)")"',
+        "W /tmp/tmp.??????????",
+        [],
+        ['unresolved:$(touch "$(mktemp)")'],
+    ),
 ]
 
 
@@ -108,6 +208,12 @@ def test_tool_models(
     result = analyse(command, cwd=CWD)
     assert {(effect.effect, effect.path) for effect in result.effects} == effects
     assert (set(result.hidden_changes), set(result.opaque_reads)) == (changes, reads)
+
+
+def test_a_directory_that_mktemp_makes_is_empty() -> None:
+    made = {effect.rule for effect in analyse("mktemp -d; mktemp", cwd=CWD).effects}
+    assert made == {"cmd.mktemp.directory", "cmd.mktemp.file"}
+    assert made & DIRECTORY_RULES == {"cmd.mktemp.directory"}
 
 
 READ_ONLY_TOOLS = sorted(
