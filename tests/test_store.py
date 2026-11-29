@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -161,8 +162,8 @@ def test_a_run_whose_write_stopped_part_way_is_not_listed(
     store = Store(tmp_path)
     real = store_module.pq.write_table
 
-    def write_table(table: object, where: Path, **options: object) -> None:
-        if where.parent.name == failing:
+    def write_table(table: object, where: str, **options: object) -> None:
+        if Path(where).parent.name == failing:
             raise OSError("disk full")
         real(table, where, **options)
 
@@ -170,6 +171,20 @@ def test_a_run_whose_write_stopped_part_way_is_not_listed(
     with pytest.raises(OSError, match="disk full"):
         store.write_run(make_bundle())
     assert store.run_ids() == []
+    assert [path.name for path in tmp_path.rglob(".*")] == []
+
+
+def test_two_writers_of_one_run_leave_one_whole_run(tmp_path: Path) -> None:
+    store = Store(tmp_path)
+    first, second = make_bundle(), make_bundle(write_path="/shared/other.txt")
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        writes = [
+            pool.submit(store.write_run, bundle) for _ in range(40) for bundle in (first, second)
+        ]
+    for write in writes:
+        write.result()
+    assert store.read_run(RUN_ID) in (first, second)
+    assert [path.name for path in tmp_path.rglob(".*")] == []
 
 
 def test_empty_store_has_queryable_tables(tmp_path: Path) -> None:

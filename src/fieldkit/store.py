@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -53,7 +54,8 @@ class Store:
         """Write the tables of one run, each file by an atomic rename.
 
         The `runs` file is written last, so a run that `run_ids` lists has all its tables,
-        also after a write that stopped part way.
+        also after a write that stopped part way. Each write goes to its own temporary file,
+        so two processes that write the same run never mix their files: the last rename wins.
         """
         key = _run_key(bundle.run.run_id)
         for spec in sorted(TABLES, key=lambda spec: spec.name == "runs"):
@@ -62,10 +64,14 @@ class Store:
             table = _to_table(spec, records)
             directory = self.root / spec.name
             directory.mkdir(parents=True, exist_ok=True)
-            target = directory / f"{key}.parquet"
-            temporary = directory / f".{key}.parquet.tmp"
-            pq.write_table(table, temporary, compression="zstd")
-            os.replace(temporary, target)
+            handle, temporary = tempfile.mkstemp(dir=directory, prefix=f".{key}.", suffix=".tmp")
+            os.close(handle)
+            try:
+                pq.write_table(table, temporary, compression="zstd")
+                os.replace(temporary, directory / f"{key}.parquet")
+            except BaseException:
+                os.unlink(temporary)
+                raise
 
     def connect(self) -> duckdb.DuckDBPyConnection:
         """Open an in-memory DuckDB connection with one view per table and the derived views."""
