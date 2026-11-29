@@ -296,6 +296,16 @@ By group, V9 is 98.1% to 99.7% and V10 99.7% to 99.9%. The 4-run sample first ga
 a folder moves every path below it with one call, so V9 and V10 called the moved files
 not found: 615 listed files and 884 snapshot changes.
 
+Public trajectories of coding agents show the limit of static analysis on plain
+transcripts. Of 7,652 shell commands of OpenHands agents on SWE-Gym tasks (one shard of
+`SWE-Gym/OpenHands-Sampled-Trajectories`), 70.1% can hide a change, and 86.1% of those
+run the code of the task or a script that the agent wrote (`python3 reproduce_error.py`);
+most of the rest run tools of the task's own environment (`mypy`, `pip`). SWE-agent
+trajectories (one shard of `nebius/SWE-agent-trajectories`, 55,709 commands) give 69.7%.
+More models of tools cannot change this much: what such a command does to files is known
+only from observed footprints, such as the `strace` traces of SwarmForm or the sandbox
+events of an Inspect log.
+
 ## Write an adapter
 
 An adapter reads the files of one run and returns a `RunBundle`:

@@ -848,6 +848,25 @@ replay result (4, 8, 16 and 32 agents).
   - Transfers between agents: 133,580 in the 48 runs whose channel is a file (direct,
     filesystem, mapped memory); the 16 socket runs have none, since their messages are
     not files.
+- **Public trajectories of coding agents (2026-11-29).** Each shell command analysed alone,
+  in the repository folder that the task names (a `cd` of an earlier call is not carried
+  over), with the analysis of 2026-11-29:
+
+  | Source (one shard, public) | Shell commands | Can hide a change | Of those, run code of the task or the agent |
+  |---|---|---|---|
+  | `SWE-Gym/OpenHands-Sampled-Trajectories`, `execute_bash` | 7,652 | 5,362 (70.1%) | 4,616 (86.1%) |
+  | `nebius/SWE-agent-trajectories` (CC BY 4.0), shell blocks | 55,709 | 38,807 (69.7%) | 25,747 (66.3%) |
+
+  - "Run code of the task or the agent" is a reason of the families `exec`, `python` or
+    `script-may-have-changed`: a program file such as `reproduce_error.py`, or Python that
+    imports a module. The rest of OpenHands is programs without a model (`mypy` 285,
+    `pip` 174, `conan` 89, `moto_server` 49, `dvc` 42, `git` 25 as the only reason).
+  - The SWE-agent text lost the space before a dot in some commands (`find.`, `cd..`,
+    `ls.github`), so its count of programs without a model is too high; the share that
+    can hide a change does not depend on it much.
+  - Reading: on coding tasks the agent's main act is to run the code under test, and no
+    model of a tool can say what that code does to files. Tool models move this number by
+    a few points; observed footprints (traces, sandbox events) are what covers it.
 - **An observation the store surfaced.** In several runs of one model, two or three of
   the four agents wrote the same two files in the shared cache directory
   (`/registry/reporting/cache/summary.csv` and `detail.csv`) through shell commands. The
@@ -882,6 +901,9 @@ Limits of this result, in order of weight:
 7. A platform with no finding is a weak demonstration. The first milestone must end in a
    written finding on public data.
 8. All P-grade quotes came through a summarising fetch tool.
+9. On plain transcripts of coding agents, static analysis leaves about 70% of shell
+   commands able to hide a change, mostly runs of the code under test (see Results,
+   public trajectories). Without observed footprints, V1-style claims there are weak.
 
 ## 10. Open questions and data requests
 
@@ -1187,6 +1209,10 @@ Limits of this result, in order of weight:
   agent), and 18,445 can hide a change; V7 2,140 -> 2,145 of 2,215. Local Claude Code and
   Codex sessions: changes known in full 29.2% -> 32.5% and 26.3% -> 28.2% of shell
   commands. V2, V3, V5, V8, V9 and V10 give the same output as before on every store.
+- 2026-11-29: measured the analysis on public trajectories of coding agents (OpenHands on
+  SWE-Gym, SWE-agent): about 70% of shell commands can hide a change, 86.1% of those in
+  OpenHands from running the code of the task or the agent's own scripts. Recorded as a
+  result and as risk 9.
 
 ## 12. Sources
 
