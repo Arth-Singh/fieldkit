@@ -47,7 +47,7 @@ from fieldkit.enrich import (
     profile_names,
     without_shell_analysis,
 )
-from fieldkit.evidence.digest import tree_digest
+from fieldkit.evidence.digest import tree_digest, with_source_digest
 from fieldkit.model import Origin, RunBundle
 from fieldkit.profiles import load_profiles
 from fieldkit.rules import evaluate, load_rules
@@ -162,14 +162,20 @@ def ingest(
 ) -> None:
     """Read one run with an adapter and write it to the store.
 
+    The run keeps the digest of LOCATION as the run annotation `source.digest`, the one that
+    `fieldkit digest LOCATION` prints, so the store commits to the raw logs.
+
     `--shell-cwd` declares the start directory of the shell commands. Without one, and when
     the logs prove none, the analysis takes each relative path as unknown. The declared
     directory is kept as the run attribute `cwd_evidence` "declared"; a directory that the
     logs prove wins, and a declared one that differs from it is an error. It applies to the
     shell analysis: a path that a file tool of the log names relative to it stays unplaced.
     """
-    loaded = adapters.get(adapter).load(
-        location, run_id=run_id, source_uri=source_uri or location.resolve().as_uri()
+    loaded = _load_committed(
+        adapters.get(adapter),
+        location,
+        run_id=run_id,
+        source_uri=source_uri or location.resolve().as_uri(),
     )
     if shell_cwd is not None:
         loaded = _with_declared_cwd(loaded, shell_cwd)
@@ -179,6 +185,19 @@ def ingest(
         f"{run_id}: {_count(len(bundle.events), 'event')},"
         f" {_count(len(bundle.footprints), 'footprint')}"
     )
+
+
+def _load_committed(
+    adapter: adapters.Adapter, location: Path, *, run_id: str, source_uri: str
+) -> RunBundle:
+    """Read one run with an adapter and commit it to its raw inputs.
+
+    The digest of the location (`fieldkit.evidence.digest`) becomes the run annotation
+    `source.digest`. It is taken before the adapter reads the files, so a pull can delete
+    them once the run is in the store.
+    """
+    found = tree_digest(location)
+    return with_source_digest(adapter.load(location, run_id=run_id, source_uri=source_uri), found)
 
 
 CWD_DECLARED = "declared"
@@ -927,6 +946,8 @@ def swarmharm_pull(
 ) -> None:
     """Download reviewed SwarmHarm runs from their bucket and write them to the store.
 
+    Each run keeps the digest of its downloaded files (`source.digest`, see `fieldkit digest`).
+
     The Hugging Face token of this machine, when it has one (`HF_TOKEN` or the token file
     of the Hugging Face command line), goes with each request: the service then allows
     20,000 requests in 5 minutes, not 3,000.
@@ -957,7 +978,9 @@ def swarmharm_pull(
                     failures.append(f"{run.path}: {location}")
                     continue
                 bundle = infer_shell_footprints(
-                    adapter.load(location, run_id=run.path, source_uri=bucket.uri(run.path)),
+                    _load_committed(
+                        adapter, location, run_id=run.path, source_uri=bucket.uri(run.path)
+                    ),
                     declared,
                 )
                 target.write_run(bundle)
@@ -1015,7 +1038,9 @@ def swarmform_pull(
 
     The next run downloads while the current one is analysed, so at most two runs are on
     disk at a time. All 64 runs hold about 200 GB of traces and the store of each takes
-    about 1 MB, so `--drop-downloads` keeps a full pull within a small disk.
+    about 1 MB, so `--drop-downloads` keeps a full pull within a small disk. Each run keeps
+    the digest of its downloaded files (`source.digest`, see `fieldkit digest`), taken
+    before they are deleted.
     `--skip-stored` lets a stopped pull go on, and pulls of separate selections can run
     at the same time into one store: each run is its own file.
     """
@@ -1047,7 +1072,9 @@ def swarmform_pull(
                     ahead.submit(fetch, selected[number]) if number < len(selected) else None
                 )
                 bundle = infer_shell_footprints(
-                    adapter.load(location, run_id=run.path, source_uri=bucket.uri(run.path)),
+                    _load_committed(
+                        adapter, location, run_id=run.path, source_uri=bucket.uri(run.path)
+                    ),
                     declared,
                 )
                 target.write_run(bundle)
@@ -1069,6 +1096,9 @@ def company_pull(
 ) -> None:
     """Download swarm company runs from a dataset repository and write them to the store.
 
+    Each run keeps the digest of its run directory in the cache (`source.digest`, see
+    `fieldkit digest`).
+
     The token comes from HF_TOKEN or from the token file of the Hugging Face command line.
     """
     adapter = adapters.get("swarm-company")
@@ -1078,7 +1108,9 @@ def company_pull(
         for run in runs:
             location = fetch_company_run(dataset, run)
             bundle = infer_shell_footprints(
-                adapter.load(location, run_id=f"{repo}/{run}", source_uri=dataset.uri(run)),
+                _load_committed(
+                    adapter, location, run_id=f"{repo}/{run}", source_uri=dataset.uri(run)
+                ),
                 declared,
             )
             target.write_run(bundle)

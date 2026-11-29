@@ -142,12 +142,11 @@ def digest_lines(folder: Path) -> list[bytes]:
     return lines
 
 
-def with_source_digest(bundle: RunBundle, location: Path) -> RunBundle:
-    """Return the bundle with the digest of `location` as its `source.digest` annotation.
+def with_source_digest(bundle: RunBundle, found: TreeDigest) -> RunBundle:
+    """Return the bundle with `found` as its `source.digest` annotation.
 
     An earlier `source.digest` annotation of the run is replaced.
     """
-    found = tree_digest(location)
     annotation = Annotation(
         run_id=bundle.run.run_id,
         subject_kind=SubjectKind.RUN,
