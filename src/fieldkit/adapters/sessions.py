@@ -112,7 +112,7 @@ ROLLOUT_PREFIX = "rollout-"
 TURN = 1
 
 
-@dataclass(frozen=True)
+@dataclass
 class _Log:
     """One parsed log file, the records of one actor. `lines` holds the line of each record.
 
