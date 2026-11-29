@@ -104,6 +104,59 @@ def test_a_declared_directory_that_the_logs_prove_changes_nothing(
     assert (shell_cwd, attributes["cwd_evidence"]) == ("/lab/run", "claude-code init.cwd")
 
 
+def inspect_run_with_pwd(path: Path, directory: str) -> Path:
+    """An Inspect log of a docker sandbox whose `pwd` proves the start directory."""
+    command = "pwd"
+    sample = {
+        "id": 1,
+        "epoch": 1,
+        "events": [
+            {
+                "event": "span_begin",
+                "timestamp": "2026-03-01T12:00:00+00:00",
+                "id": "s",
+                "type": "tool",
+                "name": "bash",
+            },
+            {
+                "event": "tool",
+                "timestamp": "2026-03-01T12:00:00+00:00",
+                "completed": "2026-03-01T12:00:01+00:00",
+                "function": "bash",
+                "arguments": {"command": command},
+                "result": f"{directory}\n",
+            },
+            {
+                "event": "sandbox",
+                "span_id": "s",
+                "timestamp": "2026-03-01T12:00:00.5+00:00",
+                "action": "exec",
+                "cmd": f"bash --login -c {command}",
+                "options": {},
+                "result": 0,
+            },
+        ],
+    }
+    spec = {"created": "2026-03-01T12:00:00+00:00", "sandbox": {"type": "docker"}}
+    path.write_text(json.dumps({"version": 2, "eval": spec, "samples": [sample]}))
+    return path
+
+
+def test_a_directory_that_an_inspect_log_proves_wins_over_a_declared_one(tmp_path: Path) -> None:
+    location = inspect_run_with_pwd(tmp_path / "log.json", "/root")
+    code, output = ingest(tmp_path / "refused", "inspect", location, "--shell-cwd", "/other")
+    assert code != 0
+    assert "prove the start directory /root, not /other" in " ".join(
+        output.replace("│", " ").split()
+    )
+
+    store = tmp_path / "store"
+    code, output = ingest(store, "inspect", location, "--shell-cwd", "/root")
+    assert code == 0, output
+    shell_cwd, attributes = run_record(store)
+    assert (shell_cwd, attributes["cwd_evidence"]) == ("/root", "pwd-output")
+
+
 def test_a_declared_directory_against_the_logs_is_refused(tmp_path: Path) -> None:
     store = tmp_path / "store"
     location = claude_code_run(tmp_path / "logs", "/lab/run")

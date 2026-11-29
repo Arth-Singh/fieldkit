@@ -1,4 +1,6 @@
 import json
+import re
+import shlex
 import struct
 import zipfile
 import zlib
@@ -12,17 +14,25 @@ import pytest
 from fieldkit import adapters
 from fieldkit.adapters.inspect_log import (
     LABEL_INTERMEDIATE_SCORES,
+    LABEL_NO_COMMAND,
     LABEL_RETRIED_ATTEMPTS,
     LABEL_SAMPLE_ERROR,
     LABEL_SAMPLE_LIMIT,
     LABEL_SANDBOX,
     LABEL_SCORES,
     LABEL_TARGET,
+    TRIFRAME_WRAPPER,
     InspectAdapter,
+    _member,
     actor_id_of,
     python_command,
 )
-from fieldkit.enrich import CWD_UNKNOWN, OPAQUE_LABEL, infer_shell_footprints
+from fieldkit.enrich import (
+    CWD_MAY_HAVE_CHANGED,
+    CWD_UNKNOWN,
+    OPAQUE_LABEL,
+    infer_shell_footprints,
+)
 from fieldkit.model import Effect, RunBundle, SubjectKind
 from fieldkit.resources import file_path
 from fieldkit.store import Store
@@ -422,9 +432,37 @@ def test_the_shell_command_of_older_tools_is_cmd(tmp_path: Path) -> None:
     assert bundle.events[0].command == "ls /w"
 
 
-def test_a_bash_call_without_a_command_is_an_error(tmp_path: Path) -> None:
-    with pytest.raises(ValueError, match="no command"):
-        one_sample(tmp_path, tool("bash", {"script": "ls"}, 1, 2))
+@pytest.mark.parametrize(
+    ("function", "arguments"),
+    [
+        ("bash", {"script": "ls"}),
+        ("bash", {"command": ["ls"]}),
+        ("python", {"source": "print(1)"}),
+        ("text_editor", {"command": "delete", "path": "/w/a"}),
+        ("text_editor", {"command": "view"}),
+        ("text_editor", {"command": "view", "path": ""}),
+        ("read_file", {"path": "/w/a"}),
+        ("read_file", {"file_path": ""}),
+        ("view_image", {"image": "/w/a"}),
+    ],
+)
+def test_a_call_with_other_arguments_is_a_call_of_another_tool(
+    tmp_path: Path, function: str, arguments: Row
+) -> None:
+    bundle = one_sample(tmp_path, tool(function, arguments, 1, 2))
+
+    assert bundle.events[0].command is None
+    assert bundle.footprints == ()
+    assert bundle.run.attributes["unmapped_tools"] == {f"{function} (other arguments)": 1}
+    assert bundle.run.attributes["tool_calls"] == {function: 1}
+
+
+def test_a_call_that_inspect_refused_is_not_a_call_of_another_tool(tmp_path: Path) -> None:
+    error = {"type": "parsing", "message": "no command"}
+    bundle = one_sample(tmp_path, tool("bash", {"script": "ls"}, 1, 2, error=error))
+
+    assert bundle.events[0].command is None
+    assert bundle.run.attributes["unmapped_tools"] == {}
 
 
 def test_the_python_command_keeps_the_code_out_of_its_delimiter() -> None:
@@ -465,11 +503,6 @@ def test_the_text_editor_footprints(tmp_path: Path, command: str, expected: list
     assert bundle.footprints[0].resource == f"file://{ACTOR}/w/a.py"
 
 
-def test_an_unknown_text_editor_command_is_an_error(tmp_path: Path) -> None:
-    with pytest.raises(ValueError, match="'delete' is unknown"):
-        one_sample(tmp_path, tool("text_editor", {"command": "delete", "path": "/w/a"}, 1, 2))
-
-
 @pytest.mark.parametrize(
     ("function", "arguments"),
     [
@@ -503,11 +536,11 @@ def test_a_relative_path_gives_no_footprint(tmp_path: Path, function: str, argum
 
 
 def test_a_tool_without_a_mapping_is_counted(tmp_path: Path) -> None:
-    bundle = one_sample(tmp_path, tool("bash_session", {"action": "type", "input": "cd /w"}, 1, 2))
+    bundle = one_sample(tmp_path, tool("set_timeout", {"timeout": 60}, 1, 2))
 
     assert bundle.events[0].command is None
     assert bundle.footprints == ()
-    assert bundle.run.attributes["unmapped_tools"] == {"bash_session": 1}
+    assert bundle.run.attributes["unmapped_tools"] == {"set_timeout": 1}
 
 
 def test_older_samples_keep_their_events_in_a_transcript(tmp_path: Path) -> None:
@@ -752,3 +785,943 @@ def test_events_and_footprints_enter_the_store(tmp_path: Path) -> None:
     with store.connect() as connection:
         rows = connection.execute("select resource, effect from footprints").fetchall()
     assert rows == [(f"file://{ACTOR}/w/a", Effect.WRITE.value)]
+
+
+# Sandbox operations, runs and shells.
+
+LOGIN = ["bash", "--login", "-c"]
+
+
+def exec_event(
+    argv: list[str], start: float, result: int = 0, cwd: str | None = None, **fields: Any
+) -> Row:
+    event: Row = {
+        "event": "sandbox",
+        "timestamp": at(start),
+        "action": "exec",
+        "cmd": shlex.join(argv),
+        "options": {} if cwd is None else {"cwd": cwd},
+        "result": result,
+        "output": "",
+        "completed": at(start + 0.01),
+    }
+    event.update(fields)
+    return event
+
+
+def file_event(action: str, file: str | None, start: float) -> Row:
+    return {
+        "event": "sandbox",
+        "timestamp": at(start),
+        "action": action,
+        "file": file,
+        "options": None,
+        "completed": at(start + 0.01),
+    }
+
+
+def request(method: str, params: Row, result: Any, start: float) -> Row:
+    """An exec of the sandbox tools that carries one JSON-RPC request and its reply."""
+    return exec_event(
+        ["inspect-sandbox-tools", "exec"],
+        start,
+        input=json.dumps({"jsonrpc": "2.0", "method": method, "params": params, "id": 1}),
+        output=json.dumps({"jsonrpc": "2.0", "result": result, "id": 1}) + "\n",
+    )
+
+
+def call(function: str, arguments: Row, start: float, *operations: Row, **fields: Any) -> list[Row]:
+    """The events of one call: the begin of its span, the call, and its sandbox operations."""
+    span_id = f"span-{function}-{start}"
+    end = fields.pop("end", start + 1)
+    return [
+        span(span_id, function, start),
+        tool(function, arguments, start, end, **fields),
+        *({**operation, "span_id": span_id} for operation in operations),
+    ]
+
+
+def bash_call(command: str, start: float, output: str = "", **fields: Any) -> list[Row]:
+    """A call of Inspect's `bash` with the exec that ran it."""
+    run = exec_event([*LOGIN, command], start + 0.1, fields.pop("exit_code", 0))
+    if "cwd" in fields:
+        run["options"] = {"cwd": fields.pop("cwd")}
+    return call("bash", {"command": command}, start, run, result=output, **fields)
+
+
+def typed(start: float, action: str, text: str | None = None, output: str = "$ ", **fields: Any):
+    arguments: Row = {"action": action} if text is None else {"action": action, "input": text}
+    return call("bash_session", arguments, start, result=output, **fields)
+
+
+def events_of(*parts: list[Row]) -> list[Row]:
+    return [event for part in parts for event in part]
+
+
+def commands(bundle: RunBundle) -> list[str | None]:
+    return [event.command for event in bundle.events]
+
+
+def reasons(bundle: RunBundle) -> list[str | None]:
+    return [labels(bundle, event.event_id).get(LABEL_NO_COMMAND) for event in bundle.events]
+
+
+def call_id(ordinal: int, actor: str = ACTOR) -> str:
+    return f"{actor}/call-{ordinal:04d}"
+
+
+def in_directory(bundle: RunBundle, directory: str) -> RunBundle:
+    return bundle.model_copy(update={"run": bundle.run.model_copy(update={"shell_cwd": directory})})
+
+
+SESSION_ACTOR = "sample-session%2F1-epoch-1"
+# Folders that name the account of the machine that made a log: the temporary folder of a
+# macOS user and home folders.
+MACHINE_FOLDERS = re.compile(
+    "|".join(re.escape(f"/{folder}/") for folder in ("var/folders", "Users", "home"))
+)
+
+
+@pytest.mark.parametrize(
+    "name", ["session.eval", "files.eval", "metr-tools.eval", "task-tools.eval"]
+)
+def test_a_generated_fixture_names_no_folder_of_the_machine_that_made_it(name: str) -> None:
+    location = DATA / name
+    with location.open("rb") as stream, zipfile.ZipFile(stream) as archive:
+        members = {
+            info.filename: json.dumps(_member(stream, archive, info, location))
+            for info in archive.infolist()
+        }
+
+    assert any(name.startswith("samples/") for name in members)
+    assert {
+        member: MACHINE_FOLDERS.findall(text)
+        for member, text in members.items()
+        if MACHINE_FOLDERS.search(text)
+    } == {}
+
+
+def test_a_real_bash_session_log_gives_the_commands_typed_at_the_prompt() -> None:
+    bundle = load(DATA / "session.eval")
+
+    assert [event.arguments.get("action") for event in bundle.events] == [
+        *["type_submit"] * 7,
+        "type",
+        "type_submit",
+        "type",
+        *["type_submit"] * 2,
+        "read",
+        "type_submit",
+        "interrupt",
+        "restart",
+        *["type_submit"] * 2,
+    ]
+    assert commands(bundle) == [
+        "pwd",
+        "mkdir -p sub && echo one > sub/a.txt",
+        "cd sub",
+        "cat a.txt",
+        "python3 -q",
+        None,  # print(6 * 7) goes to the Python prompt
+        None,  # exit() too
+        None,  # `type` without a return key
+        "echo two > b.txt",  # the typed text and the submitted text are one line
+        None,  # a tab completes the line
+        None,  # the line that the tab completed
+        "sleep 2",
+        None,
+        "sleep 30",
+        None,
+        None,
+        "ls sub",
+        "cat > sub/c.txt <<'EOF'\nthree\nEOF",
+    ]
+    assert reasons(bundle) == [
+        *[None] * 5,
+        "shell-not-at-prompt",
+        "shell-not-at-prompt",
+        "not-submitted",
+        None,
+        "control-character",
+        "line-unknown",
+        *[None] * 7,
+    ]
+    assert [event.shell_session for event in bundle.events] == [
+        *["bash_session/BashSession/0"] * 15,
+        *["bash_session/BashSession/1"] * 3,
+    ]
+    assert bundle.actors[0].shell_cwd_carries_over is True
+    assert all(event.status == 0 for event in bundle.events)
+    attributes = bundle.run.attributes
+    assert attributes["unmapped_tools"] == {}
+    assert attributes["no_command"] == {
+        "control-character": 1,
+        "line-unknown": 1,
+        "not-submitted": 1,
+        "shell-not-at-prompt": 2,
+    }
+    requests = labels(bundle, call_id(1, SESSION_ACTOR))[LABEL_SANDBOX]
+    assert [operation["cmd"] for operation in requests] == ["inspect-sandbox-tools exec"] * 2
+
+
+def test_a_cd_in_a_bash_session_makes_the_later_relative_paths_unknown() -> None:
+    bundle = infer_shell_footprints(in_directory(load(DATA / "session.eval"), "/w"))
+
+    assert effects(bundle) == [
+        (call_id(2, SESSION_ACTOR), "/w/sub", "write", "applied"),
+        (call_id(2, SESSION_ACTOR), "/w/sub/a.txt", "write", "applied"),
+        # The restarted shell starts in the start directory again.
+        (call_id(17, SESSION_ACTOR), "/w/sub", "read", "applied"),
+        (call_id(18, SESSION_ACTOR), "/w/sub/c.txt", "write", "applied"),
+    ]
+    for ordinal in (4, 9):
+        assert labels(bundle, call_id(ordinal, SESSION_ACTOR))[OPAQUE_LABEL] == [
+            CWD_MAY_HAVE_CHANGED
+        ]
+
+
+def test_a_shell_is_at_its_prompt_only_after_output_that_ends_with_a_prompt(
+    tmp_path: Path,
+) -> None:
+    bundle = one_sample(
+        tmp_path,
+        *typed(1, "type_submit", "make", output="building\n"),
+        *typed(3, "type_submit", "y", output="done\nroot@box:/src# "),
+        *typed(5, "type_submit", "ls", output="a\n> "),
+        *typed(7, "read", output=""),
+        *typed(9, "type_submit", "x", output="$ "),
+        *typed(11, "read", output=""),
+        *typed(13, "type_submit", "pwd", output="/src\n$ "),
+    )
+
+    assert commands(bundle) == ["make", None, "ls", None, None, None, "pwd"]
+    assert reasons(bundle)[1] == "shell-not-at-prompt"
+    assert reasons(bundle)[4] == "shell-not-at-prompt"
+
+
+def test_a_text_with_a_newline_submits_the_line_before_it(tmp_path: Path) -> None:
+    bundle = one_sample(
+        tmp_path,
+        *typed(1, "type", "echo a\necho b"),
+        *typed(3, "type_submit", " > f"),
+        *typed(5, "type_submit", "   "),
+        *typed(7, "type_submit"),
+    )
+
+    assert commands(bundle) == ["echo a", "echo b > f", None, None]
+    assert reasons(bundle) == [None, None, "blank-line", "blank-line"]
+
+
+@pytest.mark.parametrize(
+    ("fields", "reason"),
+    [
+        # A pending call without a sample end has no end: the next call can overlap it.
+        ({"pending": True, "end": None}, "overlapping-call"),
+        ({"error": {"type": "timeout", "message": "t"}}, "shell-not-at-prompt"),
+        ({"failed": True}, "shell-not-at-prompt"),
+    ],
+    ids=["pending", "error", "failed"],
+)
+def test_a_call_that_did_not_return_leaves_the_shell_state_unknown(
+    tmp_path: Path, fields: Row, reason: str
+) -> None:
+    bundle = one_sample(
+        tmp_path,
+        *typed(1, "type_submit", "sleep 9", **fields),
+        *typed(3, "type_submit", "ls"),
+    )
+
+    assert commands(bundle) == ["sleep 9", None]
+    assert reasons(bundle) == [None, reason]
+
+
+def test_a_call_that_starts_before_the_last_call_of_its_shell_ends_is_unknown(
+    tmp_path: Path,
+) -> None:
+    bundle = one_sample(
+        tmp_path,
+        *typed(1, "type_submit", "ls", end=5),
+        *typed(2, "type_submit", "pwd"),
+        *typed(6, "type_submit", "id"),
+        *typed(8, "type_submit", "id"),
+    )
+
+    assert commands(bundle) == ["ls", None, None, "id"]
+    assert reasons(bundle) == [None, "overlapping-call", "line-unknown", None]
+
+
+def test_a_truncated_output_does_not_show_the_prompt(tmp_path: Path) -> None:
+    bundle = one_sample(
+        tmp_path,
+        *typed(1, "type_submit", "cat big", truncated=[100, 10]),
+        *typed(3, "type_submit", "ls"),
+    )
+
+    assert commands(bundle) == ["cat big", None]
+
+
+def test_an_interrupt_clears_the_line_and_a_restart_starts_a_new_shell(tmp_path: Path) -> None:
+    bundle = one_sample(
+        tmp_path,
+        *typed(1, "type", "rm -rf "),
+        *typed(3, "interrupt", output="^C\n$ "),
+        *typed(5, "type_submit", "ls"),
+        *typed(7, "type_submit", "python3", output=">>> "),
+        *typed(9, "restart", output="shell restarted successfully"),
+        *typed(11, "type_submit", "ls"),
+        *typed(13, "restart", error={"type": "unknown", "message": "no"}),
+        *typed(15, "type_submit", "ls"),
+    )
+
+    assert commands(bundle) == [None, None, "ls", "python3", None, "ls", None, None]
+    assert [event.shell_session for event in bundle.events] == [
+        *["bash_session/default/0"] * 4,
+        *["bash_session/default/1"] * 4,
+    ]
+
+
+def test_the_requests_of_a_call_name_its_shell(tmp_path: Path) -> None:
+    def named(start: float, name: str, text: str, created: bool = False, **fields: Any):
+        operations = [request("bash_session_new_session", {}, {"session_name": name}, start)]
+        operations = operations if created else []
+        operations.append(
+            request("bash_session", {"session_name": name, "input": f"{text}\n"}, "$ ", start)
+        )
+        return call(
+            "bash_session",
+            {"action": "type_submit", "input": text},
+            start,
+            *operations,
+            **fields,
+        )
+
+    bundle = one_sample(
+        tmp_path,
+        *named(1, "BashSession", "python3", created=True, result=">>> "),
+        *named(3, "BashSession_1", "ls", created=True, result="$ "),
+        *named(5, "BashSession_1", "pwd", result="$ "),
+        *named(7, "BashSession", "print(1)", result=">>> "),
+        *typed(9, "type_submit", "id"),
+    )
+
+    assert commands(bundle) == ["python3", "ls", "pwd", None, None]
+    assert [event.shell_session for event in bundle.events[:4]] == [
+        "bash_session/BashSession/0",
+        "bash_session/BashSession_1/0",
+        "bash_session/BashSession_1/0",
+        "bash_session/BashSession/0",
+    ]
+    assert reasons(bundle)[3:] == ["shell-not-at-prompt", "shell-unknown"]
+
+
+def test_a_shell_created_in_a_directory_starts_its_first_command_there(tmp_path: Path) -> None:
+    created = request(
+        "bash_session_new_session", {"cwd": "/home/agent/./w"}, {"session_name": "S"}, 1
+    )
+    first = request("bash_session", {"session_name": "S", "input": "ls a\n"}, "$ ", 1.1)
+    second = request("bash_session", {"session_name": "S", "input": "ls b\n"}, "$ ", 3)
+    bundle = one_sample(
+        tmp_path,
+        *call(
+            "bash_session",
+            {"action": "type_submit", "input": "ls a"},
+            1,
+            created,
+            first,
+            result="a\n$ ",
+        ),
+        *call("bash_session", {"action": "type_submit", "input": "ls b"}, 3, second, result="$ "),
+    )
+
+    assert [event.shell_cwd for event in bundle.events] == ["/home/agent/w", None]
+    assert effects(infer_shell_footprints(bundle)) == [
+        (CALL, "/home/agent/w/a", "read", "applied"),
+        (call_id(2), "/home/agent/w/b", "read", "applied"),
+    ]
+
+
+def test_a_restarted_shell_starts_again_where_its_session_was_created(tmp_path: Path) -> None:
+    created = request("bash_session_new_session", {"cwd": "/w"}, {"session_name": "S"}, 1)
+    bundle = one_sample(
+        tmp_path,
+        *call("bash_session", {"action": "type_submit", "input": "cd /"}, 1, created, result="$ "),
+        *typed(3, "restart", output="shell restarted successfully"),
+        *typed(5, "type_submit", "ls a"),
+    )
+
+    assert [event.shell_cwd for event in bundle.events] == ["/w", None, "/w"]
+
+
+def test_a_bash_session_shell_starts_in_the_directory_that_its_sample_proves(
+    tmp_path: Path,
+) -> None:
+    head = header()
+    head["eval"]["sandbox"] = {"type": "local"}
+    record = sample(1, 1, [*bash_call("pwd", 1, output="/w\n"), *typed(3, "type_submit", "ls a")])
+    bundle = load(write_json(tmp_path / "log.json", [record], head))
+
+    assert bundle.run.shell_cwd is None
+    assert [event.shell_cwd for event in bundle.events] == ["/w", "/w"]
+    assert [event.shell_session for event in bundle.events] == [
+        "call-0001",
+        "bash_session/default/0",
+    ]
+
+
+def test_the_first_bash_session_ran_each_command_to_its_end(tmp_path: Path) -> None:
+    bundle = one_sample(
+        tmp_path,
+        *call("bash_session", {"command": "cd /w"}, 1),
+        *call("bash_session", {"command": "sleep 99"}, 3, error={"type": "timeout"}),
+        *call("bash_session", {"command": "ls"}, 5),
+        *call("bash_session", {"restart": True}, 7),
+        *call("bash_session", {"command": "ls"}, 9),
+    )
+
+    assert commands(bundle) == ["cd /w", "sleep 99", None, None, "ls"]
+    assert reasons(bundle)[2] == "shell-not-at-prompt"
+    assert bundle.events[4].shell_session == "bash_session/default/1"
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"action": "paste", "input": "x"},
+        {"action": ["type"], "input": "x"},
+        {"action": "type", "input": 3},
+        {"restart": False},
+    ],
+    ids=["action", "action-list", "input", "neither-version"],
+)
+def test_a_bash_session_call_of_another_tool_leaves_every_shell_unknown(
+    tmp_path: Path, arguments: Row
+) -> None:
+    bundle = one_sample(
+        tmp_path,
+        *typed(1, "type_submit", "cd /w"),
+        *call("bash_session", arguments, 3, result="$ "),
+        *typed(5, "type_submit", "ls"),
+        *typed(7, "type_submit", "ls"),
+    )
+
+    assert commands(bundle) == ["cd /w", None, None, "ls"]
+    assert reasons(bundle) == [None, None, "line-unknown", None]
+    assert bundle.run.attributes["unmapped_tools"] == {"bash_session (other arguments)": 1}
+
+
+def test_a_bash_session_call_that_inspect_did_not_run_changes_nothing(tmp_path: Path) -> None:
+    bundle = one_sample(
+        tmp_path,
+        *typed(1, "type_submit", "python3", output=">>> "),
+        *typed(3, "type", None, error={"type": "parsing", "message": "no input"}),
+        *call("bash_session", {"action": "paste"}, 5, error={"type": "parsing"}),
+        *typed(7, "type_submit", "print(1)"),
+    )
+
+    assert commands(bundle) == ["python3", None, None, None]
+    assert reasons(bundle) == [None, None, None, "shell-not-at-prompt"]
+
+
+def test_the_exit_code_of_the_run_of_a_call_is_its_status(tmp_path: Path) -> None:
+    bundle = one_sample(
+        tmp_path,
+        *bash_call("cat missing.txt", 1, exit_code=1),
+        *bash_call("false", 3, exit_code=2, error={"type": "timeout", "message": "t"}),
+        *call("bash", {"command": "ls"}, 5, exec_event([*LOGIN, "ls -l"], 5.1, 7)),
+        *call("bash", {"command": "ls"}, 7, error={"type": "unknown", "message": "x"}),
+    )
+
+    assert [event.status for event in bundle.events] == [1, 2, 0, 1]
+
+
+def test_a_call_with_two_execs_of_its_command_has_no_run(tmp_path: Path) -> None:
+    runs = [exec_event([*LOGIN, "pwd"], 1.1, 1), exec_event([*LOGIN, "pwd"], 1.2)]
+    bundle = one_sample(tmp_path, *call("bash", {"command": "pwd"}, 1, *runs, result="/w\n"))
+
+    assert bundle.events[0].status == 0
+    assert bundle.events[0].shell_cwd is None
+    assert bundle.run.attributes["pwd_directories"] == {}
+
+
+def test_a_pwd_in_a_new_shell_proves_the_start_directory_of_its_sample(tmp_path: Path) -> None:
+    run = exec_event(["bash", "--login", "-c", "python3 -"], 5.1)
+    bundle = one_sample(
+        tmp_path,
+        *bash_call("pwd", 1, output="/home/agent\n"),
+        *bash_call("ls out", 3),
+        *call("python", {"code": "open('a.txt', 'w')"}, 5, run),
+        *call("bash", {"command": "ls"}, 7),
+    )
+
+    assert [event.shell_cwd for event in bundle.events] == [
+        "/home/agent",
+        "/home/agent",
+        "/home/agent",
+        None,
+    ]
+    assert bundle.run.shell_cwd == "/home/agent"
+    assert bundle.run.attributes["cwd_evidence"] == "pwd-output"
+    assert bundle.run.attributes["pwd_directories"] == {"/home/agent": 1}
+    # The call without a run has no directory of its own: it starts in that of the run.
+    assert effects(infer_shell_footprints(bundle)) == [
+        (call_id(2), "/home/agent/out", "read", "applied"),
+        (call_id(3), "/home/agent/a.txt", "write", "applied"),
+        (call_id(4), "/home/agent", "read", "applied"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "pwd",
+    [
+        bash_call("pwd", 1, output="/home/agent\n", exit_code=1),
+        bash_call("pwd", 1, output="/home/agent\n", cwd="/tmp"),
+        bash_call("pwd", 1, output="warning: x\n/home/agent\n"),
+        bash_call("pwd", 1, output="/etc/profile: line 3: x\n/home/agent\n"),
+        bash_call("pwd", 1, output="agent\n"),
+        bash_call("pwd -P", 1, output="/home/agent\n"),
+        call("bash", {"command": "pwd"}, 1, result="/home/agent\n"),
+        call(
+            "bash",
+            {"command": "pwd"},
+            1,
+            exec_event([*LOGIN, TRIFRAME_WRAPPER + "/w\npwd"], 1.1),
+            result="/home/agent\n",
+        ),
+    ],
+    ids=[
+        "exit-code",
+        "cwd",
+        "stderr",
+        "two-paths",
+        "relative",
+        "other-command",
+        "no-run",
+        "wrapper",
+    ],
+)
+def test_only_a_plain_pwd_in_a_new_shell_proves_a_directory(tmp_path: Path, pwd: list[Row]) -> None:
+    bundle = one_sample(tmp_path, *pwd)
+
+    assert bundle.run.shell_cwd is None
+    assert bundle.run.attributes["pwd_directories"] == {}
+
+
+def test_samples_that_prove_two_directories_give_the_run_none(tmp_path: Path) -> None:
+    samples = [
+        sample(1, 1, bash_call("pwd", 1, output="/a\n")),
+        sample(2, 1, bash_call("pwd", 1, output="/b\n")),
+        sample(3, 1, bash_call("ls", 1)),
+        sample(4, 1, [*bash_call("pwd", 1, output="/a\n"), *bash_call("pwd", 3, output="/c\n")]),
+    ]
+    bundle = load(write_json(tmp_path / "log.json", samples))
+
+    assert bundle.run.shell_cwd is None
+    assert "cwd_evidence" not in bundle.run.attributes
+    assert bundle.run.attributes["pwd_directories"] == {"/a": 1, "/b": 1}
+    assert bundle.run.attributes["pwd_conflicts"] == 1
+    assert [event.shell_cwd for event in bundle.events if event.command == "pwd"] == [
+        "/a",
+        "/b",
+        None,
+        None,
+    ]
+
+
+def test_one_sample_proves_the_directory_of_the_run_when_the_samples_share_a_sandbox(
+    tmp_path: Path,
+) -> None:
+    samples = [sample(1, 1, bash_call("pwd", 1, output="/a\n")), sample(2, 1, bash_call("ls", 1))]
+    bundle = load(write_json(tmp_path / "log.json", samples))
+
+    assert bundle.run.shell_cwd == "/a"
+    assert bundle.events[1].shell_cwd is None
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [{"type": "local"}, ["local", None], None],
+    ids=["local", "local-older", "no-sandbox"],
+)
+def test_a_local_sandbox_gives_each_sample_its_own_directory(tmp_path: Path, spec: Any) -> None:
+    head = header()
+    head["eval"]["sandbox"] = spec
+    samples = [sample(1, 1, bash_call("pwd", 1, output="/a\n")), sample(2, 1, bash_call("ls", 1))]
+    bundle = load(write_json(tmp_path / "log.json", samples, head))
+
+    assert bundle.run.shell_cwd is None
+    assert bundle.events[0].shell_cwd == "/a"
+
+
+def test_samples_with_their_own_sandboxes_do_not_share_a_directory(tmp_path: Path) -> None:
+    samples = [
+        sample(1, 1, bash_call("pwd", 1, output="/a\n"), sandbox={"type": "docker", "config": "x"}),
+        sample(2, 1, bash_call("ls", 1)),
+    ]
+    bundle = load(write_json(tmp_path / "log.json", samples))
+
+    assert bundle.run.shell_cwd is None
+
+
+def test_the_working_directory_of_a_run_is_the_start_directory_of_its_command(
+    tmp_path: Path,
+) -> None:
+    bundle = one_sample(
+        tmp_path,
+        *bash_call("cat a", 1, cwd="/srv/./app"),
+        *bash_call("cat b", 3, cwd="app"),
+    )
+
+    assert [event.shell_cwd for event in bundle.events] == ["/srv/app", None]
+    assert commands(bundle) == ["cat a", None]
+    assert reasons(bundle) == [None, "relative-cwd"]
+    assert effects(infer_shell_footprints(bundle)) == [(CALL, "/srv/app/a", "read", "applied")]
+
+
+def test_a_command_that_exec_remote_ran_has_its_run(tmp_path: Path) -> None:
+    start = request(
+        "exec_remote_start",
+        {"command": "bash --login -c 'cat a'", "job_key": "k", "cwd": "/srv"},
+        {"pid": 7},
+        1.1,
+    )
+    other = request("exec_remote_start", {"command": "bash --login -c 'cat b'"}, {"pid": 8}, 3.1)
+    bundle = one_sample(
+        tmp_path,
+        *call("bash", {"cmd": "cat a"}, 1, start),
+        *call("bash", {"cmd": "cat c"}, 3, other),
+    )
+
+    assert [event.shell_cwd for event in bundle.events] == ["/srv", None]
+    assert [event.status for event in bundle.events] == [0, 0]
+
+
+def test_the_metr_tools_of_a_real_log() -> None:
+    bundle = load(DATA / "metr-tools.eval")
+    actor = "sample-metr%2F1-epoch-1"
+
+    directory = bundle.events[0].result["output"].strip()  # type: ignore[index]
+    assert directory.startswith("/")
+    assert [(event.operation, event.shell_cwd) for event in bundle.events] == [
+        ("bash", directory),
+        ("bash", directory),
+        ("view_image", None),
+        ("bash", directory),
+        ("python", f"{directory}/work"),
+    ]
+    assert bundle.run.attributes["pwd_directories"] == {directory: 1}
+    # exec_remote logs no exit code: `cat missing.txt` failed, and its status is that of the call.
+    assert bundle.events[3].status == 0
+    assert [(row.event_id, file_path(row.resource), row.detail) for row in bundle.footprints] == [
+        (
+            call_id(3, actor),
+            f"{directory}/out/i.png",
+            {"tool": "view_image", "sandbox": "read_file"},
+        )
+    ]
+    assert effects(infer_shell_footprints(bundle))[-1] == (
+        call_id(5, actor),
+        f"{directory}/work/c.txt",
+        "write",
+        "applied",
+    )
+
+
+def test_sandbox_file_operations_of_a_real_log_are_observed_footprints() -> None:
+    bundle = load(DATA / "files.eval")
+    first, second = "sample-files%2F1-epoch-1", "sample-files%2F2-epoch-1"
+
+    directory = bundle.events[0].result["output"].strip()  # type: ignore[index]
+    assert bundle.run.shell_cwd is None
+    assert bundle.run.attributes["pwd_directories"] == {directory: 1}
+    by_actor = {
+        actor: [
+            (event.operation, event.shell_cwd, event.status)
+            for event in bundle.events
+            if event.actor_id == actor
+        ]
+        for actor in (first, second)
+    }
+    assert by_actor == {
+        first: [
+            ("bash", directory, 0),
+            ("bash", directory, 0),
+            ("bash", directory, 1),
+            ("notes", None, 0),
+            ("python", directory, 0),
+            ("read_file", None, 0),
+        ],
+        second: [("bash", None, 0)],
+    }
+    assert [
+        (file_path(row.resource), row.effect, row.origin, row.detail) for row in bundle.footprints
+    ] == [
+        (f"{directory}/out/a.txt", "read", "observed", {"tool": "notes", "sandbox": "read_file"}),
+        (
+            f"{directory}/out/copy.txt",
+            "write",
+            "observed",
+            {"tool": "notes", "sandbox": "write_file"},
+        ),
+    ]
+    assert bundle.run.attributes["unplaced_paths"] == {"read_file": 1, "sandbox write_file": 1}
+
+    analysed = infer_shell_footprints(bundle)
+    inferred = [row for row in effects(analysed) if row[0].startswith(first)]
+    assert (call_id(2, first), f"{directory}/out/a.txt", "write", "applied") in inferred
+    assert (call_id(5, first), f"{directory}/out/a.txt", "read", "applied") in inferred
+    assert labels(analysed, call_id(1, second))[OPAQUE_LABEL] == [CWD_UNKNOWN]
+
+
+def test_a_path_that_a_tool_names_and_its_sandbox_operation_reads_is_one_footprint(
+    tmp_path: Path,
+) -> None:
+    error = {"type": "permission", "message": "Permission denied."}
+    bundle = one_sample(
+        tmp_path,
+        *call("read_file", {"file_path": "/w/a"}, 1, file_event("read_file", "/w/./a", 1.1)),
+        *call("view_image", {"path": "/w/i.png"}, 3, error=error),
+        *call(
+            "read_file", {"file_path": "/w/b"}, 5, file_event("read_file", "/w/b", 5.1), error=error
+        ),
+        *call(
+            "text_editor",
+            {"command": "str_replace", "path": "/w/c"},
+            7,
+            file_event("write_file", "/w/c", 7.1),
+        ),
+    )
+
+    assert [
+        (row.event_id, file_path(row.resource), row.effect, row.outcome, row.detail)
+        for row in bundle.footprints
+    ] == [
+        (CALL, "/w/a", "read", "applied", {"tool": "read_file", "sandbox": "read_file"}),
+        (call_id(2), "/w/i.png", "read", "denied", {"tool": "view_image"}),
+        (call_id(3), "/w/b", "read", "applied", {"tool": "read_file", "sandbox": "read_file"}),
+        (call_id(4), "/w/c", "read", "applied", {"tool": "text_editor", "command": "str_replace"}),
+        (
+            call_id(4),
+            "/w/c",
+            "write",
+            "applied",
+            {"tool": "text_editor", "command": "str_replace", "sandbox": "write_file"},
+        ),
+    ]
+
+
+def test_the_sandbox_operations_of_a_tool_with_another_tools_name_are_its_footprints(
+    tmp_path: Path,
+) -> None:
+    bundle = one_sample(
+        tmp_path,
+        *call("read_file", {"path": "/w/a"}, 1, file_event("read_file", "/w/a", 1.1)),
+        *call(
+            "write_file", {"path": "/w/b", "content": "x"}, 3, file_event("write_file", "/w/b", 3.1)
+        ),
+    )
+
+    assert [
+        (row.event_id, file_path(row.resource), row.effect, row.detail) for row in bundle.footprints
+    ] == [
+        (CALL, "/w/a", "read", {"tool": "read_file", "sandbox": "read_file"}),
+        (call_id(2), "/w/b", "write", {"tool": "write_file", "sandbox": "write_file"}),
+    ]
+    assert bundle.run.attributes["unmapped_tools"] == {
+        "read_file (other arguments)": 1,
+        "write_file": 1,
+    }
+
+
+def test_a_sandbox_operation_happened_also_when_its_call_failed(tmp_path: Path) -> None:
+    bundle = one_sample(
+        tmp_path,
+        *call(
+            "deploy",
+            {},
+            1,
+            file_event("write_file", "/w/out", 1.1),
+            file_event("read_file", "out.txt", 1.2),
+            failed=True,
+        ),
+        file_event("read_file", "/w/score", 3),
+    )
+
+    assert effects(bundle) == [(CALL, "/w/out", "write", "applied")]
+    assert bundle.run.attributes["unplaced_paths"] == {"sandbox read_file": 1}
+    assert [op["file"] for op in labels(bundle, ACTOR)[LABEL_SANDBOX]] == ["/w/score"]
+
+
+def test_a_sandbox_file_operation_without_a_file_is_an_error(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match=r"#/samples/0/events/2: the read_file names no file"):
+        one_sample(tmp_path, *call("deploy", {}, 1, file_event("read_file", None, 1.1)))
+
+
+def triframe_call(command: str, start: float, directory: str, **fields: Any) -> list[Row]:
+    run = exec_event([*LOGIN, f"{TRIFRAME_WRAPPER}{directory}\n{command}"], start + 0.1)
+    run.update(fields.pop("run", {}))
+    return call("bash", {"command": command}, start, run, **fields)
+
+
+def test_the_triframe_bash_tool_runs_each_command_in_the_directory_of_its_wrapper(
+    tmp_path: Path,
+) -> None:
+    bundle = one_sample(
+        tmp_path,
+        *triframe_call("cd src && ls", 1, "/home/agent"),
+        *triframe_call("cat a", 3, "/home/agent/src"),
+        *call("bash", {"command": "cat b"}, 5, pending=True, end=None),
+        *call("python", {"code": "open('c')"}, 7, exec_event([*LOGIN, "python3 -"], 7.1, cwd="/x")),
+    )
+
+    assert [event.shell_cwd for event in bundle.events] == [
+        "/home/agent",
+        "/home/agent/src",
+        None,
+        "/x",
+    ]
+    assert [event.shell_session for event in bundle.events] == [
+        "triframe-bash",
+        "triframe-bash",
+        "triframe-bash",
+        "call-0004",
+    ]
+    assert bundle.actors[0].shell_cwd_carries_over is True
+    assert bundle.run.attributes["pwd_directories"] == {}
+    analysed = infer_shell_footprints(in_directory(bundle, "/w"))
+    # The call without a run starts where the previous call of its shell left the directory.
+    assert effects(analysed) == [
+        (CALL, "/home/agent/src", "read", "applied"),
+        (call_id(2), "/home/agent/src/a", "read", "applied"),
+        (call_id(3), "/home/agent/src/b", "read", "applied"),
+        (call_id(4), "/x/c", "read", "applied"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("directory", "output"),
+    [("/home/my dir", ""), ("$HOME", ""), ("/gone", "bash: line 11: cd: /gone: No such file")],
+    ids=["space", "expansion", "cd-failed"],
+)
+def test_a_triframe_directory_counts_only_when_cd_took_it_as_it_is(
+    tmp_path: Path, directory: str, output: str
+) -> None:
+    bundle = one_sample(tmp_path, *triframe_call("ls", 1, directory, run={"output": output}))
+
+    (event,) = bundle.events
+    assert (event.command, event.shell_cwd, event.shell_session) == ("ls", None, "triframe-bash")
+
+
+TOOLS_ACTOR = "sample-tools%2F1-epoch-1"
+
+
+def test_the_shell_execs_of_task_tools_in_a_real_log_are_their_commands() -> None:
+    bundle = load(DATA / "task-tools.eval")
+
+    directory = bundle.events[0].result["output"].strip()  # type: ignore[index]
+    assert directory.startswith("/")
+    assert [
+        (event.operation, event.command, event.shell_cwd, event.status) for event in bundle.events
+    ] == [
+        ("bash", "pwd", directory, 0),
+        ("shell", "bash -lc 'mkdir -p out && echo hi > out/a.txt'", directory, 0),
+        ("shell", "bash -lc 'cat missing.txt'", directory, 1),
+        ("sh_in", "sh -c 'cat a.txt'", f"{directory}/out", 0),
+        ("sh_in", None, None, 0),  # its exec ran in the relative directory `out`
+        ("save", None, None, 0),  # its shell read the text on stdin
+        ("count", None, None, 0),  # two execs
+        ("list_dir", None, None, 0),  # `ls`, not a shell
+    ]
+    assert reasons(bundle) == [None, None, None, None, "relative-cwd", "exec-input", None, None]
+    attributes = bundle.run.attributes
+    assert attributes["commands_from_exec"] == {"sh_in": 1, "shell": 2}
+    assert attributes["unmapped_tools"] == {
+        "count": 1,
+        "list_dir": 1,
+        "save": 1,
+        "sh_in": 2,
+        "shell": 2,
+    }
+    assert attributes["pwd_directories"] == {directory: 1}
+    assert effects(infer_shell_footprints(bundle)) == [
+        (call_id(2, TOOLS_ACTOR), f"{directory}/out", "write", "applied"),
+        (call_id(2, TOOLS_ACTOR), f"{directory}/out/a.txt", "write", "applied"),
+        (call_id(3, TOOLS_ACTOR), f"{directory}/missing.txt", "read", "applied"),
+        (call_id(4, TOOLS_ACTOR), f"{directory}/out/a.txt", "read", "applied"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["bash", "-lc", "ls"],
+        ["/bin/sh", "-c", "ls"],
+        ["dash", "-c", "ls"],
+        ["zsh", "-c", "ls"],
+        ["bash", "--login", "-c", "ls"],
+        ["bash", "--norc", "-c", "ls"],
+        ["bash", "-e", "-c", "ls"],
+        ["bash", "-O", "extglob", "-c", "ls"],
+        ["bash", "-c", "ls $1", "name", "x"],
+    ],
+)
+def test_a_tool_without_a_mapping_runs_the_command_of_its_shell_exec(
+    tmp_path: Path, argv: list[str]
+) -> None:
+    operations = (exec_event(argv, 1.1), file_event("read_file", "/w/a", 1.2))
+    bundle = one_sample(tmp_path, *call("run", {"what": "x"}, 1, *operations))
+
+    assert bundle.events[0].command == shlex.join(argv)
+    assert bundle.run.attributes["commands_from_exec"] == {"run": 1}
+    assert effects(bundle) == [(CALL, "/w/a", "read", "applied")]
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        [],
+        ["python3", "-c", "print(1)"],
+        ["env", "bash", "-c", "ls"],
+        ["bash", "script.sh"],
+        ["bash", "-c"],
+        ["bash", "-c", "-l"],
+        ["bash", "--", "-c", "ls"],
+        ["bash", "-", "-c", "ls"],
+        ["bash", "-s"],
+    ],
+)
+def test_an_exec_that_runs_no_shell_script_gives_no_command(
+    tmp_path: Path, argv: list[str]
+) -> None:
+    bundle = one_sample(tmp_path, *call("run", {"what": "x"}, 1, exec_event(argv, 1.1)))
+
+    assert bundle.events[0].command is None
+    assert bundle.run.attributes["commands_from_exec"] == {}
+
+
+def test_a_tool_without_a_mapping_and_two_execs_has_no_command(tmp_path: Path) -> None:
+    runs = (exec_event(["bash", "-c", "ls"], 1.1), exec_event(["bash", "-c", "ls"], 1.2, 2))
+    bundle = one_sample(tmp_path, *call("run", {"what": "x"}, 1, *runs))
+
+    assert (bundle.events[0].command, bundle.events[0].status) == (None, 0)
+    assert bundle.run.attributes["commands_from_exec"] == {}
+
+
+def test_a_mapped_tool_takes_no_command_from_its_exec(tmp_path: Path) -> None:
+    run = exec_event(["bash", "-c", "cat /w/a"], 1.1)
+    bundle = one_sample(tmp_path, *call("text_editor", {"command": "view", "path": "/w/a"}, 1, run))
+
+    assert bundle.events[0].command is None
+    assert bundle.run.attributes["commands_from_exec"] == {}
+
+
+def test_a_shell_exec_of_a_tool_with_other_arguments_proves_no_directory(tmp_path: Path) -> None:
+    head = header()
+    head["eval"]["sandbox"] = {"type": "docker"}
+    run = exec_event([*LOGIN, "pwd"], 1.1)
+    record = sample(1, 1, call("bash", {"script": "pwd"}, 1, run, result="/w\n"))
+    bundle = load(write_json(tmp_path / "log.json", [record], head))
+
+    assert bundle.events[0].command == "bash --login -c pwd"
+    assert bundle.run.shell_cwd is None
+    assert bundle.run.attributes["pwd_directories"] == {}
+    assert bundle.run.attributes["commands_from_exec"] == {"bash (other arguments)": 1}

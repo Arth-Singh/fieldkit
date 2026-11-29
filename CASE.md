@@ -1139,6 +1139,14 @@ Limits of this result, in order of weight:
   print as one line with exit code 1 (`FIELDKIT_DEBUG=1` keeps the traceback), and
   tracebacks never show local variables. Each write of a store table has its own temporary
   file, so two writers of one run cannot mix their files.
+- 2026-11-29: the Inspect adapter reads `bash_session` (a command only when the log shows
+  the shell at its prompt), the `bash` and `python` tools of `metr_agents` and
+  `triframe_inspect`, and the one shell exec of a task's own tool; sandbox `read_file` and
+  `write_file` become observed footprints; statuses are the exit codes of the execs; a bare
+  `pwd` proves the start directory of a sandbox image. Six public logs (Inspect 0.3.104 and
+  0.3.189) ingest; three failed before. In the three logs of the second dataset 208 of 208
+  calls of the task's shell tool now give a command (0 before); most stay opaque, since
+  they run the task's own scripts.
 
 ## 12. Sources
 

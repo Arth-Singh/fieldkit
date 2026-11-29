@@ -128,17 +128,33 @@ fieldkit coverage --store data/mine
   many events this leaves opaque.
 - `inspect` reads one Inspect log (format 2, as Inspect 0.3.292 writes it, and older
   logs) without importing `inspect_ai`. Each sample in each epoch is one actor and each
-  tool call one event; `bash` and `python` calls get the shell analysis, and the file
-  tools give observed footprints. Scores and sandbox events become annotations, the ground
-  truth of a check, never input to an analysis. The log does not hold the working
-  directory of the sandbox: declare it with `--shell-cwd` (the `WORKDIR` of the image), or
-  each relative path of a shell command stays unknown.
+  tool call one event. Commands:
+  - `bash` and `python` of Inspect, of METR's `metr_agents` and of `triframe_inspect`
+    give their command to the shell analysis;
+  - a `bash_session` call gives one only when the log shows the shell at its prompt: a new
+    shell, or output that ends in a `$ ` or `# ` prompt line. Otherwise the event has the
+    annotation `inspect.no_command` with the reason. The shell keeps its directory from
+    call to call, as Claude Code's does;
+  - a task's own tool whose one sandbox exec runs `sh`, `bash`, `dash` or `zsh -c SCRIPT`
+    gets that exec's logged command line (run attribute `commands_from_exec`).
+
+  The paths that the file tools name, and every sandbox `read_file` and `write_file`
+  inside a call, are observed footprints. A command's status is the exit code of the
+  sandbox exec that ran it. The start directory comes from the log when an exec names one,
+  or when a bare `pwd` printed it and every sample that printed one shares one sandbox
+  image. Otherwise declare it with `--shell-cwd` (the `WORKDIR` of the image), or each
+  relative path of a shell command stays unknown. Scores and sandbox execs become
+  annotations, the ground truth of a check, never input to an analysis.
 - `--shell-cwd` works with every adapter. A directory that the logs prove wins, and a
   declared one that differs from it stops the ingest; the run attribute `cwd_evidence`
   records `declared` when the declaration is used.
 - The adapters were checked on real Claude Code and Codex records (10,361 calls, the same
   calls and file effects as the adapter of the research setup that logged them) and on
-  logs that Inspect 0.3.292 and 0.3.60 wrote. The session adapters read 944 Claude Code
+  logs that Inspect 0.3.292 and 0.3.60 wrote. Six public Inspect logs of agent tasks
+  (Inspect 0.3.104 and 0.3.189, two datasets on Hugging Face) all ingest; three of them
+  failed before the adapter read a task tool that reuses a mapped name. None of them uses
+  `bash_session` or METR's agents, so those rules are checked only on logs that real Inspect
+  wrote with a scripted model. The session adapters read 944 Claude Code
   sessions with 656 subagents (181,597 calls) and 368 Codex rollout files of 320 threads
   (141,596 calls) with no error. No stock `claude -p` or `codex exec` output file was
   available, and the session formats change often, so a field that the logs did not show
