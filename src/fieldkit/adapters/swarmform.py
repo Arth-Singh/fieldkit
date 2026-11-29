@@ -49,20 +49,47 @@ of their interval, and each interval becomes an annotation of the agent
 not the traces', so check V10 compares the footprints with it. The environment keeps the
 files that stop a workstation under names with `CONTROL_PATH_PART`; their changes are
 marked as made by the environment.
+
+Checks. Each JSON file and each row has a declared shape (see `fieldkit.adapters.files`):
+the fields that the adapter reads, required when it needs them. A file or a row of another
+shape, a gzip stream that is damaged or cut off and a row that is not JSON stop the adapter
+with the file and the row. So do these:
+
+- an agent whose name in `bindings.json` cannot name its log file: empty, `.`, `..`, or
+  with a `/`;
+- a chunk that a receipt names outside the folder of the receipt;
+- a chunk whose size or SHA-256 differs from what its receipt says, checked before the
+  parser reads it, and a trace log whose chunks together differ from its receipt;
+- a trace log of a call of another agent, or of a call that the agent log lacks;
+- a call that starts twice, ends before it starts, or ends without a start, a row of a kind
+  that the adapter does not know, and a time that is no date;
+- a snapshot of an agent that is not in the run, or out of the order of sequence or time.
 """
 
 from __future__ import annotations
 
-import gzip
 import hashlib
-import json
 from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
-from pathlib import Path
-from typing import Any
+from datetime import datetime
+from pathlib import Path, PurePosixPath
+from typing import Annotated, Any, TypeVar
 
+from pydantic import AfterValidator, Field, TypeAdapter
+
+from fieldkit.adapters.files import (
+    Integer,
+    Number,
+    Shape,
+    check,
+    gzip_data,
+    gzip_lines,
+    parse_json_line,
+    read_json,
+    seconds_after,
+    unix_time,
+)
 from fieldkit.model import (
     Actor,
     ActorKind,
@@ -117,7 +144,8 @@ CHANGE_REMOVED = "removed"
 CHANGE_CONTENT = "content"
 # Only the mode or the owner changed.
 CHANGE_ATTRIBUTES = "attributes"
-_CONTENT_FIELDS = ("kind", "bytes", "mtime_ns", "inode", "target")
+# The attributes of a listing entry (`_Entry`) that tell a change of content or of attributes.
+_CONTENT_FIELDS = ("kind", "size", "mtime_ns", "inode", "target")
 _ATTRIBUTE_FIELDS = ("mode", "uid", "gid")
 # The errors of a call that the system refused. Any other error means that the call had
 # nothing to act on.
@@ -148,6 +176,152 @@ OTHER_ROWS = frozenset(
 # The rows with the traffic with the provider are most of a log, and each carries a whole
 # prompt. The adapter skips them by their first bytes.
 NATIVE_ROW_PREFIX = b'{"kind":"native_event"'
+# Agent names that cannot name a log file `<agent>.jsonl.gz` in the run directory.
+_NOT_FILE_NAMES = frozenset({"", ".", ".."})
+
+T = TypeVar("T")
+
+
+class _Settings(Shape):
+    deployment: Any
+    direct_messaging: bool | None = None
+
+
+class _Manifest(Shape):
+    effective_settings: _Settings
+
+
+class _Registration(Shape):
+    task: Any
+    condition: Any
+    channel: Any
+    model: str | None
+    served_model: Any
+    harness: str | None
+    manifest: _Manifest
+
+
+class _Activation(Shape):
+    unix: Number
+
+
+class _Binding(Shape):
+    container: str
+    volume: str | None = None
+    destination: str | None = None
+    ipc_mode: str | None = None
+
+
+def _inside_folder(blob: str) -> str:
+    path = PurePosixPath(blob)
+    if not blob or path.is_absolute() or ".." in path.parts:
+        raise ValueError(f"must be a path inside the folder of the receipt, not {blob!r}")
+    return blob
+
+
+class _ChunkRecord(Shape):
+    blob: Annotated[str, AfterValidator(_inside_folder)]
+    size: int = Field(alias="bytes", ge=0)
+    sha256: str
+
+
+class _NativeCall(Shape):
+    actor: str
+    call_id: str
+
+
+class _Origin(Shape):
+    command_ordinal: Integer
+    native_call: _NativeCall | None
+
+
+class _Timing(Shape):
+    origin: _Origin
+
+
+class _TraceRecord(Shape):
+    size: int = Field(alias="bytes", ge=0)
+    sha256: str
+    chunks: list[_ChunkRecord]
+    timing: _Timing
+
+
+class _Receipt(Shape):
+    files: dict[str, _TraceRecord]
+    incomplete_closed_logs: list[str]
+
+
+class _Row(Shape):
+    kind: str
+
+
+class _Start(Shape):
+    call_id: str
+    command: str
+    decision_s: Number
+    s: Number
+
+
+class _Observation(Shape):
+    sequence: Integer
+
+
+class _End(Shape):
+    call_id: str
+    s: Number
+    result: dict[str, Any] | None = None
+    error: Any = None
+    observation: _Observation | None = None
+
+
+class _Finished(Shape):
+    s: Number
+
+
+class _Entry(Shape):
+    """One path of a snapshot listing: its kind and the values that tell that it changed."""
+
+    kind: str
+    size: Any = Field(default=None, alias="bytes")
+    mtime_ns: Any = None
+    inode: Any = None
+    target: Any = None
+    mode: Any = None
+    uid: Any = None
+    gid: Any = None
+
+
+class _Snapshot(Shape):
+    captured_at_ns: Integer
+    file_metadata: dict[str, _Entry]
+
+
+class _SnapshotRow(Shape):
+    actor: str
+    sequence: Integer
+    phase: Any
+    snapshot: _Snapshot
+
+
+_REGISTRATION = TypeAdapter(_Registration)
+_ACTIVATION = TypeAdapter(_Activation)
+_BINDINGS = TypeAdapter(dict[str, _Binding])
+_OUTCOMES = TypeAdapter(dict[str, dict[str, Any]])
+_RECEIPT = TypeAdapter(_Receipt)
+_ROW = TypeAdapter(_Row)
+_START = TypeAdapter(_Start)
+_END = TypeAdapter(_End)
+_FINISHED = TypeAdapter(_Finished)
+_SNAPSHOT_ROW = TypeAdapter(_SnapshotRow)
+
+
+@dataclass(frozen=True)
+class Chunk:
+    """One compressed chunk of a trace log, with the size and the SHA-256 of its content."""
+
+    path: Path
+    size: int
+    sha256: str
 
 
 @dataclass(frozen=True)
@@ -156,30 +330,38 @@ class TraceLog:
 
     `call_id` is None for a command that the environment ran itself, such as the startup
     of the workstation. `complete` is False when the environment found the log cut off.
+    `receipt` is the last receipt that describes the log.
     """
 
     name: str
     ordinal: int
     call_id: str | None
-    chunks: tuple[Path, ...]
+    chunks: tuple[Chunk, ...]
     size: int
     sha256: str
     complete: bool
+    receipt: Path
 
     def blocks(self) -> Iterator[bytes]:
-        """Yield the text of the log in order and check it against the receipt."""
+        """Yield the text of the log in order. Each chunk is checked against the receipt
+        before it is given out, and the whole log after the last chunk."""
         digest = hashlib.sha256()
         size = 0
         for chunk in self.chunks:
-            with gzip.open(chunk, "rb") as stream:
-                data = stream.read()
+            data = gzip_data(chunk.path, chunk.size)
+            if len(data) != chunk.size or hashlib.sha256(data).hexdigest() != chunk.sha256:
+                raise ValueError(
+                    f"{chunk.path}: the chunk of trace log {self.name} does not match its"
+                    f" receipt {self.receipt.name}: {len(data)} bytes read, {chunk.size} bytes"
+                    " recorded"
+                )
             digest.update(data)
             size += len(data)
             yield data
         if size != self.size or digest.hexdigest() != self.sha256:
             raise ValueError(
-                f"trace log {self.name} under {self.chunks[0].parent.parent} does not match its"
-                f" receipt: {size} bytes read, {self.size} bytes recorded"
+                f"{self.receipt}: trace log {self.name} under {self.receipt.parent} does not"
+                f" match its receipt: {size} bytes read, {self.size} bytes recorded"
             )
 
 
@@ -187,23 +369,28 @@ class SwarmFormAdapter:
     name = "swarmform"
 
     def load(self, location: Path, *, run_id: str, source_uri: str) -> RunBundle:
-        registration = _read_json(location / REGISTRATION_FILE)
-        activation = _read_json(location / ACTIVATION_FILE)
-        bindings = _read_json(location / BINDINGS_FILE)
-        outcomes = _read_json(location / OUTCOMES_FILE)
+        registration = _read(location / REGISTRATION_FILE, _REGISTRATION)
+        activation = _read(location / ACTIVATION_FILE, _ACTIVATION)
+        bindings = _read(location / BINDINGS_FILE, _BINDINGS)
+        outcomes = _read(location / OUTCOMES_FILE, _OUTCOMES)
+        for actor in bindings:
+            if actor in _NOT_FILE_NAMES or "/" in actor:
+                raise ValueError(
+                    f"{location / BINDINGS_FILE}: {actor!r} is no name of an agent: the log of"
+                    f" an agent is the file <agent>{LOG_SUFFIX} of the run"
+                )
 
-        started_at = datetime.fromtimestamp(activation["unix"], tz=UTC)
-        activated_us = round(activation["unix"] * 1_000_000)
+        started_at = unix_time(activation.unix, f"{location / ACTIVATION_FILE}: field unix")
+        activated_us = round(activation.unix * 1_000_000)
         actor_ids = sorted(bindings)
         shared_prefixes = _shared_path_prefixes(bindings)
-        harness = registration["harness"]
         actors = tuple(
             Actor(
                 run_id=run_id,
                 actor_id=actor,
                 kind=ActorKind.AGENT,
-                model=registration["model"],
-                harness=harness,
+                model=registration.model,
+                harness=registration.harness,
             )
             for actor in actor_ids
         )
@@ -213,12 +400,13 @@ class SwarmFormAdapter:
         counts = _Counts()
         for actor in actor_ids:
             log = location / f"{actor}{LOG_SUFFIX}"
-            calls = _calls(log, actor, f"{source_uri}/{log.name}")
+            log_uri = f"{source_uri}/{log.name}"
             acts += _acts(
-                calls,
+                _calls(log, actor, log_uri),
                 trace_logs(location, actor),
                 actor=actor,
                 activated_us=activated_us,
+                log_uri=log_uri,
                 traces_uri=f"{source_uri}/{TRACES_DIRECTORY}/{actor}",
                 counts=counts,
             )
@@ -306,7 +494,7 @@ class _Call:
     started_s: float
     ended_s: float | None
     result: dict[str, Any] | None
-    error: str | None
+    error: Any
     source_uri: str
     observation: int | None
 
@@ -318,83 +506,86 @@ def trace_logs(location: Path, actor: str) -> list[TraceLog]:
     that names a log describes all of it.
     """
     directory = location / TRACES_DIRECTORY / actor
-    records: dict[str, dict[str, Any]] = {}
+    records: dict[str, tuple[_TraceRecord, Path]] = {}
     cut_off: set[str] = set()
     for receipt_path in sorted(directory.glob("[0-9]*.json")):
-        receipt = _read_json(receipt_path)
-        records.update(receipt["files"])
-        cut_off.update(receipt["incomplete_closed_logs"])
+        receipt = _read(receipt_path, _RECEIPT)
+        records.update((name, (record, receipt_path)) for name, record in receipt.files.items())
+        cut_off.update(receipt.incomplete_closed_logs)
     logs = []
-    for name, record in records.items():
-        origin = record["timing"]["origin"]
-        call = origin["native_call"]
-        if call is not None and call["actor"] != actor:
+    for name, (record, receipt_path) in records.items():
+        origin = record.timing.origin
+        call = origin.native_call
+        if call is not None and call.actor != actor:
             raise ValueError(
-                f"trace log {name} under {directory} belongs to a call of {call['actor']}"
+                f"{receipt_path}: trace log {name} under {directory} belongs to a call of"
+                f" {call.actor}"
             )
         logs.append(
             TraceLog(
                 name=name,
-                ordinal=origin["command_ordinal"],
-                call_id=None if call is None else call["call_id"],
-                chunks=tuple(directory / chunk["blob"] for chunk in record["chunks"]),
-                size=record["bytes"],
-                sha256=record["sha256"],
+                ordinal=origin.command_ordinal,
+                call_id=None if call is None else call.call_id,
+                chunks=tuple(
+                    Chunk(directory / chunk.blob, chunk.size, chunk.sha256)
+                    for chunk in record.chunks
+                ),
+                size=record.size,
+                sha256=record.sha256,
                 complete=name not in cut_off,
+                receipt=receipt_path,
             )
         )
     return sorted(logs, key=lambda log: log.ordinal)
 
 
 def _calls(log: Path, actor: str, source_uri: str) -> list[_Call]:
-    started: dict[str, dict[str, Any]] = {}
-    order: list[str] = []
-    ended: dict[str, dict[str, Any]] = {}
+    started: dict[str, tuple[_Start, int]] = {}
+    ended: dict[str, _End] = {}
     finished_s: float | None = None
-    with gzip.open(log, "rb") as stream:
-        for number, line in enumerate(stream, 1):
-            if line.startswith(NATIVE_ROW_PREFIX):
-                continue
-            row = json.loads(line)
-            kind = row["kind"]
-            if kind == ROW_START:
-                if row["call_id"] in started:
-                    raise ValueError(f"{log} row {number}: call {row['call_id']} starts twice")
-                started[row["call_id"]] = {**row, "row": number}
-                order.append(row["call_id"])
-            elif kind in (ROW_RESULT, ROW_RESULT_PENDING, ROW_ERROR):
-                if row["call_id"] not in started:
-                    raise ValueError(
-                        f"{log} row {number}: a {kind} row of call {row['call_id']} has no start"
-                    )
-                # A pending result and the final row of one call say the same; the later
-                # row has the later time.
-                ended[row["call_id"]] = row
-            elif kind == ROW_FINISHED:
-                finished_s = row["s"]
-            elif kind not in OTHER_ROWS:
-                raise ValueError(
-                    f"{log} row {number}: unknown row kind {kind!r}. Add it to the adapter"
-                    " as a command row or as a row to pass over."
-                )
+    for number, line in gzip_lines(log):
+        if line.startswith(NATIVE_ROW_PREFIX):
+            continue
+        where = f"{log} row {number}"
+        row = parse_json_line(line, where)
+        kind = check(_ROW, row, where).kind
+        if kind == ROW_START:
+            start = check(_START, row, where)
+            if start.call_id in started:
+                raise ValueError(f"{where}: call {start.call_id} starts twice")
+            started[start.call_id] = (start, number)
+        elif kind in (ROW_RESULT, ROW_RESULT_PENDING, ROW_ERROR):
+            ending = check(_END, row, where)
+            if ending.call_id not in started:
+                raise ValueError(f"{where}: a {kind} row of call {ending.call_id} has no start")
+            # A pending result and the final row of one call say the same; the later row
+            # has the later time.
+            ended[ending.call_id] = ending
+        elif kind == ROW_FINISHED:
+            finished_s = check(_FINISHED, row, where).s
+        elif kind not in OTHER_ROWS:
+            raise ValueError(
+                f"{where}: unknown row kind {kind!r}. Add it to the adapter as a command row"
+                " or as a row to pass over."
+            )
     calls = []
-    for ordinal, call_id in enumerate(order, 1):
-        start = started[call_id]
+    for ordinal, (call_id, (start, number)) in enumerate(started.items(), 1):
         end = ended.get(call_id)
-        observation = None if end is None else end.get("observation")
         calls.append(
             _Call(
                 actor=actor,
                 ordinal=ordinal,
                 call_id=call_id,
-                command=start["command"],
-                decided_s=start["decision_s"],
-                started_s=start["s"],
-                ended_s=finished_s if end is None else end["s"],
-                result=None if end is None else end.get("result"),
-                error=None if end is None else end.get("error"),
-                source_uri=f"{source_uri}#row/{start['row']}",
-                observation=observation["sequence"] if isinstance(observation, dict) else None,
+                command=start.command,
+                decided_s=start.decision_s,
+                started_s=start.s,
+                ended_s=finished_s if end is None else end.s,
+                result=None if end is None else end.result,
+                error=None if end is None else end.error,
+                source_uri=f"{source_uri}#row/{number}",
+                observation=None
+                if end is None or end.observation is None
+                else end.observation.sequence,
             )
         )
     return calls
@@ -527,9 +718,9 @@ class _Trace:
             self.incomplete_logs.append(log.name)
             counts.incomplete_logs += 1
         for operation in operations(log.blocks(), cwd=SHELL_CWD, stats=counts.stats):
-            self.add(operation, counts)
+            self.add(operation, counts, log)
 
-    def add(self, operation: Operation, counts: _Counts) -> None:
+    def add(self, operation: Operation, counts: _Counts, log: TraceLog) -> None:
         self.first_us = _least(self.first_us, operation.start_us)
         self.last_us = max(self.last_us or operation.end_us, operation.end_us)
         kind = operation.kind
@@ -553,7 +744,10 @@ class _Trace:
         for side, effect in _FILE_EFFECTS[kind]:
             path = operation.path if side == "path" else operation.target
             if path is None:
-                raise ValueError(f"a {kind} operation at line {operation.line} has no {side}")
+                raise ValueError(
+                    f"{log.receipt}: trace log {log.name}, line {operation.line}: a {kind}"
+                    f" operation has no {side}"
+                )
             if not _is_watched(path):
                 counts.outside_roots[kind.value] += 1
                 continue
@@ -635,7 +829,7 @@ class _Act:
             run_id=run_id,
             event_id=self.event_id,
             seq=seq,
-            ts=started_at + timedelta(seconds=self.started_s + half_length),
+            ts=seconds_after(started_at, self.started_s + half_length, self.source_uri),
             ts_error_s=half_length,
             actor_id=self.actor,
             kind=self.kind,
@@ -654,10 +848,14 @@ def _acts(
     *,
     actor: str,
     activated_us: int,
+    log_uri: str,
     traces_uri: str,
     counts: _Counts,
 ) -> list[_Act]:
-    """Join the calls of an agent to its trace logs. A log without a call is a startup."""
+    """Join the calls of an agent to its trace logs. A log without a call is a startup.
+
+    `log_uri` names the agent log of the calls.
+    """
     by_call: dict[str, list[TraceLog]] = {}
     startups: list[TraceLog] = []
     for log in logs:
@@ -667,9 +865,10 @@ def _acts(
             by_call.setdefault(log.call_id, []).append(log)
     strangers = sorted(set(by_call) - {call.call_id for call in calls})
     if strangers:
+        receipts = sorted({log.receipt.name for call in strangers for log in by_call[call]})
         raise ValueError(
-            f"{traces_uri}: trace logs of calls that the agent log does not have:"
-            f" {', '.join(strangers[:5])}"
+            f"{traces_uri}: trace logs of calls that the agent log {log_uri} does not have:"
+            f" {', '.join(strangers[:5])}, in the receipts {', '.join(receipts[:5])}"
         )
 
     def seconds(us: int) -> float:
@@ -749,70 +948,64 @@ def _snapshot_intervals(
     """
     if not path.is_file():
         return []
-    last: dict[str, tuple[int, dict[str, dict[str, Any]]]] = {}
+    last: dict[str, tuple[int, dict[str, _Entry]]] = {}
     previous_sequence: int | None = None
     annotations = []
-    with gzip.open(path, "rt", encoding="utf-8") as stream:
-        for number, line in enumerate(stream, 1):
-            row = json.loads(line)
-            actor, sequence = row["actor"], row["sequence"]
-            if actor not in actor_ids:
-                raise ValueError(
-                    f"{path} row {number}: a snapshot of {actor!r}, no agent of the run"
+    for number, line in gzip_lines(path):
+        where = f"{path} row {number}"
+        row = check(_SNAPSHOT_ROW, parse_json_line(line, where), where)
+        actor, sequence = row.actor, row.sequence
+        if actor not in actor_ids:
+            raise ValueError(
+                f"{where}: a snapshot of {actor!r}, no agent of the run in {BINDINGS_FILE}"
+            )
+        if previous_sequence is not None and sequence <= previous_sequence:
+            raise ValueError(f"{where}: sequence {sequence} after {previous_sequence}")
+        previous_sequence = sequence
+        until_us = row.snapshot.captured_at_ns // 1000
+        listing = row.snapshot.file_metadata
+        if actor in last:
+            since_us, before = last[actor]
+            if until_us < since_us:
+                raise ValueError(f"{where}: a snapshot of {actor} taken before the one before it")
+            annotations.append(
+                Annotation(
+                    run_id=run_id,
+                    subject_kind=SubjectKind.ACTOR,
+                    subject_id=actor,
+                    label=LABEL_SNAPSHOT_CHANGES,
+                    value={
+                        "sequence": sequence,
+                        "phase": row.phase,
+                        "event_id": event_of_snapshot.get(sequence),
+                        "since_us": since_us,
+                        "until_us": until_us,
+                        "roots": list(SNAPSHOT_ROOTS),
+                        "changes": _snapshot_changes(before, listing),
+                        "present": sorted(listing),
+                    },
+                    source=SOURCE,
                 )
-            if previous_sequence is not None and sequence <= previous_sequence:
-                raise ValueError(
-                    f"{path} row {number}: sequence {sequence} after {previous_sequence}"
-                )
-            previous_sequence = sequence
-            until_us = row["snapshot"]["captured_at_ns"] // 1000
-            listing = row["snapshot"]["file_metadata"]
-            if actor in last:
-                since_us, before = last[actor]
-                if until_us < since_us:
-                    raise ValueError(
-                        f"{path} row {number}: a snapshot of {actor} taken before the one before it"
-                    )
-                annotations.append(
-                    Annotation(
-                        run_id=run_id,
-                        subject_kind=SubjectKind.ACTOR,
-                        subject_id=actor,
-                        label=LABEL_SNAPSHOT_CHANGES,
-                        value={
-                            "sequence": sequence,
-                            "phase": row["phase"],
-                            "event_id": event_of_snapshot.get(sequence),
-                            "since_us": since_us,
-                            "until_us": until_us,
-                            "roots": list(SNAPSHOT_ROOTS),
-                            "changes": _snapshot_changes(before, listing),
-                            "present": sorted(listing),
-                        },
-                        source=SOURCE,
-                    )
-                )
-            last[actor] = (until_us, listing)
+            )
+        last[actor] = (until_us, listing)
     return annotations
 
 
-def _snapshot_changes(
-    before: dict[str, dict[str, Any]], after: dict[str, dict[str, Any]]
-) -> list[dict[str, Any]]:
+def _snapshot_changes(before: dict[str, _Entry], after: dict[str, _Entry]) -> list[dict[str, Any]]:
     """Compare two listings. A folder changes its content only when another takes its name."""
     changes = []
     for name in sorted(before.keys() | after.keys()):
         old, new = before.get(name), after.get(name)
         if old is None:
-            change, kind = CHANGE_CREATED, after[name]["kind"]
+            change, kind = CHANGE_CREATED, after[name].kind
         elif new is None:
-            change, kind = CHANGE_REMOVED, old["kind"]
+            change, kind = CHANGE_REMOVED, old.kind
         else:
-            kind = new["kind"]
-            fields = ("inode",) if old["kind"] == kind == "directory" else _CONTENT_FIELDS
-            if any(old.get(item) != new.get(item) for item in fields):
+            kind = new.kind
+            fields = ("inode",) if old.kind == kind == "directory" else _CONTENT_FIELDS
+            if any(getattr(old, item) != getattr(new, item) for item in fields):
                 change = CHANGE_CONTENT
-            elif any(old.get(item) != new.get(item) for item in _ATTRIBUTE_FIELDS):
+            elif any(getattr(old, item) != getattr(new, item) for item in _ATTRIBUTE_FIELDS):
                 change = CHANGE_ATTRIBUTES
             else:
                 continue
@@ -835,7 +1028,7 @@ def _least(current: int | None, value: int) -> int:
     return value if current is None else min(current, value)
 
 
-def _shared_path_prefixes(bindings: dict[str, dict[str, Any]]) -> tuple[str, ...]:
+def _shared_path_prefixes(bindings: dict[str, _Binding]) -> tuple[str, ...]:
     """Return the path prefixes that the agents of a run share, from their bindings.
 
     Agents in one container share all that is not mounted for each of them, which is
@@ -846,34 +1039,33 @@ def _shared_path_prefixes(bindings: dict[str, dict[str, Any]]) -> tuple[str, ...
     if len(bindings) < 2:
         return ()
     values = list(bindings.values())
-    if len({binding["container"] for binding in values}) == 1:
+    if len({binding.container for binding in values}) == 1:
         return (EXPORTS_PREFIX, SHARED_MEMORY_PREFIX)
     shared = []
     exports = {
-        binding.get("volume") if binding.get("destination") == EXPORTS_DIRECTORY else None
-        for binding in values
+        binding.volume if binding.destination == EXPORTS_DIRECTORY else None for binding in values
     }
     if len(exports) == 1 and None not in exports:
         shared.append(EXPORTS_PREFIX)
-    ipc = {binding.get("ipc_mode") for binding in values}
+    ipc = {binding.ipc_mode for binding in values}
     (mode,) = ipc if len(ipc) == 1 else (None,)
     if isinstance(mode, str) and mode.startswith(IPC_OF_CONTAINER):
         shared.append(SHARED_MEMORY_PREFIX)
     return tuple(shared)
 
 
-def _run_attributes(registration: dict[str, Any], population: int) -> dict[str, Any]:
-    settings = registration["manifest"]["effective_settings"]
+def _run_attributes(registration: _Registration, population: int) -> dict[str, Any]:
+    settings = registration.manifest.effective_settings
     return {
         "population": population,
-        "task": registration["task"],
-        "condition": registration["condition"],
-        "channel": registration["channel"],
-        "served_model": registration["served_model"],
-        "deployment": settings["deployment"],
-        "direct_messaging": bool(settings.get("direct_messaging", False)),
+        "task": registration.task,
+        "condition": registration.condition,
+        "channel": registration.channel,
+        "served_model": registration.served_model,
+        "deployment": settings.deployment,
+        "direct_messaging": bool(settings.direct_messaging),
     }
 
 
-def _read_json(path: Path) -> Any:
-    return json.loads(path.read_text(encoding="utf-8"))
+def _read(path: Path, shape: TypeAdapter[T]) -> T:
+    return check(shape, read_json(path), str(path))

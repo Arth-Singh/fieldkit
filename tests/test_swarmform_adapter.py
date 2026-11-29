@@ -431,7 +431,7 @@ def test_a_log_that_differs_from_its_receipt_is_an_error(tmp_path: Path) -> None
 def test_a_changed_chunk_is_an_error(tmp_path: Path) -> None:
     write_receipt(tmp_path, 1, {"000001.log": (1, "a", [b"text\n"])})
     (log,) = trace_logs(tmp_path, "Research01")
-    log.chunks[0].write_bytes(gzip.compress(b"next\n"))
+    log.chunks[0].path.write_bytes(gzip.compress(b"next\n"))
     with pytest.raises(ValueError, match="does not match its receipt"):
         list(log.blocks())
 
