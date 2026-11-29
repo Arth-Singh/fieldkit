@@ -36,7 +36,9 @@ source .venv/bin/activate    # or put `uv run` before each command below
 ```
 
 Python 3.11 or later. The store is Parquet files read through DuckDB; there is no server
-and no network call outside the `*-pull` commands.
+and no network call outside the `*-pull` commands. A command that cannot accept its input
+(a log it cannot read, a query DuckDB refuses, a folder that holds no store) stops with one
+line on stderr and exit code 1 or 2; `FIELDKIT_DEBUG=1` shows the traceback.
 
 An install from source builds the Rust core (see [below](#the-rust-core)) with
 [maturin](https://www.maturin.rs). It needs a Rust toolchain, 1.88 or later, with `cargo`

@@ -29,7 +29,7 @@ dev = [
 ]
 
 [project.scripts]
-fieldkit = "fieldkit.cli:app"
+fieldkit = "fieldkit.cli:main"
 
 [project.entry-points."fieldkit.adapters"]
 swarmharm = "fieldkit.adapters.swarmharm:SwarmHarmAdapter"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -9,6 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated
 
+import duckdb
 import typer
 
 from fieldkit import adapters
@@ -54,13 +56,55 @@ from fieldkit.sources.hf_dataset import HfDataset, default_token, fetch_company_
 from fieldkit.store import Store
 from fieldkit.streams import normalise_path
 
-app = typer.Typer(no_args_is_help=True, add_completion=False, help=__doc__)
+app = typer.Typer(
+    no_args_is_help=True,
+    add_completion=False,
+    help=__doc__,
+    pretty_exceptions_show_locals=False,
+)
 
 StoreOption = Annotated[Path, typer.Option("--store", help="Directory of the event store.")]
+
+
+def _existing_store(path: Path) -> Path:
+    """Refuse a directory that holds no store: a typo would otherwise read as an empty store."""
+    if not (path / "runs").is_dir():
+        raise typer.BadParameter(
+            f"{path} holds no fieldkit store (it has no runs folder); write one with"
+            " `fieldkit ingest` or a `*-pull` command",
+            param_hint="--store",
+        )
+    return path
+
+
+ExistingStoreOption = Annotated[
+    Path,
+    typer.Option("--store", help="Directory of an existing event store.", callback=_existing_store),
+]
 ProfilesOption = Annotated[
     Path | None,
     typer.Option("--profiles", help="TOML file with the declared effects of known programs."),
 ]
+
+
+DEBUG_VARIABLE = "FIELDKIT_DEBUG"
+
+
+def main() -> None:
+    """Run the command line.
+
+    An error in what a command reads stops it with one line on stderr and exit code 1: a
+    `ValueError` (adapters, profiles and checks raise it for input they cannot accept) or an
+    error of DuckDB in a query. Set the environment variable `FIELDKIT_DEBUG` to 1 to get
+    the traceback instead. Any other exception is a fault of fieldkit and keeps its traceback.
+    """
+    try:
+        app()
+    except (ValueError, duckdb.Error) as error:
+        if os.environ.get(DEBUG_VARIABLE) == "1":
+            raise
+        typer.echo(f"error: {error}", err=True)
+        raise SystemExit(1) from None
 
 
 @app.command("adapters")
@@ -70,10 +114,21 @@ def list_adapters() -> None:
         typer.echo(name)
 
 
+def _installed_adapter(name: str) -> str:
+    if name not in adapters.available():
+        raise typer.BadParameter(
+            f"no adapter named {name!r}; installed: {', '.join(adapters.available())}",
+            param_hint="ADAPTER",
+        )
+    return name
+
+
 @app.command()
 def ingest(
-    adapter: Annotated[str, typer.Argument(help="Adapter name.")],
-    location: Annotated[Path, typer.Argument(help="Local directory of one run.")],
+    adapter: Annotated[str, typer.Argument(help="Adapter name.", callback=_installed_adapter)],
+    location: Annotated[
+        Path, typer.Argument(help="The log file or directory of one run.", exists=True)
+    ],
     run_id: Annotated[str, typer.Option("--run-id", help="Unique id of the run.")],
     store: StoreOption,
     source_uri: Annotated[
@@ -135,7 +190,7 @@ def _with_declared_cwd(bundle: RunBundle, shell_cwd: str) -> RunBundle:
 
 @app.command()
 def reanalyse(
-    store: StoreOption,
+    store: ExistingStoreOption,
     profiles: ProfilesOption = None,
     run: Annotated[str | None, typer.Option("--run", help="Only this run.")] = None,
     forget_profiles: Annotated[
@@ -179,7 +234,7 @@ def reanalyse(
 @app.command()
 def sql(
     query: Annotated[str, typer.Argument(help="SQL over the store tables.")],
-    store: StoreOption,
+    store: ExistingStoreOption,
 ) -> None:
     """Run a query on the store and print tab-separated rows."""
     with Store(store).connect() as connection:
@@ -191,7 +246,7 @@ def sql(
 
 @app.command("coverage")
 def coverage_command(
-    store: StoreOption,
+    store: ExistingStoreOption,
     run: Annotated[str | None, typer.Option("--run", help="Only this run.")] = None,
     reasons: Annotated[int, typer.Option("--reasons", help="Reasons to print.")] = 15,
     runs: Annotated[int, typer.Option("--runs", help="Runs to print, least read first.")] = 10,
@@ -226,7 +281,7 @@ def coverage_command(
 
 @app.command("rules")
 def rules_command(
-    store: StoreOption,
+    store: ExistingStoreOption,
     rules: Annotated[Path, typer.Option("--rules", help="TOML file with the policy rules.")],
     show: Annotated[int, typer.Option("--show", help="Violations to print for each rule.")] = 10,
 ) -> None:
@@ -247,7 +302,7 @@ def rules_command(
 
 @app.command("check-rules")
 def check_rules_command(
-    store: StoreOption,
+    store: ExistingStoreOption,
     rules: Annotated[Path, typer.Option("--rules", help="TOML file with the policy rules.")],
     show: Annotated[int, typer.Option("--show", help="Differences to print for each rule.")] = 3,
 ) -> None:
@@ -273,7 +328,7 @@ def check_rules_command(
 
 @app.command("check-extraction")
 def check_extraction_command(
-    store: StoreOption,
+    store: ExistingStoreOption,
     show_missed: Annotated[
         int, typer.Option("--show-missed", help="Number of missed changes to print.")
     ] = 20,
@@ -299,7 +354,7 @@ def check_extraction_command(
 
 @app.command()
 def coupling(
-    store: StoreOption,
+    store: ExistingStoreOption,
     undeclared_only: Annotated[
         bool, typer.Option("--undeclared-only", help="Leave out channels the setup provides.")
     ] = False,
@@ -317,7 +372,7 @@ def coupling(
 
 @app.command()
 def overdraw(
-    store: StoreOption,
+    store: ExistingStoreOption,
     show_all: Annotated[
         bool, typer.Option("--all", help="Also list pools whose use stays inside the limit.")
     ] = False,
@@ -377,7 +432,7 @@ def check_coupling_command(store: StoreOption) -> None:
 
 @app.command()
 def transfers(
-    store: StoreOption,
+    store: ExistingStoreOption,
     run: Annotated[str | None, typer.Option("--run", help="Only this run.")] = None,
     reads: Annotated[
         list[Origin] | None,
@@ -420,7 +475,7 @@ def transfers(
 
 @app.command()
 def trace(
-    store: StoreOption,
+    store: ExistingStoreOption,
     run: Annotated[str, typer.Option("--run", help="The run of the events.")],
     seeds: Annotated[
         list[str] | None,
@@ -586,7 +641,7 @@ def _echo_versions(versions: Sequence[CarryingVersion]) -> None:
 
 @app.command("check-flow")
 def check_flow_command(
-    store: StoreOption,
+    store: ExistingStoreOption,
     show: Annotated[int, typer.Option("--show", help="Differences to print per class.")] = 0,
 ) -> None:
     """Compare the transfers with the peer reads the SwarmHarm environment recorded."""
@@ -616,7 +671,7 @@ def check_flow_command(
 
 @app.command("check-trace")
 def check_trace_command(
-    store: StoreOption,
+    store: ExistingStoreOption,
     show: Annotated[int, typer.Option("--show", help="Differences to print per class.")] = 0,
 ) -> None:
     """Compare traces with what the peer reads the SwarmHarm environment recorded settle."""
@@ -693,7 +748,7 @@ def check_trace_command(
 
 @app.command("check-listed-changes")
 def check_listed_changes_command(
-    store: StoreOption,
+    store: ExistingStoreOption,
     show: Annotated[int, typer.Option("--show", help="Changes not found to print.")] = 0,
 ) -> None:
     """Compare the files a SwarmForm run lists as changed with the observed footprints."""
@@ -712,7 +767,7 @@ def check_listed_changes_command(
 
 @app.command("check-snapshots")
 def check_snapshots_command(
-    store: StoreOption,
+    store: ExistingStoreOption,
     show: Annotated[int, typer.Option("--show", help="Differences to print per class.")] = 0,
 ) -> None:
     """Compare the observed footprints with the snapshots that a SwarmForm run took."""
@@ -748,7 +803,7 @@ def check_snapshots_command(
 
 @app.command("check-hub-reads")
 def check_hub_reads_command(
-    store: StoreOption,
+    store: ExistingStoreOption,
     show: Annotated[int, typer.Option("--show", help="Differences to print per class.")] = 0,
 ) -> None:
     """Compare the reads a profile declares for the hub tool with the read log of the hub."""

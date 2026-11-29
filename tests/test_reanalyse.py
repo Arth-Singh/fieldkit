@@ -107,7 +107,7 @@ def test_reanalysing_with_a_profile_explains_a_program(tmp_path: Path) -> None:
 def test_reanalysing_an_empty_store_is_an_error(tmp_path: Path) -> None:
     code, output = reanalyse(tmp_path)
     assert code != 0
-    assert "holds no runs" in " ".join(output.replace("│", " ").split())
+    assert "holds no fieldkit store" in " ".join(output.replace("│", " ").split())
 
 
 def test_a_runs_file_of_another_run_is_an_error(tmp_path: Path) -> None:
