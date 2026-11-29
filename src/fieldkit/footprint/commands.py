@@ -480,9 +480,24 @@ def _options(
 
 @dataclass
 class _Parsed:
+    """The options and operands of a command.
+
+    `order` holds each option value with its option, and each operand with None, in the
+    order of the command line.
+    """
+
     flags: set[str] = field(default_factory=set)
     values: dict[str, list[Argument]] = field(default_factory=dict)
     operands: list[Argument] = field(default_factory=list)
+    order: list[tuple[str | None, Argument]] = field(default_factory=list)
+
+    def add_value(self, option: str, value: Argument) -> None:
+        self.values.setdefault(option, []).append(value)
+        self.order.append((option, value))
+
+    def add_operands(self, operands: Sequence[Argument]) -> None:
+        self.operands.extend(operands)
+        self.order.extend((None, operand) for operand in operands)
 
     def has(self, *options: str) -> bool:
         return any(option in self.flags or option in self.values for option in options)
@@ -527,26 +542,26 @@ def _parse(
             or (operand_pattern is not None and operand_pattern.fullmatch(text) is not None)
         )
         if text is None or is_operand:
-            parsed.operands.append(argument)
+            parsed.add_operands([argument])
             if stop_at_operand:
-                parsed.operands.extend(arguments[index:])
+                parsed.add_operands(arguments[index:])
                 break
             continue
         if text == "--":
-            parsed.operands.extend(arguments[index:])
+            parsed.add_operands(arguments[index:])
             break
         if text.startswith("--"):
             name, separator, inline = text[2:].partition("=")
             option = f"--{name}"
             if name in options.long_values:
                 if separator:
-                    parsed.values.setdefault(option, []).append(argument.derive(inline))
+                    parsed.add_value(option, argument.derive(inline))
                 elif index < len(arguments):
-                    parsed.values.setdefault(option, []).append(arguments[index])
+                    parsed.add_value(option, arguments[index])
                     index += 1
             elif name in options.long_optional:
                 if separator:
-                    parsed.values.setdefault(option, []).append(argument.derive(inline))
+                    parsed.add_value(option, argument.derive(inline))
                 else:
                     parsed.flags.add(option)
             elif name in options.long_flags:
@@ -564,15 +579,15 @@ def _parse(
             if letter in options.values:
                 attached = text[position:]
                 if attached:
-                    parsed.values.setdefault(option, []).append(argument.derive(attached))
+                    parsed.add_value(option, argument.derive(attached))
                 elif index < len(arguments):
-                    parsed.values.setdefault(option, []).append(arguments[index])
+                    parsed.add_value(option, arguments[index])
                     index += 1
                 break
             if letter in options.optional:
                 attached = text[position:]
                 if attached:
-                    parsed.values.setdefault(option, []).append(argument.derive(attached))
+                    parsed.add_value(option, argument.derive(attached))
                 else:
                     parsed.flags.add(option)
                 break
@@ -2392,14 +2407,19 @@ def _gcc_effects(
 
 # -- archives ---------------------------------------------------------------------------------
 
+# GNU tar. `--owner`, `--group`, `--mtime`, `--sort`, `--format`, `--mode`, `--transform`
+# and `--clamp-mtime` set what the archive records about a member, or its name in the
+# archive; they name no file, except a `--mtime` that starts with `/` or `.`, which is a
+# file whose time tar reads.
 _TAR_OPTIONS = _options(
     "cxtruzjJvpkmOhaZ",
-    "fCTXI",
+    "fCTXIH",
     "create extract get list append update gzip gunzip bzip2 xz zstd lzip lzma lzop "
     "auto-compress verbose preserve-permissions same-permissions keep-old-files touch "
     "to-stdout dereference no-same-owner no-same-permissions numeric-owner overwrite totals "
-    "remove-files",
-    "file directory files-from exclude exclude-from use-compress-program strip-components",
+    "remove-files clamp-mtime",
+    "file directory files-from exclude exclude-from use-compress-program strip-components "
+    "owner group mtime sort format mode transform xform",
 )
 _TAR_BUNDLE = re.compile(r"[A-Za-z]+")
 _TAR_OPAQUE_OPTIONS = ("-T", "--files-from", "-I", "--use-compress-program")
@@ -2431,20 +2451,25 @@ def _tar(context: CommandContext, arguments: Sequence[Argument]) -> None:
             _unmodelled_option(context, "tar", option)
     for value in parsed.values_of("-T", "--files-from", "-X", "--exclude-from"):
         context.effect(value, Effect.READ, "cmd.tar.name-list")
+    for value in parsed.values_of("--mtime"):
+        if value.value is not None and value.value.startswith(("/", ".")):
+            context.effect(value, Effect.READ, "cmd.tar.reference")
     archives = [
         archive for archive in parsed.values_of("-f", "--file")[-1:] if archive.value != "-"
     ]
-    members = parsed.operands
     creates = parsed.has("-c", "--create")
     appends = parsed.has("-r", "--append", "-u", "--update")
     lists = parsed.has("-t", "--list")
     extracts = parsed.has("-x", "--extract", "--get")
     if creates or appends:
-        if parsed.has("-C", "--directory"):
-            # `-C` applies to the members that follow it, and the parser does not keep the order.
-            _unmodelled_option(context, "tar", "-C")
-        else:
-            for member in members:
+        # `-C DIR` makes the members after it relative to DIR, which is relative to the
+        # directory of the `-C` before it.
+        directory: Argument | None = None
+        for name, word in parsed.order:
+            if name in ("-C", "--directory"):
+                directory = word if directory is None else _join(directory, word)
+            elif name is None:
+                member = word if directory is None else _join(directory, word)
                 context.effect(member, Effect.READ, "cmd.tar.member")
                 if parsed.has("--remove-files"):
                     context.effect(member, Effect.DELETE, "cmd.tar.member")
