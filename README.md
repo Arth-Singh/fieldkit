@@ -85,27 +85,43 @@ hours and keeps only the store, about 1 MB a run.
 
 ## Your own logs
 
-Three adapters read the logs of common harnesses with no code of your own:
+Five adapters read the logs of common harnesses with no code of your own:
 
 ```sh
+fieldkit ingest claude-code-session ~/.claude/projects/<project> --run-id p1 --store data/mine
+fieldkit ingest codex-session ~/.codex/sessions/2026/11 --run-id c1 --store data/mine
 fieldkit ingest claude-code runs/r1 --run-id r1 --store data/mine   # claude -p --output-format stream-json
 fieldkit ingest codex runs/r2 --run-id r2 --store data/mine         # codex exec --json
 fieldkit ingest inspect logs/task.eval --run-id r3 --store data/mine  # an Inspect log, .eval or .json
 fieldkit coverage --store data/mine
 ```
 
+- `claude-code-session` and `codex-session` read the logs that the tools write on their
+  own. Claude Code: one project directory, `<session>.jsonl` per session and
+  `<session>/subagents/agent-<id>.jsonl` per subagent; each session and each subagent is
+  an actor, and a subagent's parent is the agent whose call started it. Codex: every
+  `rollout-*.jsonl` under the directory; each thread is an actor, the pages of a long
+  thread are its turns, and a subagent thread has its parent. These logs time every call,
+  so a run of many agents is ordered by time, and they record the directory in which each
+  shell command started (`Event.shell_cwd`). Record kinds that the adapters do not read
+  are counted in the `transcript.ignored` annotation, not refused. Account, user and
+  organisation ids in the logs are never stored.
 - `claude-code` and `codex` read a run directory with one log per agent: a file
   `<agent>.jsonl` or `<agent>.jsonl.gz`, or a folder `<agent>/` of such files, one per turn
   for example. Each tool call is an event. A file that a structured tool call names (a
   `Write`, an `apply_patch`) is an observed footprint, and a shell command gets the static
-  analysis. Codex records carry no time, so a Codex run of two or more agents is refused:
-  the order between them is not in the logs. Ingest each agent as its own run.
-- The directory of a shell command. Codex runs each command in a new shell. Claude Code
-  keeps one shell for each turn: after a call that may change the directory (`cd`,
-  `pushd`, a sourced file the analysis cannot read), the later relative paths of the turn
-  are unknown, with the reason `cwd-may-have-changed`. A run whose start directory the
-  logs do not prove makes every relative path unknown (`cwd-unknown`). Run `fieldkit
-  coverage` to see how many events this leaves opaque.
+  analysis. `codex exec --json` records carry no time, so a Codex run of two or more agents
+  is refused there: ingest each agent as its own run, or read the rollout files with
+  `codex-session`.
+- The directory of a shell command. Where the log records it (`claude-code-session`,
+  `codex-session`), a command starts there. Otherwise Codex runs each command in a new
+  shell, and Claude Code keeps one shell for each turn: after a call that may change the
+  directory (`cd`, `pushd`, a sourced file the analysis cannot read), the later relative
+  paths of the turn are unknown, with the reason `cwd-may-have-changed`. In 944 local
+  Claude Code sessions, the recorded directory leaves that reason on 116 of 138,031 shell
+  events, against 64,581 without it. A run whose start directory the logs do not prove
+  makes every relative path unknown (`cwd-unknown`). Run `fieldkit coverage` to see how
+  many events this leaves opaque.
 - `inspect` reads one Inspect log (format 2, as Inspect 0.3.292 writes it, and older
   logs) without importing `inspect_ai`. Each sample in each epoch is one actor and each
   tool call one event; `bash` and `python` calls get the shell analysis, and the file
@@ -113,9 +129,11 @@ fieldkit coverage --store data/mine
   truth of a check, never input to an analysis.
 - The adapters were checked on real Claude Code and Codex records (10,361 calls, the same
   calls and file effects as the adapter of the research setup that logged them) and on
-  logs that Inspect 0.3.292 and 0.3.60 wrote. No stock `claude -p` or `codex exec` output
-  file was available, so a field that only such output has can still stop an ingest:
-  the error names the file and the line.
+  logs that Inspect 0.3.292 and 0.3.60 wrote. The session adapters read 944 Claude Code
+  sessions with 656 subagents (181,597 calls) and 368 Codex rollout files of 320 threads
+  (141,596 calls) with no error. No stock `claude -p` or `codex exec` output file was
+  available, and the session formats change often, so a field that the logs did not show
+  can still stop an ingest: the error names the file and the line.
 
 A setup with its own log format needs an adapter ([below](#write-an-adapter)).
 
@@ -138,11 +156,11 @@ Two fields keep a finding honest:
 
 ## What is in the box
 
-- **Adapters** (`fieldkit.adapters`): plain folders of Claude Code and Codex logs;
-  Inspect logs; SwarmHarm run directories; SwarmForm run directories, whose system call
+- **Adapters** (`fieldkit.adapters`): the session logs of Claude Code and the rollout
+  files of Codex; plain folders of Claude Code and Codex logs; Inspect logs; SwarmHarm run directories; SwarmForm run directories, whose system call
   traces give observed footprints (the `strace` parser is `fieldkit.strace`); a company of
-  Claude Code and Codex agents on one host. Parsers for both transcript formats are in
-  `fieldkit.streams`.
+  Claude Code and Codex agents on one host. Parsers for the transcript and session formats
+  are in `fieldkit.streams`.
 - **Shell footprint analysis** (`fieldkit.footprint`): parses a shell command with
   tree-sitter-bash and returns the file effects it can determine, the hosts it contacts
   and the programs it runs. Inline Python is analysed through its syntax tree. A script
