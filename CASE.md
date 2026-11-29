@@ -1156,6 +1156,12 @@ Limits of this result, in order of weight:
   passed `load` and broke the store write). On valid input nothing changed: the stores from
   the cached SwarmHarm (527) and SwarmForm (4) runs, the company store and stores from one
   copy of the local Claude Code and Codex logs are identical to those of the code before.
+- 2026-11-29: the Inspect adapter reads its documents through the same readers and checks
+  their shape, so a damaged `.eval` or `.json` log gives a `ValueError` that names the file
+  and the member or event path (the fuzzer found 13 escapes before, 0 in 4,000 damaged
+  loads after). The six public logs, the fixtures and every bundle of the Inspect tests are
+  identical to before. A time that UTC cannot hold is no longer accepted by any adapter (it
+  passed `load` and broke the store write).
 
 ## 12. Sources
 
