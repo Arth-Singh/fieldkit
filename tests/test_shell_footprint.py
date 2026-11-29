@@ -5768,6 +5768,8 @@ SHELL_FRAGMENTS = [
     "mktemp",
     "$(mktemp -d)",
     "T=$(mktemp)",
+    "gcc",
+    "a.c",
     "-c",
     "-i",
     "-o",
@@ -5895,6 +5897,7 @@ READ_ONLY_FAMILIES = (
     "unmodelled-option:",
     "jq:",
     "od:",
+    "gcc:search-path",
 )
 # The reasons that never stand only for reads: a program that the analysis does not know or
 # whose content may not be the one it read, and a part of the source it could not read.
@@ -5912,6 +5915,8 @@ CHANGE_FAMILIES = (
     "internal-error",
     "signal:",
     "hostname:",
+    "gcc:precompiled-header",
+    "gcc:output-of-standard-input",
 )
 
 

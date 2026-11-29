@@ -2137,6 +2137,259 @@ def _mktemp(context: CommandContext, arguments: Sequence[Argument]) -> None:
     context.print_path(created)
 
 
+# -- compilers --------------------------------------------------------------------------------
+
+# The GCC driver under its names `gcc`, `cc`, `g++` and `c++`, from the GCC manual: Overall
+# Options, Options for Linking, Directory Options, Preprocessor Options, and `TMPDIR` in
+# Environment Variables. Each table holds the options that the model follows and nothing more.
+_GCC_FLAGS = frozenset(
+    {
+        *("-c", "-S", "-E", "-v", "-w", "-s", "-pipe", "-ansi", "-pedantic", "-pedantic-errors"),
+        *("-static", "-static-libgcc", "-shared", "-pthread", "-pie", "-no-pie", "-rdynamic"),
+        *("-fsyntax-only", "-fanalyzer", "-fPIC", "-fpic", "-fPIE", "-fpie", "-fwrapv"),
+        *("-fno-strict-aliasing", "-fno-common", "-fno-omit-frame-pointer", "-fopenmp"),
+        *("-m32", "-m64"),
+    }
+)
+# Options of the optimiser, of debug output, of the language, of the target and of
+# warnings. A `-W` option controls diagnostics, except `-Wa,`, `-Wl,` and `-Wp,`, which pass
+# options to the assembler, the linker and the preprocessor.
+_GCC_PLAIN = re.compile(
+    r"-(O[0-3sgz]?|Ofast|g(gdb|dwarf(-[2-5])?)?[0-3]?|(std|march|mtune|mcpu)=.+|W(?![alp],).*)"
+)
+# Options that print a text and compile nothing.
+_GCC_INFO = frozenset(
+    {
+        *("--version", "--help", "-###", "-dumpversion", "-dumpfullversion", "-dumpmachine"),
+        *("-dumpspecs", "-print-search-dirs", "-print-libgcc-file-name", "-print-multiarch"),
+        *("-print-multi-directory", "-print-multi-lib", "-print-sysroot"),
+    }
+)
+_GCC_INFO_PREFIXES = ("-print-file-name=", "-print-prog-name=")
+# Options with a value in the same word or in the next one.
+_GCC_VALUE_OPTIONS = frozenset({"-o", "-x", "-D", "-U", "-I", "-L", "-l"})
+# Options with a value in the next word: a directory of the search path, or a file to read.
+_GCC_SEARCH_OPTIONS = frozenset({"-isystem", "-iquote", "-idirafter"})
+_GCC_READ_OPTIONS = frozenset({"-include", "-imacros"})
+# Options of the linker after `-Wl,`, from the manual of GNU ld; `-z` takes a keyword.
+_GCC_LINKER_FLAGS = frozenset(
+    {"-Bstatic", "-Bdynamic", "--as-needed", "--no-as-needed", "--no-undefined", "--gc-sections"}
+    | {"-O1", "--start-group", "--end-group", "-s", "--strip-all", "--export-dynamic"}
+)
+_GCC_LINKER_KEYWORDS = frozenset({"relro", "norelro", "now", "lazy", "noexecstack", "defs"})
+_GCC_SOURCE_SUFFIXES = frozenset(
+    {".c", ".i", ".ii", ".cc", ".cp", ".cxx", ".cpp", ".CPP", ".c++", ".C", ".s", ".S", ".sx"}
+    | {".m", ".mi", ".mm", ".M", ".mii"}
+)
+_GCC_HEADER_SUFFIXES = frozenset({".h", ".hh", ".H", ".hp", ".hxx", ".hpp", ".HPP", ".h++", ".tcc"})
+_GCC_SOURCE_LANGUAGES = frozenset(
+    {"c", "c++", "assembler", "assembler-with-cpp", "cpp-output", "c++-cpp-output"}
+    | {"objective-c", "objective-c++"}
+)
+_GCC_HEADER_LANGUAGES = frozenset({"c-header", "c++-header"})
+# The temporary files of the driver and of the programs it runs: `cc` and six letters in
+# the directory of temporary files, then a suffix.
+_GCC_TEMPORARY = Argument(
+    value=escape_glob(TEMPORARY_DIRECTORY) + "/cc*", source="gcc-temporary", is_glob=True
+)
+
+
+class _GccInput(Enum):
+    SOURCE = "source"
+    HEADER = "header"
+    LINKER = "linker"
+
+
+def _gcc_input_kind(name: str, language: str | None) -> _GccInput | None:
+    """Return what GCC does with an input file, or None for a language the model does not know.
+
+    `language` is the value of the last `-x`, or None for `-x none` and for no `-x`. Without
+    a language, the suffix decides, and a file without a known suffix goes to the linker.
+    """
+    if language is None:
+        suffix = posixpath.splitext(name)[1]
+        if suffix in _GCC_SOURCE_SUFFIXES:
+            return _GccInput.SOURCE
+        if suffix in _GCC_HEADER_SUFFIXES:
+            return _GccInput.HEADER
+        return _GccInput.LINKER
+    if language in _GCC_SOURCE_LANGUAGES:
+        return _GccInput.SOURCE
+    if language in _GCC_HEADER_LANGUAGES:
+        return _GccInput.HEADER
+    return None
+
+
+def _gcc_linker_options(context: CommandContext, text: str) -> None:
+    """Check the linker options of `-Wl,A,B,...`. Report each that is not in the tables."""
+    words = text.split(",")[1:]
+    index = 0
+    while index < len(words):
+        word = words[index]
+        index += 1
+        if word in _GCC_LINKER_FLAGS:
+            continue
+        if word == "-z" and index < len(words) and words[index] in _GCC_LINKER_KEYWORDS:
+            index += 1
+            continue
+        if word in {"-rpath", "-rpath-link"} and index < len(words):
+            # A directory that the program or the linker searches later; no file of the
+            # command.
+            index += 1
+            continue
+        # The words after an option that the model does not know can be its values.
+        _unmodelled_option(context, "gcc", f"-Wl,{word}")
+        return
+
+
+def _gcc(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    """Model the GCC driver: it reads its inputs and writes its output and temporary files.
+
+    Each word that is not an option is an input file. `-x LANGUAGE` sets the language of
+    the inputs after it, and the suffix sets it without `-x`: a source is compiled, a header
+    becomes a precompiled header (`gcc:precompiled-header`), and any other file goes to the
+    linker. `-` is a source on standard input.
+
+    The first of `-E`, `-S` and `-c` stops the driver after the preprocessor, the compiler
+    or the assembler, and `-fsyntax-only` after the check of the sources. The output is the
+    value of `-o`; without `-o` it is standard output for `-E`, `SOURCE.s` and `SOURCE.o` in
+    the working directory for `-S` and `-c`, and `a.out` for a link; `-E -o -` writes to
+    standard output, and `-o -` in another stage is reported. `-o` with several
+    sources and one of these stages makes GCC fail, and so does an option without its
+    value at the end of the command. The assembler and the linker remove an
+    output that exists before they write it, so their outputs are a delete and a write.
+
+    A run that assembles or links makes temporary files in the directory of temporary files
+    and removes them again: the pattern `/tmp/cc*`. The headers and libraries that the
+    driver finds in its search path are not on the command line: they give the reason
+    `gcc:search-path`, which stands for reads. An option that prints a text compiles
+    nothing. An option that is not in the tables is reported.
+    """
+    inputs: list[tuple[Argument, _GccInput]] = []
+    outputs: list[Argument] = []
+    stages: set[str] = set()
+    language: str | None = None
+    prints = False
+    has_unknown_word = False
+    index = 0
+    while index < len(arguments):
+        argument = arguments[index]
+        index += 1
+        text = argument.value
+        if text is None:
+            # The word can be any option, also `-o FILE`, an input, or several words.
+            context.unresolved(argument)
+            has_unknown_word = True
+            continue
+        if text == "-" or not text.startswith("-"):
+            if text.startswith("@"):
+                _unmodelled_option(context, "gcc", "@file")
+                continue
+            kind = _gcc_input_kind(text, language)
+            if kind is None:
+                _unmodelled_option(context, "gcc", f"-x {language}")
+                continue
+            inputs.append((argument, kind))
+            continue
+        if text in _GCC_INFO or text.startswith(_GCC_INFO_PREFIXES):
+            prints = True
+            continue
+        if text[:2] in _GCC_VALUE_OPTIONS:
+            option = text[:2]
+            if len(text) > 2:
+                value = argument.derive(text[2:])
+            elif index < len(arguments):
+                value = arguments[index]
+                index += 1
+            else:
+                # GCC stops: the option has no value.
+                return
+            if option == "-o":
+                outputs.append(value)
+            elif option == "-x":
+                if value.value is None:
+                    context.unresolved(value)
+                language = None if value.value == "none" else value.value
+            elif value.value is None:
+                context.unresolved(value, Hides.CHANGES if value.can_split else Hides.READS)
+            continue
+        if text in _GCC_SEARCH_OPTIONS or text in _GCC_READ_OPTIONS:
+            if index >= len(arguments):
+                return
+            value = arguments[index]
+            index += 1
+            if text in _GCC_READ_OPTIONS:
+                context.effect(value, Effect.READ, "cmd.gcc.include")
+            elif value.value is None:
+                context.unresolved(value, Hides.CHANGES if value.can_split else Hides.READS)
+            continue
+        if text.startswith("-Wl,"):
+            _gcc_linker_options(context, text)
+            continue
+        if text in ("-c", "-S", "-E", "-fsyntax-only"):
+            stages.add(text)
+        if text in _GCC_FLAGS or _GCC_PLAIN.fullmatch(text):
+            continue
+        _unmodelled_option(context, "gcc", text)
+    if prints or not (inputs or has_unknown_word):
+        return
+    _gcc_effects(context, inputs, outputs, stages)
+
+
+def _gcc_effects(
+    context: CommandContext,
+    inputs: Sequence[tuple[Argument, _GccInput]],
+    outputs: Sequence[Argument],
+    stages: set[str],
+) -> None:
+    """Report the effects of a GCC run that compiles, assembles or links its inputs."""
+    stage = next((stage for stage in ("-E", "-fsyntax-only", "-S", "-c") if stage in stages), None)
+    links = stage is None
+    for argument, kind in inputs:
+        if argument.value != "-" and (links or kind is not _GccInput.LINKER):
+            context.effect(argument, Effect.READ, "cmd.gcc.input")
+    context.opaque("gcc:search-path", Hides.READS)
+    sources = [argument for argument, kind in inputs if kind is _GccInput.SOURCE]
+    if stage == "-fsyntax-only":
+        return
+    if any(kind is _GccInput.HEADER for _, kind in inputs) and stage != "-E":
+        # GCC makes `HEADER.gch` and does not link: the model does not follow it.
+        context.opaque("gcc:precompiled-header")
+        return
+    if stage == "-E":
+        for output in outputs:
+            if output.value != "-":
+                context.effect(output, Effect.WRITE, "cmd.gcc.output")
+        return
+    if links:
+        targets = list(outputs) or [Argument.literal("a.out")]
+    elif outputs:
+        if len(sources) > 1:
+            return
+        targets = list(outputs)
+    else:
+        suffix = ".s" if stage == "-S" else ".o"
+        targets = []
+        for source in sources:
+            if source.value == "-":
+                context.opaque("gcc:output-of-standard-input")
+                continue
+            name = _base_name(source)
+            assert name.value is not None
+            targets.append(name.derive(posixpath.splitext(name.value)[0] + suffix))
+    if stage != "-S":
+        context.effect(_GCC_TEMPORARY, Effect.WRITE, "cmd.gcc.temporary")
+        context.effect(_GCC_TEMPORARY, Effect.DELETE, "cmd.gcc.temporary")
+    for target in targets:
+        if target.value == "-":
+            # Only `-E -o -` is known to write to standard output.
+            _unmodelled_option(context, "gcc", "-o -")
+            continue
+        if stage != "-S":
+            context.effect(target, Effect.DELETE, "cmd.gcc.output")
+        context.effect(target, Effect.WRITE, "cmd.gcc.output")
+
+
 # -- archives ---------------------------------------------------------------------------------
 
 _TAR_OPTIONS = _options(
@@ -3009,6 +3262,10 @@ def _build_models() -> dict[str, CommandModel]:
         "find": _find,
         "tar": _tar,
         "mktemp": _mktemp,
+        "gcc": _gcc,
+        "cc": _gcc,
+        "g++": _gcc,
+        "c++": _gcc,
         "zip": _zip,
         "unzip": _unzip,
         "gzip": _gzip_compress,
