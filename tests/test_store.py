@@ -231,6 +231,13 @@ def test_an_event_directory_that_is_not_absolute_is_rejected(directory: str) -> 
         Event.model_validate({**first.model_dump(), "shell_cwd": directory})
 
 
+@pytest.mark.parametrize("status", [2**31, -(2**31) - 1])
+def test_a_status_that_the_store_cannot_keep_is_rejected(status: int) -> None:
+    first = make_bundle().events[0]
+    with pytest.raises(ValidationError, match="status"):
+        Event.model_validate({**first.model_dump(), "status": status})
+
+
 def test_naive_timestamp_is_rejected() -> None:
     with pytest.raises(ValidationError):
         Run(run_id="r", adapter="test", source_uri="memory://r", started_at=datetime(2026, 1, 1))

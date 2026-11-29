@@ -130,11 +130,15 @@ class Actor(Record):
     attributes: dict[str, Any] = Field(default_factory=dict)
 
 
+# The values of `Event.status`: the store keeps it as a signed 32-bit integer.
+STATUS_RANGE = range(-(2**31), 2**31)
+
+
 class Event(Record):
     """One action. `seq` is a total order inside the run.
 
     `command` holds the shell command text when the event runs one. `result` holds what
-    the call returned, when the log keeps it.
+    the call returned, when the log keeps it. `status` is in `STATUS_RANGE`.
 
     `shell_session` names the shell that ran the command. The events of one actor with the
     same session ran in one shell, and a new session starts in `Run.shell_cwd`. When no event
@@ -164,7 +168,7 @@ class Event(Record):
     arguments: dict[str, Any] = Field(default_factory=dict)
     result: dict[str, Any] | None = None
     command: str | None = None
-    status: int | None = None
+    status: int | None = Field(default=None, ge=STATUS_RANGE.start, lt=STATUS_RANGE.stop)
     source_uri: str
     shell_session: str | None = None
     shell_cwd: str | None = Field(default=None, pattern="^/")
