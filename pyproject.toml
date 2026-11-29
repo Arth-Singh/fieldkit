@@ -40,6 +40,7 @@ claude-code = "fieldkit.adapters.transcripts:ClaudeCodeAdapter"
 codex = "fieldkit.adapters.transcripts:CodexAdapter"
 claude-code-session = "fieldkit.adapters.sessions:ClaudeCodeSessionAdapter"
 codex-session = "fieldkit.adapters.sessions:CodexSessionAdapter"
+chat = "fieldkit.adapters.chat:ChatAdapter"
 
 # The Python sources stay in src/fieldkit. The Rust core is built into the extension
 # module fieldkit._core, next to them.
