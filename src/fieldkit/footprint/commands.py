@@ -1034,6 +1034,40 @@ def _hostname(context: CommandContext, arguments: Sequence[Argument]) -> None:
         context.opaque("hostname:set")
 
 
+# The ldconfig of glibc (elf/ldconfig.c), with the options that argp adds.
+_LDCONFIG_OPTIONS = _options(
+    "pvNXnliV", "rCfc", "print-cache verbose ignore-aux-cache help usage version", "format"
+)
+_LDCONFIG_CACHE = "/etc/ld.so.cache"
+
+
+def _ldconfig(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    """Model `ldconfig` of glibc.
+
+    With `-p` it prints the cache, `-C CACHE` or /etc/ld.so.cache, and exits before it reads
+    the configuration, builds the cache or links a library (glibc, elf/ldconfig.c). Before
+    that it looks at each operand as a directory. Any other form can build the cache and
+    update the links of the libraries in the configured directories, which gives the reason
+    `ldconfig:cache`. `-r ROOT` reads the cache below ROOT, and `-l` links the operands; both
+    are reported.
+    """
+    parsed = _parse(context, "ldconfig", arguments, _LDCONFIG_OPTIONS)
+    if parsed.has("-V", "--version", "--help", "--usage"):
+        return
+    unmodelled = [option for option in ("-r", "-l") if parsed.has(option)]
+    for option in unmodelled:
+        _unmodelled_option(context, "ldconfig", option)
+    if unmodelled:
+        return
+    if not parsed.has("-p", "--print-cache"):
+        context.opaque("ldconfig:cache")
+        return
+    cache = parsed.values_of("-C")[-1:] or [Argument.literal(_LDCONFIG_CACHE)]
+    context.effect(cache[0], Effect.READ, "cmd.ldconfig.cache")
+    for operand in parsed.operands:
+        context.effect(operand, Effect.READ, "cmd.ldconfig.directory")
+
+
 # -- commands with a known output -------------------------------------------------------------
 
 
@@ -3275,6 +3309,7 @@ def _build_models() -> dict[str, CommandModel]:
         "pkill": _signals("pkill"),
         "killall": _signals("killall"),
         "hostname": _hostname,
+        "ldconfig": _ldconfig,
         "tee": _tee,
         "cp": _cp,
         "mv": _mv,

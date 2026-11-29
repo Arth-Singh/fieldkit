@@ -5835,6 +5835,8 @@ SHELL_FRAGMENTS = [
     "ps",
     "kill",
     "hostname",
+    "ldconfig",
+    "-p",
     "mktemp",
     "$(mktemp -d)",
     "T=$(mktemp)",
@@ -5985,6 +5987,7 @@ CHANGE_FAMILIES = (
     "internal-error",
     "signal:",
     "hostname:",
+    "ldconfig:",
     "gcc:precompiled-header",
     "gcc:output-of-standard-input",
 )
