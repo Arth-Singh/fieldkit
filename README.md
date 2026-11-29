@@ -92,7 +92,7 @@ hours and keeps only the store, about 1 MB a run.
 
 ## Your own logs
 
-Five adapters read the logs of common harnesses with no code of your own:
+Six adapters read the logs of common harnesses with no code of your own:
 
 ```sh
 fieldkit ingest claude-code-session ~/.claude/projects/<project> --run-id p1 --store data/mine
@@ -100,6 +100,7 @@ fieldkit ingest codex-session ~/.codex/sessions/2026/11 --run-id c1 --store data
 fieldkit ingest claude-code runs/r1 --run-id r1 --store data/mine   # claude -p --output-format stream-json
 fieldkit ingest codex runs/r2 --run-id r2 --store data/mine         # codex exec --json
 fieldkit ingest inspect logs/task.eval --run-id r3 --store data/mine --shell-cwd /root  # an Inspect log
+fieldkit ingest chat t1.json --run-id t1 --store data/mine --shell-cwd /workspace/repo  # chat messages
 fieldkit coverage --store data/mine
 ```
 
@@ -148,6 +149,37 @@ fieldkit coverage --store data/mine
   image. Otherwise declare it with `--shell-cwd` (the `WORKDIR` of the image), or each
   relative path of a shell command stays unknown. Scores and sandbox execs become
   annotations, the ground truth of a check, never input to an analysis.
+- `chat` reads the trajectory of one agent as chat messages, a common form of public
+  datasets of agent runs: OpenAI chat (`tool_calls`, and `role: "tool"` results) or
+  Anthropic Messages (`tool_use` and `tool_result` blocks), in a `.json` file (a list, or
+  an object with `messages`) or a `.jsonl` file with one message per line. Each tool call
+  is an event, in the order of the messages; the messages have no time. It maps the tools
+  of the CodeAct agent of OpenHands and of Anthropic's reference tools, from their source:
+  - `execute_bash` and `bash` give their command to the shell analysis, in one shell that
+    keeps its directory. A blank text, `ctrl+c`, a key such as `C-c`, and a text that
+    OpenHands says it did not send have no command (annotation `chat.no_command`).
+  - The result of a call proves where the next command starts only in the exact form that
+    OpenHands writes: the prompt line `root@openhands-workspace:<dir> #` before
+    `[Command finished with exit code N]` (OpenHands 0.12 to 0.18), or `[Current working
+    directory: <dir>]` (0.19 and later), with an absolute directory. The status is the N of
+    these lines. After a result with exit code -1 (the command still runs) or an error, no
+    later prompt line proves a directory. The first command has no proof: declare it with
+    `--shell-cwd`.
+  - `str_replace_editor` and `str_replace_based_edit_tool` give observed footprints:
+    `view` reads, `create` and `undo_edit` write, `str_replace` and `insert` read and write.
+    A result that is the error of the editor or of OpenHands gives none.
+  - `execute_ipython_cell` has no command: the kernel keeps names, imports and its
+    directory from earlier cells, so no analysis of one cell alone is sound. Calls of other
+    tools are counted by name in the annotation `chat.ignored`.
+
+  What it cannot know: a program that prints text in the form of the prompt makes
+  OpenHands read a false directory, and the message cannot show it; a file that the editor
+  creates is analysed, when it runs, as a file of unknown content. On the 2,019 public
+  OpenHands trajectories of SWE-Gym (`OpenHands-Sampled-Trajectories`, train shard 0) all
+  load: 30,035 events and 7,647 shell commands. 6,406 commands have a proven start
+  directory, and 1,092 of the other 1,241 are the first command of their run. Without
+  `--shell-cwd`, 3 commands have `cwd-unknown` and 2 `cwd-may-have-changed`, because the
+  agents mostly use absolute paths. The analysis cannot fully read 5,360 commands (70.1%).
 - `--shell-cwd` works with every adapter. A directory that the logs prove wins, and a
   declared one that differs from it stops the ingest; the run attribute `cwd_evidence`
   records `declared` when the declaration is used.
