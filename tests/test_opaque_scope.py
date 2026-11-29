@@ -63,6 +63,7 @@ SHELL_CASES: list[Row] = [
     ("unknown-program", 'frobnicate "$f"', ["unknown-command:frobnicate", "unresolved:$f"], []),
     ("program-file", "./build.sh", ["exec:/work/build.sh"], []),
     ("program-file-that-is-not-known", 'source "$f"', ["unresolved:$f"], []),
+    ("setting-the-clock", "date -s 2020-01-01", ["unmodelled-option:date:-s"], []),
     ("xargs-with-an-unknown-list", "cat list | xargs cat", ["xargs:cat"], []),
 ]
 

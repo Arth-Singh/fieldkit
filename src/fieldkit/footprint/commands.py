@@ -819,6 +819,8 @@ _SIMPLE_MODELS: dict[str, _Simple] = {
         ),
         effect=None,
         reads={"-f": "file", "--file": "file", "-r": "reference", "--reference": "reference"},
+        # `-s` sets the clock of the system.
+        opaque_options=("-s", "--set"),
     ),
 }
 for _checksum in (
