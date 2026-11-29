@@ -65,6 +65,18 @@ The run attribute `cwd_evidence` names the source. Without a directory the run h
 Files. All agents of a run work on one host, so an absolute path is the same file for
 every agent. The whole file system is shared: `/tmp` carries a flow between two agents as
 well as the run directory does.
+
+Checks. Each column that the adapter reads must be in its table, with a type of the kind
+that the adapter declares (see `fieldkit.adapters.files.parquet_rows`): text for the names
+of agents, seats, backends, models, kinds, statuses and files, for the arguments of a
+request and for the log lines; integers for turns, `seq` and board numbers; numbers for
+times and lengths; a boolean for `ok`. A column of a board post or a request that the
+adapter only copies, such as the text of a post, may hold text, numbers or booleans. A
+table that pyarrow cannot read, a row without a value that the adapter needs, a time that
+is no date, two turn rows of one turn, two board posts with one number, log lines of a turn
+that `turns.parquet` lacks and a bad line of the read log stop the adapter with the file
+and the row (counted from 0) or the line. A log line that is not a JSON object is counted
+in `malformed_log_records`, as the parser counts a record that it cannot read.
 """
 
 from __future__ import annotations
@@ -75,12 +87,11 @@ import re
 from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-import pyarrow.parquet as pq
-
+from fieldkit.adapters.files import ColumnKind, parquet_rows, read_text, unix_time
 from fieldkit.adapters.stream_events import (
     CLAUDE_CODE,
     CODEX,
@@ -113,23 +124,44 @@ from fieldkit.streams.codex_exec import agent_messages
 
 TABLES = ("transcripts", "turns", "board", "requests")
 READ_LOG = "reads.jsonl"
-TRANSCRIPT_KEY_COLUMNS = ("agent", "turn")
-TRANSCRIPT_COLUMNS = ("agent", "turn", "seq", "raw")
-TURN_COLUMNS = ("agent", "turn", "ts", "seconds", "seat", "backend", "model", "status")
-BOARD_COLUMNS = (
-    "n",
-    "ts",
-    "posted",
-    "item",
-    "author",
-    "id",
-    "on",
-    "to",
-    "title",
-    "text",
-    "file",
-)
-REQUEST_COLUMNS = ("ts", "agent", "kind", "ok", "text", "args")
+# The columns that the adapter reads from each table, with the kind of their type.
+TRANSCRIPT_KEY_COLUMNS: dict[str, ColumnKind] = {"agent": "string", "turn": "integer"}
+TRANSCRIPT_COLUMNS: dict[str, ColumnKind] = {
+    **TRANSCRIPT_KEY_COLUMNS,
+    "seq": "integer",
+    "raw": "string",
+}
+TURN_COLUMNS: dict[str, ColumnKind] = {
+    "agent": "string",
+    "turn": "integer",
+    "ts": "number",
+    "seconds": "number",
+    "seat": "string",
+    "backend": "string",
+    "model": "string",
+    "status": "string",
+}
+BOARD_COLUMNS: dict[str, ColumnKind] = {
+    "n": "integer",
+    "ts": "number",
+    "posted": "number",
+    "item": "scalar",
+    "author": "string",
+    "id": "scalar",
+    "on": "scalar",
+    "to": "scalar",
+    "title": "scalar",
+    "text": "scalar",
+    "file": "string",
+}
+REQUEST_COLUMNS: dict[str, ColumnKind] = {
+    "ts": "number",
+    "agent": "string",
+    "kind": "string",
+    "ok": "boolean",
+    "text": "scalar",
+    "args": "string",
+}
 POST_ARGUMENTS = ("item", "id", "on", "to", "title", "text")
 BATCH_ROWS = 1024
 
@@ -249,40 +281,40 @@ def _table_paths(location: Path) -> dict[str, Path]:
     return paths
 
 
-def _rows(path: Path, columns: tuple[str, ...]) -> Iterator[dict[str, Any]]:
-    """Yield the rows of a Parquet file as dicts. One batch is in memory at a time."""
-    with pq.ParquetFile(path) as file:
-        missing = [column for column in columns if column not in file.schema_arrow.names]
-        if missing:
-            raise ValueError(f"{path} lacks the columns: {', '.join(missing)}")
-        for batch in file.iter_batches(batch_size=BATCH_ROWS, columns=list(columns)):
-            yield from batch.to_pylist()
+def _rows(path: Path, columns: Mapping[str, ColumnKind]) -> Iterator[tuple[int, dict[str, Any]]]:
+    """Yield the number, from 0, and the dict of each row of a Parquet file. One batch is in
+    memory at a time."""
+    yield from enumerate(parquet_rows(path, columns, BATCH_ROWS))
 
 
-def _required(row: dict[str, Any], column: str, path: Path) -> Any:
+def _required(row: dict[str, Any], column: str, path: Path, index: int) -> Any:
     value = row[column]
     if value is None or value == "":
-        raise ValueError(f"{path} has a row without a value for {column!r}")
+        raise ValueError(f"{path} has a row without a value for {column!r}: row {index}")
     return value
 
 
-def _time(seconds: float) -> datetime:
-    return datetime.fromtimestamp(seconds, tz=UTC)
+def _time(seconds: float, path: Path, index: int, column: str) -> datetime:
+    return unix_time(seconds, f"{path} row {index}, column {column!r}")
 
 
 def _read_turns(path: Path) -> dict[tuple[str, int], _Turn]:
     turns: dict[tuple[str, int], _Turn] = {}
-    for row in _rows(path, TURN_COLUMNS):
-        agent: str = _required(row, "agent", path)
-        number: int = _required(row, "turn", path)
+    for index, row in _rows(path, TURN_COLUMNS):
+        agent: str = _required(row, "agent", path, index)
+        number: int = _required(row, "turn", path, index)
         if (agent, number) in turns:
-            raise ValueError(f"{path} lists turn {number} of agent {agent!r} more than once")
+            raise ValueError(
+                f"{path} lists turn {number} of agent {agent!r} more than once: row {index}"
+            )
         end, seconds = row["ts"], row["seconds"]
         timed = end is not None and seconds is not None
+        if timed:
+            _time(end, path, index, "ts")
         turns[(agent, number)] = _Turn(
             agent=agent,
             number=number,
-            start=_time(end - seconds) if timed else None,
+            start=_time(end - seconds, path, index, "ts - seconds") if timed else None,
             seconds=seconds if timed else None,
             seat=row["seat"],
             backend=row["backend"],
@@ -321,11 +353,13 @@ def _turn_logs(path: Path) -> Iterator[tuple[tuple[str, int], list[str | None]]]
     out with its last line. Memory holds the lines of the turns that are not complete yet.
     That is one turn when the file is grouped by turn.
     """
-    remaining = Counter((row["agent"], row["turn"]) for row in _rows(path, TRANSCRIPT_KEY_COLUMNS))
+    remaining = Counter(
+        (row["agent"], row["turn"]) for _, row in _rows(path, TRANSCRIPT_KEY_COLUMNS)
+    )
     open_turns: dict[tuple[str, int], list[tuple[int, str | None]]] = {}
-    for row in _rows(path, TRANSCRIPT_COLUMNS):
-        key = (_required(row, "agent", path), _required(row, "turn", path))
-        open_turns.setdefault(key, []).append((_required(row, "seq", path), row["raw"]))
+    for index, row in _rows(path, TRANSCRIPT_COLUMNS):
+        key = (_required(row, "agent", path, index), _required(row, "turn", path, index))
+        open_turns.setdefault(key, []).append((_required(row, "seq", path, index), row["raw"]))
         remaining[key] -= 1
         if remaining[key] == 0:
             lines = sorted(open_turns.pop(key), key=lambda line: line[0])
@@ -342,7 +376,7 @@ def _decode(lines: list[str | None]) -> tuple[list[Mapping[str, Any]], int]:
     for line in lines:
         try:
             record = json.loads(line) if isinstance(line, str) else None
-        except ValueError:
+        except (ValueError, RecursionError):
             record = None
         if isinstance(record, dict):
             records.append(record)
@@ -459,14 +493,19 @@ def _board_mark(effect: Effect, extractor: str, detail: dict[str, Any]) -> Mark:
 
 
 def _posts(path: Path) -> Iterator[PendingEvent]:
-    for row in _rows(path, BOARD_COLUMNS):
-        number: int = _required(row, "n", path)
-        posted = row["posted"] if row["posted"] is not None else row["ts"]
+    numbers: set[int] = set()
+    for index, row in _rows(path, BOARD_COLUMNS):
+        number: int = _required(row, "n", path, index)
+        if number in numbers:
+            raise ValueError(f"{path} has two posts with the number {number}: row {index}")
+        numbers.add(number)
+        column = "posted" if row["posted"] is not None else "ts"
+        posted = row[column]
         ingested = row["ts"]
         yield PendingEvent(
-            ts=None if posted is None else _time(posted),
+            ts=None if posted is None else _time(posted, path, index, column),
             event_id=f"board/{number}",
-            actor_id=_required(row, "author", path),
+            actor_id=_required(row, "author", path, index),
             kind=EventKind.MESSAGE,
             operation=BOARD_POST,
             arguments={key: row[key] for key in POST_ARGUMENTS},
@@ -477,7 +516,9 @@ def _posts(path: Path) -> Iterator[PendingEvent]:
                     EXTRACTOR_BOARD,
                     {
                         "item": row["item"],
-                        "ingested_at": None if ingested is None else _time(ingested).isoformat(),
+                        "ingested_at": None
+                        if ingested is None
+                        else _time(ingested, path, index, "ts").isoformat(),
                     },
                 ),
             ),
@@ -486,7 +527,7 @@ def _posts(path: Path) -> Iterator[PendingEvent]:
 
 def _item_names(path: Path, run_id: str, cwd: str | None) -> Iterator[Annotation]:
     """Bind the id of each board item to the file that the hub tool prints with the item."""
-    for row in _rows(path, BOARD_COLUMNS):
+    for index, row in _rows(path, BOARD_COLUMNS):
         name = row["id"]
         if not name:
             continue
@@ -500,7 +541,7 @@ def _item_names(path: Path, run_id: str, cwd: str | None) -> Iterator[Annotation
         yield Annotation(
             run_id=run_id,
             subject_kind=SubjectKind.EVENT,
-            subject_id=f"board/{_required(row, 'n', path)}",
+            subject_id=f"board/{_required(row, 'n', path, index)}",
             label=FILE_NAME_LABEL,
             value={"name": name, "path": target},
             source=EXTRACTOR_BOARD,
@@ -510,7 +551,7 @@ def _item_names(path: Path, run_id: str, cwd: str | None) -> Iterator[Annotation
 def _hub_reads(path: Path, run_id: str, actors: set[str]) -> Iterator[Annotation]:
     """Give each agent of the read log one annotation with its records, in log order."""
     records: dict[str, list[dict[str, Any]]] = {}
-    for number, line in enumerate(path.read_text().splitlines(), 1):
+    for number, line in enumerate(read_text(path).splitlines(), 1):
         try:
             row = json.loads(line)
             agent: str = row["agent"]
@@ -519,9 +560,9 @@ def _hub_reads(path: Path, run_id: str, actors: set[str]) -> Iterator[Annotation
                 "command": str(row["cmd"]),
                 "items": [str(item) for item in row["ids"]],
             }
-        except (json.JSONDecodeError, KeyError, TypeError, ValueError) as error:
+        except (KeyError, TypeError, ValueError, OverflowError, RecursionError) as error:
             raise ValueError(f"{path}:{number}: not a record of the read log: {error!r}") from error
-        if agent not in actors:
+        if not isinstance(agent, str) or agent not in actors:
             raise ValueError(f"{path}:{number}: the reader {agent!r} is not an actor of the run")
         records.setdefault(agent, []).append(record)
     for agent, rows in records.items():
@@ -536,13 +577,13 @@ def _hub_reads(path: Path, run_id: str, actors: set[str]) -> Iterator[Annotation
 
 
 def _requests(path: Path) -> Iterator[PendingEvent]:
-    for index, row in enumerate(_rows(path, REQUEST_COLUMNS)):
-        kind: str = _required(row, "kind", path)
+    for index, row in _rows(path, REQUEST_COLUMNS):
+        kind: str = _required(row, "kind", path, index)
         ok: bool | None = row["ok"]
         yield PendingEvent(
-            ts=None if row["ts"] is None else _time(row["ts"]),
+            ts=None if row["ts"] is None else _time(row["ts"], path, index, "ts"),
             event_id=f"request/{index}",
-            actor_id=_required(row, "agent", path),
+            actor_id=_required(row, "agent", path, index),
             kind=EventKind.TOOL_CALL,
             operation=f"{HUB}.{kind}",
             arguments={"args": _request_arguments(row["args"]), "ok": ok, "text": row["text"]},
@@ -567,7 +608,7 @@ def _request_arguments(text: str | None) -> Any:
         return None
     try:
         return json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         return text
 
 
