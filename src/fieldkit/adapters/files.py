@@ -22,6 +22,8 @@ Rules:
   kind that the adapter declares (see `ColumnKind`). A column that holds only nulls has the
   type null and passes. The error for a file that pyarrow cannot read, or whose text column
   holds bytes that are not UTF-8, names the file.
+- `unix_time` and `seconds_after` turn seconds into a time. Seconds that give no date, out of
+  the range of `datetime` or not finite, are an error at the place that the caller names.
 
 Shapes. `check` validates a JSON value against a declared shape: a `Shape` model of the
 fields that an adapter reads, or a type made of such models. A shape ignores the fields that
