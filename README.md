@@ -169,8 +169,8 @@ fieldkit coverage --store data/mine
     `view` reads, `create` and `undo_edit` write, `str_replace` and `insert` read and write.
     Only a refusal of the editor (`ERROR:`, or `is_error`) removes them. A call with an
     error of the OpenHands runtime (a 503, a 504 or a timeout of its request to the
-    sandbox), or with no result, keeps them with `{"outcome": "unknown"}` in their
-    `detail`: the sandbox may have run the action.
+    sandbox), or with no result, keeps them with the reason under `unconfirmed` in their
+    `detail` (`{"unconfirmed": "runtime-error"}`): the sandbox may have run the action.
   - `execute_ipython_cell` has no command: the kernel keeps names, imports and its
     directory from earlier cells, so no analysis of one cell alone is sound. Calls of other
     tools are counted by name in the annotation `chat.ignored`.

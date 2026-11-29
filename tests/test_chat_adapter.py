@@ -781,7 +781,7 @@ def test_only_a_refusal_of_the_editor_removes_its_footprints(
     assert bool(bundle.footprints) is kept
     assert bundle.run.attributes["editor"] == {"create": {outcome: 1}}
     unknown = outcome in {"write-failed", "runtime-error", "openhands-error", "no-result"}
-    detail = {"outcome": "unknown"} if unknown else {}
+    detail = {"unconfirmed": outcome} if unknown else {}
     assert all(f.detail == detail and f.outcome == "applied" for f in bundle.footprints)
 
 
@@ -821,7 +821,7 @@ def test_an_error_of_the_runtime_keeps_the_footprints_of_an_editor_call(
     assert footprints(bundle) == [
         ("call/2/0", "file://agent/workspace/repo/a.py", effect) for effect in effects
     ]
-    assert all(f.detail == {"outcome": "unknown"} for f in bundle.footprints)
+    assert all(f.detail == {"unconfirmed": outcome} for f in bundle.footprints)
     assert bundle.run.attributes["editor"] == {command: {outcome: 1}}
 
 

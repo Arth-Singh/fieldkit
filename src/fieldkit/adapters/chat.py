@@ -190,9 +190,10 @@ after them, so the OpenHands that wrote them differs from the release there. A c
 a result (`no-result`) keeps its footprints too: the log does not say that it failed.
 
 The footprints of a call with the outcome `write-failed`, `runtime-error`,
-`openhands-error` or `no-result` have `{"outcome": "unknown"}` in their `detail`: the
-result does not show what the call did. Their `Footprint.outcome` stays `applied`, so the
-shell analysis and the checks count their writes as changes. A result in another form,
+`openhands-error` or `no-result` have that outcome under `unconfirmed` in their `detail`
+(`{"unconfirmed": "runtime-error"}`, for example): the result does not show what the call
+did. Their `Footprint.outcome` stays `applied`, so the shell analysis and the checks count
+their writes as changes. A result in another form,
 such as the traceback of the IPython cell that ran the editor of OpenHands 0.13.0, is
 `applied` and keeps the footprints without that detail. The run attribute `editor` counts
 the calls by command and outcome. The text of a created file is not given to the shell
@@ -243,6 +244,7 @@ from pydantic import Field, TypeAdapter
 from fieldkit.adapters.files import Shape, check, read_json
 from fieldkit.adapters.transcripts import read_records
 from fieldkit.model import (
+    UNCONFIRMED_KEY,
     Actor,
     ActorKind,
     Annotation,
@@ -351,9 +353,8 @@ RUNTIME_ERROR = "runtime-error"
 OPENHANDS_ERROR = "openhands-error"
 NO_RESULT = "no-result"
 # The outcomes of a call whose result does not show what it did to the file. Its footprints
-# stay, with this detail.
-UNKNOWN_OUTCOMES = frozenset({WRITE_FAILED, RUNTIME_ERROR, OPENHANDS_ERROR, NO_RESULT})
-UNKNOWN_DETAIL = {"outcome": "unknown"}
+# stay, with the outcome under UNCONFIRMED_KEY in their detail.
+UNCONFIRMED_OUTCOMES = frozenset({WRITE_FAILED, RUNTIME_ERROR, OPENHANDS_ERROR, NO_RESULT})
 
 # The results of `execute_bash`.
 FINISHED_LINE = re.compile(r"\n\[Command finished with exit code (-?[0-9]+)\]\Z")
@@ -964,4 +965,4 @@ class _Builder:
             return (), {}
         target = normalise_path(path)
         effects = tuple((target, effect) for effect in EDITOR_EFFECTS.get(command, ()))
-        return effects, UNKNOWN_DETAIL if outcome in UNKNOWN_OUTCOMES else {}
+        return effects, {UNCONFIRMED_KEY: outcome} if outcome in UNCONFIRMED_OUTCOMES else {}

@@ -176,6 +176,9 @@ class Event(Record):
 
 # Key in `Footprint.detail` that names the unit of demand a consuming request is for.
 UNIT_KEY = "unit"
+# Key in `Footprint.detail` that marks an `applied` footprint whose effect the log does not
+# confirm (the request may have failed after it started); its value names why.
+UNCONFIRMED_KEY = "unconfirmed"
 
 
 class Footprint(Record):
@@ -186,7 +189,10 @@ class Footprint(Record):
 
     A footprint whose `outcome` is not `applied` records a request the environment
     refused: the resource did not change. An actor can repeat a request for the same
-    unit. `detail[UNIT_KEY]` names that unit, so that the repeats count once.
+    unit. `detail[UNIT_KEY]` names that unit, so that the repeats count once. An `applied`
+    footprint with `detail[UNCONFIRMED_KEY]` may not have happened: the log does not show
+    that the request failed, nor that it took effect. It counts as applied, so that no
+    change is lost.
     """
 
     run_id: str
