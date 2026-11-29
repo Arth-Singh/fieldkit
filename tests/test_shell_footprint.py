@@ -98,6 +98,38 @@ STRUCTURE_CASES: list[Row] = [
     ),
     ("group-runs-in-the-same-shell", "{ cd /tmp; touch a; }; touch b", "W /tmp/a, W /tmp/b", []),
     ("pipeline-part-runs-in-a-subshell", "cd /x | cat; cat rel.txt", "R /work/rel.txt", []),
+    # The grammar reads `a && b 2>&1 | c` as `(a && b) 2>&1 | c`; the shell as `a && (b 2>&1 | c)`.
+    (
+        "list-before-a-redirected-pipe-runs-in-the-shell",
+        "cd /x && cat a 2>&1 | head; touch b",
+        "R /x/a, W /x/b",
+        [],
+    ),
+    (
+        "lists-before-a-redirected-pipe",
+        "cd /x && cd /y && cat a 2>/dev/null | head; touch b",
+        "R /y/a, W /y/b",
+        [],
+    ),
+    ("redirected-pipe-after-or", "cd /x || cat a 2>&1 | head; touch b", "R /x/a, W /x/b", []),
+    (
+        "redirected-pipe-after-or-may-not-run",
+        "true || cd /x 2>&1 | cat; touch b",
+        "W /work/b",
+        [],
+    ),
+    (
+        "statement-after-or-before-a-redirected-pipe-may-not-run",
+        "true || cd /x && cat a 2>&1 | head",
+        "",
+        ["unresolved:a"],
+    ),
+    (
+        "redirection-to-a-file-before-a-pipe",
+        "cd /x && cat a > o | head; touch b",
+        "W /x/o, R /x/a, W /x/b",
+        [],
+    ),
     ("command-substitution-is-analysed", "echo $(cat inner.txt)", "R /work/inner.txt", []),
     (
         "command-substitution-as-path-is-unresolved",

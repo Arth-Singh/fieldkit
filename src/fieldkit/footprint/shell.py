@@ -2253,11 +2253,49 @@ class _Analyser:
         last_extra: Sequence[Argument] = (),
     ) -> None:
         elements = [child for child in node.children if child.is_named and child.type != "comment"]
+        first = elements[0] if elements else None
+        body = None if first is None else first.child_by_field_name("body")
+        if (
+            first is not None
+            and first.type == "redirected_statement"
+            and body is not None
+            and body.type == "list"
+            and len(elements) > 1
+        ):
+            redirects = first.children_by_field_name("redirect")
+            self._list_into_pipe(body, redirects, elements[1:], stdin, last_stdin, last_extra)
+            return
         if len(elements) < 2:
             self._pipeline_elements(elements, stdin, None, last_stdin, last_extra)
             return
         with self._part(_PartKind.PIPELINE) as part:
             self._pipeline_elements(elements, stdin, part, last_stdin, last_extra)
+
+    def _list_into_pipe(
+        self,
+        body: Node,
+        redirects: Sequence[Node],
+        rest: Sequence[Node],
+        stdin: Stdin,
+        last_stdin: Stdin | None,
+        last_extra: Sequence[Argument],
+    ) -> None:
+        """Analyse `a && b 2>&1 | c`, which the grammar reads as `(a && b) 2>&1 | c`.
+
+        The shell reads it as `a && (b 2>&1 | c)`: the list runs in the current shell, and
+        its last statement, with the redirections, is the first element of the pipeline. A
+        pipeline changes no state of the shell, so after `||` it needs no branch of its own.
+        """
+        # The grammar gives a list two statements: the first one can be a list itself.
+        *before, last = [
+            child for child in body.children if child.is_named and child.type != "comment"
+        ]
+        for statement in before:
+            self._statement(statement, stdin)
+        with self._part(_PartKind.PIPELINE) as part:
+            self._pipeline_elements(
+                [last, *rest], stdin, part, last_stdin, last_extra, first_redirects=redirects
+            )
 
     def _pipeline_elements(
         self,
@@ -2266,7 +2304,13 @@ class _Analyser:
         part: _Part | None,
         last_stdin: Stdin | None,
         last_extra: Sequence[Argument],
+        first_redirects: Sequence[Node] = (),
     ) -> None:
+        """Analyse the elements of a pipeline, each in a subshell.
+
+        `first_redirects` are redirections of the first element that the grammar put outside
+        it (see `_list_into_pipe`).
+        """
         # The list of paths that the element in front of the pipe prints, when it is one.
         printed: PathList | None = None
         for index, element in enumerate(elements):
@@ -2281,7 +2325,9 @@ class _Analyser:
             saved = self._state
             self._state = saved.fork()
             try:
-                if is_last and last_extra and element.type == "command":
+                if index == 0 and first_redirects:
+                    self._redirect(element, first_redirects, element_stdin)
+                elif is_last and last_extra and element.type == "command":
                     self._command(element, element_stdin, last_extra)
                 else:
                     if is_last and last_extra:
