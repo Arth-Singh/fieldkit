@@ -92,7 +92,7 @@ fieldkit ingest claude-code-session ~/.claude/projects/<project> --run-id p1 --s
 fieldkit ingest codex-session ~/.codex/sessions/2026/11 --run-id c1 --store data/mine
 fieldkit ingest claude-code runs/r1 --run-id r1 --store data/mine   # claude -p --output-format stream-json
 fieldkit ingest codex runs/r2 --run-id r2 --store data/mine         # codex exec --json
-fieldkit ingest inspect logs/task.eval --run-id r3 --store data/mine  # an Inspect log, .eval or .json
+fieldkit ingest inspect logs/task.eval --run-id r3 --store data/mine --shell-cwd /root  # an Inspect log
 fieldkit coverage --store data/mine
 ```
 
@@ -126,7 +126,12 @@ fieldkit coverage --store data/mine
   logs) without importing `inspect_ai`. Each sample in each epoch is one actor and each
   tool call one event; `bash` and `python` calls get the shell analysis, and the file
   tools give observed footprints. Scores and sandbox events become annotations, the ground
-  truth of a check, never input to an analysis.
+  truth of a check, never input to an analysis. The log does not hold the working
+  directory of the sandbox: declare it with `--shell-cwd` (the `WORKDIR` of the image), or
+  each relative path of a shell command stays unknown.
+- `--shell-cwd` works with every adapter. A directory that the logs prove wins, and a
+  declared one that differs from it stops the ingest; the run attribute `cwd_evidence`
+  records `declared` when the declaration is used.
 - The adapters were checked on real Claude Code and Codex records (10,361 calls, the same
   calls and file effects as the adapter of the research setup that logged them) and on
   logs that Inspect 0.3.292 and 0.3.60 wrote. The session adapters read 944 Claude Code

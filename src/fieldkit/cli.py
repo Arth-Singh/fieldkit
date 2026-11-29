@@ -39,13 +39,14 @@ from fieldkit.crossrun.trace import (
     trace_forward,
 )
 from fieldkit.enrich import NO_PROFILES, infer_shell_footprints
-from fieldkit.model import Origin
+from fieldkit.model import Origin, RunBundle
 from fieldkit.profiles import load_profiles
 from fieldkit.rules import evaluate, load_rules
 from fieldkit.sources import swarmform_bucket, swarmharm_bucket
 from fieldkit.sources.hf_bucket import HfBucket
 from fieldkit.sources.hf_dataset import HfDataset, default_token, fetch_company_run
 from fieldkit.store import Store
+from fieldkit.streams import normalise_path
 
 app = typer.Typer(no_args_is_help=True, add_completion=False, help=__doc__)
 
@@ -73,16 +74,57 @@ def ingest(
         str | None, typer.Option("--source-uri", help="Where the run came from.")
     ] = None,
     profiles: ProfilesOption = None,
-) -> None:
-    """Read one run with an adapter and write it to the store."""
-    bundle = infer_shell_footprints(
-        adapters.get(adapter).load(
-            location, run_id=run_id, source_uri=source_uri or location.resolve().as_uri()
+    shell_cwd: Annotated[
+        str | None,
+        typer.Option(
+            "--shell-cwd",
+            help="The directory in which the shell commands of the run start, when the logs"
+            " do not prove one, such as the working directory of a sandbox image.",
         ),
-        load_profiles(profiles) if profiles else NO_PROFILES,
+    ] = None,
+) -> None:
+    """Read one run with an adapter and write it to the store.
+
+    `--shell-cwd` declares the start directory of the shell commands. Without one, and when
+    the logs prove none, the analysis takes each relative path as unknown. The declared
+    directory is kept as the run attribute `cwd_evidence` "declared"; a directory that the
+    logs prove wins, and a declared one that differs from it is an error. It applies to the
+    shell analysis: a path that a file tool of the log names relative to it stays unplaced.
+    """
+    loaded = adapters.get(adapter).load(
+        location, run_id=run_id, source_uri=source_uri or location.resolve().as_uri()
     )
+    if shell_cwd is not None:
+        loaded = _with_declared_cwd(loaded, shell_cwd)
+    bundle = infer_shell_footprints(loaded, load_profiles(profiles) if profiles else NO_PROFILES)
     Store(store).write_run(bundle)
     typer.echo(f"{run_id}: {len(bundle.events)} events, {len(bundle.footprints)} footprints")
+
+
+CWD_DECLARED = "declared"
+
+
+def _with_declared_cwd(bundle: RunBundle, shell_cwd: str) -> RunBundle:
+    """Give the run the start directory that the command line declares."""
+    if not shell_cwd.startswith("/"):
+        raise typer.BadParameter(f"{shell_cwd!r} is not an absolute path", param_hint="--shell-cwd")
+    declared = normalise_path(shell_cwd)
+    proven = bundle.run.shell_cwd
+    if proven is not None:
+        if proven != declared:
+            raise typer.BadParameter(
+                f"the logs of {bundle.run.run_id} prove the start directory {proven},"
+                f" not {declared}",
+                param_hint="--shell-cwd",
+            )
+        return bundle
+    run = bundle.run.model_copy(
+        update={
+            "shell_cwd": declared,
+            "attributes": {**bundle.run.attributes, "cwd_evidence": CWD_DECLARED},
+        }
+    )
+    return bundle.model_copy(update={"run": run})
 
 
 @app.command()
