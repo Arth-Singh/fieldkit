@@ -85,6 +85,26 @@ class Store:
             rows = connection.execute("SELECT run_id FROM runs ORDER BY run_id").fetchall()
         return [row[0] for row in rows]
 
+    def read_run(self, run_id: str) -> RunBundle:
+        """Read one stored run back into the bundle that `write_run` wrote.
+
+        The records keep their stored order. A table that has no file for the run gives no
+        records; the `runs` file must exist, since `write_run` writes it last.
+        """
+        key = _run_key(run_id)
+        fields: dict[str, list[dict[str, Any]]] = {}
+        for spec in TABLES:
+            path = self.root / spec.name / f"{key}.parquet"
+            rows = pq.read_table(path).to_pylist() if path.is_file() else []
+            for row in rows:
+                for column in spec.json_columns:
+                    row[column] = json.loads(row[column])
+            fields[spec.bundle_field] = rows
+        runs = fields.pop("run")
+        if [row["run_id"] for row in runs] != [run_id]:
+            raise ValueError(f"the store {self.root} holds no run {run_id!r}")
+        return RunBundle.model_validate({"run": runs[0], **fields})
+
 
 def _run_key(run_id: str) -> str:
     return hashlib.sha256(run_id.encode()).hexdigest()[:24]

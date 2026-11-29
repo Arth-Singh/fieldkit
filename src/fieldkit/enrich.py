@@ -65,6 +65,8 @@ from fieldkit.resources import (
 EXTRACTOR = "shell.static"
 PROFILE_EXTRACTOR = "profile"
 OPAQUE_LABEL = "shell.opaque"
+# The run annotation that names the profiles and launchers an analysis was given.
+PROFILES_LABEL = "shell.profiles"
 CHANGE_EFFECTS = (Effect.WRITE.value, Effect.DELETE.value)
 # The reason for a relative path of a command that starts where an earlier command of the same
 # shell may have moved it (see `Actor.shell_cwd_carries_over`).
@@ -88,6 +90,56 @@ def changed_dependency_reason(path: str) -> str:
 NO_PROFILES = ProfileSet()
 
 
+def profile_names(profiles: ProfileSet) -> frozenset[str]:
+    """The names of the programs and launchers that a profile set declares."""
+    return frozenset(
+        [program.name for program in profiles.programs]
+        + [launcher.name for launcher in profiles.launchers]
+    )
+
+
+def analysed_profile_names(bundle: RunBundle) -> frozenset[str]:
+    """The names of the profiles and launchers that the analysis of the bundle was given.
+
+    A bundle analysed before the analysis named them in a `PROFILES_LABEL` annotation gives
+    the profiles that declared one of its footprints; a launcher it was given is then not
+    found.
+    """
+    named = [
+        annotation.value
+        for annotation in bundle.annotations
+        if annotation.label == PROFILES_LABEL and annotation.source == EXTRACTOR
+    ]
+    if named:
+        return frozenset(name for names in named for name in names)
+    return frozenset(
+        footprint.detail["profile"]
+        for footprint in bundle.footprints
+        if footprint.extractor == PROFILE_EXTRACTOR
+    )
+
+
+def without_shell_analysis(bundle: RunBundle) -> RunBundle:
+    """Return the bundle without the records that `infer_shell_footprints` added.
+
+    These are the footprints of the extractors `EXTRACTOR` and `PROFILE_EXTRACTOR` and the
+    annotations of the source `EXTRACTOR`. What is left is the bundle that the adapter gave,
+    so the analysis can run on it again, with a newer analyser or other profiles.
+    """
+    return bundle.model_copy(
+        update={
+            "footprints": tuple(
+                footprint
+                for footprint in bundle.footprints
+                if footprint.extractor not in (EXTRACTOR, PROFILE_EXTRACTOR)
+            ),
+            "annotations": tuple(
+                annotation for annotation in bundle.annotations if annotation.source != EXTRACTOR
+            ),
+        }
+    )
+
+
 def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES) -> RunBundle:
     """Return the bundle with the footprints of its shell commands added.
 
@@ -100,7 +152,9 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
     program goes away when the profile explains every call of the program in the event. A
     call that it does not explain puts its own reason in that place. An event whose command
     still has effects nobody can state gets a `shell.opaque` annotation that lists the
-    reasons.
+    reasons. When the analysis is given profiles, the run gets a `shell.profiles` annotation
+    with the names of its programs and launchers, so a later analysis of the stored run can
+    tell when one is missing (`fieldkit reanalyse`).
 
     A file counts as changed when a footprint of the bundle, or an inferred footprint on
     a plain path, wrote or deleted it at or before the event. An inferred change through
@@ -364,6 +418,18 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
         )
         for seq, reasons in sorted(opaque.items())
     ]
+    given_profiles = profile_names(profiles)
+    if given_profiles:
+        annotations.append(
+            Annotation(
+                run_id=run.run_id,
+                subject_kind=SubjectKind.RUN,
+                subject_id=run.run_id,
+                label=PROFILES_LABEL,
+                value=sorted(given_profiles),
+                source=EXTRACTOR,
+            )
+        )
 
     return RunBundle.model_validate(
         {

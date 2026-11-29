@@ -38,7 +38,13 @@ from fieldkit.crossrun.trace import (
     trace_backward,
     trace_forward,
 )
-from fieldkit.enrich import NO_PROFILES, infer_shell_footprints
+from fieldkit.enrich import (
+    NO_PROFILES,
+    analysed_profile_names,
+    infer_shell_footprints,
+    profile_names,
+    without_shell_analysis,
+)
 from fieldkit.model import Origin, RunBundle
 from fieldkit.profiles import load_profiles
 from fieldkit.rules import evaluate, load_rules
@@ -125,6 +131,49 @@ def _with_declared_cwd(bundle: RunBundle, shell_cwd: str) -> RunBundle:
         }
     )
     return bundle.model_copy(update={"run": run})
+
+
+@app.command()
+def reanalyse(
+    store: StoreOption,
+    profiles: ProfilesOption = None,
+    run: Annotated[str | None, typer.Option("--run", help="Only this run.")] = None,
+    forget_profiles: Annotated[
+        bool,
+        typer.Option(
+            "--forget-profiles",
+            help="Analyse runs again without profiles they were analysed with.",
+        ),
+    ] = False,
+) -> None:
+    """Analyse the shell commands of stored runs again and write the runs back.
+
+    The raw logs are not needed: the store keeps every event, and the records that the
+    analysis added are taken away first. Run it after an upgrade of fieldkit or a change of
+    the profiles. A run that was analysed with a profile or launcher that `--profiles` does
+    not declare would lose what the profile declared, so the command stops before it writes
+    anything, unless `--forget-profiles` is given.
+    """
+    target = Store(store)
+    run_ids = [run] if run is not None else target.run_ids()
+    if not run_ids:
+        raise typer.BadParameter(f"the store {store} holds no runs", param_hint="--store")
+    declared = load_profiles(profiles) if profiles else NO_PROFILES
+    for run_id in run_ids:
+        missing = analysed_profile_names(target.read_run(run_id)) - profile_names(declared)
+        if missing and not forget_profiles:
+            raise typer.BadParameter(
+                f"{run_id} was analysed with {', '.join(sorted(missing))}, which --profiles"
+                " does not declare; give a profile file that declares them, or pass"
+                " --forget-profiles",
+                param_hint="--profiles",
+            )
+    for run_id in run_ids:
+        bundle = infer_shell_footprints(without_shell_analysis(target.read_run(run_id)), declared)
+        target.write_run(bundle)
+        typer.echo(
+            f"{bundle.run.run_id}: {len(bundle.events)} events, {len(bundle.footprints)} footprints"
+        )
 
 
 @app.command()
