@@ -348,6 +348,11 @@ class TraceLog:
         digest = hashlib.sha256()
         size = 0
         for chunk in self.chunks:
+            if not chunk.path.is_file():
+                raise ValueError(
+                    f"{self.receipt}: trace log {self.name} has a chunk {chunk.path.name} that"
+                    f" is not in {chunk.path.parent}"
+                )
             data = gzip_data(chunk.path, chunk.size)
             if len(data) != chunk.size or hashlib.sha256(data).hexdigest() != chunk.sha256:
                 raise ValueError(
@@ -378,6 +383,11 @@ class SwarmFormAdapter:
                 raise ValueError(
                     f"{location / BINDINGS_FILE}: {actor!r} is no name of an agent: the log of"
                     f" an agent is the file <agent>{LOG_SUFFIX} of the run"
+                )
+            if not (location / f"{actor}{LOG_SUFFIX}").is_file():
+                raise ValueError(
+                    f"{location / BINDINGS_FILE}: the agent {actor!r} has no log"
+                    f" {actor}{LOG_SUFFIX} in {location}"
                 )
 
         started_at = unix_time(activation.unix, f"{location / ACTIVATION_FILE}: field unix")
