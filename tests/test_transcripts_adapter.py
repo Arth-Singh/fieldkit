@@ -629,7 +629,7 @@ def test_ingest_writes_a_store_with_the_footprints_of_shell_commands(tmp_path: P
         app, ["ingest", "claude-code", str(run), "--run-id", "r1", "--store", str(store)]
     )
     assert result_.exit_code == 0, result_.output
-    assert result_.output == "r1: 1 events, 2 footprints\n"
+    assert result_.output == "r1: 1 event, 2 footprints\n"
     with Store(store).connect() as connection:
         rows = connection.execute(
             "SELECT resource, effect, origin FROM footprints ORDER BY resource"

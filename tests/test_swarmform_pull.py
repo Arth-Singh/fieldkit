@@ -97,7 +97,7 @@ def test_swarmform_pull_writes_the_selected_complete_runs_to_the_store(
     outcome = CliRunner().invoke(app, [*arguments, *options])
     assert outcome.exit_code == 0, outcome.output
     assert outcome.output == "".join(
-        f"[{number}/{len(runs)}] {run}: 1 events, 2 footprints\n"
+        f"[{number}/{len(runs)}] {run}: 1 event, 2 footprints\n"
         for number, run in enumerate(runs, 1)
     )
     if not runs:
@@ -212,10 +212,10 @@ def test_swarmform_pull_with_skip_stored_downloads_only_the_runs_the_store_lacks
     fetched.clear()
     second = CliRunner().invoke(app, [*arguments, "--skip-stored", "--limit", "1"])
     assert second.exit_code == 0, second.output
-    assert second.output == f"[1/1] {OTHER}: 1 events, 2 footprints\n"
+    assert second.output == f"[1/1] {OTHER}: 1 event, 2 footprints\n"
     assert fetched
     assert all(RUN not in path for path in fetched if "index" not in path)
     assert Store(store).run_ids() == sorted([RUN, OTHER])
     again = CliRunner().invoke(app, [*arguments, "--limit", "1"])
     assert again.exit_code == 0, again.output
-    assert again.output == f"[1/1] {RUN}: 1 events, 2 footprints\n"
+    assert again.output == f"[1/1] {RUN}: 1 event, 2 footprints\n"

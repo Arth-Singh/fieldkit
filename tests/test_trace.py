@@ -754,6 +754,27 @@ def test_the_command_prints_the_reached_actors_and_the_chains(tmp_path: Path) ->
     ]
 
 
+def test_the_command_names_one_actor_and_one_version_in_the_singular(tmp_path: Path) -> None:
+    store = Store(tmp_path)
+    store.write_run(make_run("r", [("a", [write(F)])]))
+    forward = CliRunner().invoke(
+        app, ["trace", "--store", str(tmp_path), "--run", "r", "--from", "1"]
+    )
+    backward = CliRunner().invoke(
+        app, ["trace", "--store", str(tmp_path), "--run", "r", "--to", "1"]
+    )
+    assert forward.exit_code == 0, forward.output
+    assert forward.output.splitlines()[1] == (
+        "1 actor may hold the seed, 1 hold it by the order of the log"
+        "\t1 file version carries it, 1 by the order of the log"
+    )
+    assert backward.exit_code == 0, backward.output
+    assert backward.output.splitlines()[1] == (
+        "0 actors may have fed the event, 0 fed its actor by the order of the log"
+        "\t0 file versions lie on a chain into it, 0 by the order of the log"
+    )
+
+
 PRIVATE_X = "/w/x"
 # a and c write f. b reads the version of a and writes g and its private file x; a has a
 # private file with the same path. c reads g.

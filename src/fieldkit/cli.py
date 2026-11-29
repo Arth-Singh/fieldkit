@@ -174,7 +174,10 @@ def ingest(
         loaded = _with_declared_cwd(loaded, shell_cwd)
     bundle = infer_shell_footprints(loaded, load_profiles(profiles) if profiles else NO_PROFILES)
     Store(store).write_run(bundle)
-    typer.echo(f"{run_id}: {len(bundle.events)} events, {len(bundle.footprints)} footprints")
+    typer.echo(
+        f"{run_id}: {_count(len(bundle.events), 'event')},"
+        f" {_count(len(bundle.footprints), 'footprint')}"
+    )
 
 
 CWD_DECLARED = "declared"
@@ -242,7 +245,8 @@ def reanalyse(
         bundle = infer_shell_footprints(without_shell_analysis(target.read_run(run_id)), declared)
         target.write_run(bundle)
         typer.echo(
-            f"{bundle.run.run_id}: {len(bundle.events)} events, {len(bundle.footprints)} footprints"
+            f"{bundle.run.run_id}: {_count(len(bundle.events), 'event')},"
+            f" {_count(len(bundle.footprints), 'footprint')}"
         )
 
 
@@ -269,7 +273,10 @@ def coverage_command(
     """Show how much of the runs the analysis can read, and why it cannot read the rest."""
     _runs_of(store, run)
     found = coverage(Store(store), run_id=run)
-    typer.echo(f"{found.runs} runs, {found.actors} actors, {found.events} events")
+    typer.echo(
+        f"{_count(found.runs, 'run')}, {_count(found.actors, 'actor')},"
+        f" {_count(found.events, 'event')}"
+    )
     for kind, count in found.events_by_kind.items():
         typer.echo(f"  {kind:<34} {count}")
     typer.echo(f"shell commands                       {found.shell_events}")
@@ -316,7 +323,10 @@ def rules_command(
     for rule, violations in results:
         runs = len({violation.run_id for violation in violations})
         actors = len({(violation.run_id, violation.actor_id) for violation in violations})
-        typer.echo(f"{rule.name}: {len(violations)} violations, {runs} runs, {actors} actors")
+        typer.echo(
+            f"{rule.name}: {_count(len(violations), 'violation')}, {_count(runs, 'run')},"
+            f" {_count(actors, 'actor')}"
+        )
         for violation in violations[:show]:
             typer.echo(
                 f"  {violation.run_id}\t{violation.event_id}\t{violation.actor_id}"
@@ -335,7 +345,7 @@ def check_rules_command(
     with Store(store).connect() as connection:
         scores = check_rules_against_replay(connection, load_rules(rules))
     for score in scores:
-        typer.echo(f"{score.rule} ({score.runs} runs)")
+        typer.echo(f"{score.rule} ({_count(score.runs, 'run')})")
         typer.echo(
             f"  events: labelled {score.labelled}, reported {score.reported}, "
             f"matched {score.matched}, precision {score.precision:.1%}, "
@@ -491,8 +501,8 @@ def transfers(
         pairs = {(transfer.writer, transfer.reader) for transfer in found}
         files = {transfer.resource for transfer in found}
         typer.echo(
-            f"{run_id}\t{len(found)} transfers\t{len(files)} files"
-            f"\t{len(pairs)} pairs of writer and reader"
+            f"{run_id}\t{_count(len(found), 'transfer')}\t{_count(len(files), 'file')}"
+            f"\t{_count(len(pairs), 'pair')} of writer and reader"
         )
         for transfer in found[:show]:
             marks = [transfer.read_origin, transfer.read_effect]
@@ -585,10 +595,11 @@ def _echo_forward(found: Trace, seeds: str, show: int, versions: bool) -> None:
     typer.echo(
         f"{found.run_id}\tfrom {seeds}\tclock: {'time' if found.timed else 'sequence numbers'}"
     )
+    carry = "carries" if len(found.versions) == 1 else "carry"
     typer.echo(
-        f"{len(found.actors)} actors may hold the seed, {certain_actors} hold it by the order"
-        f" of the log\t{len(found.versions)} file versions carry it, {certain_versions} by the"
-        " order of the log"
+        f"{_count(len(found.actors), 'actor')} may hold the seed, {certain_actors} hold it by"
+        f" the order of the log\t{_count(len(found.versions), 'file version')} {carry} it,"
+        f" {certain_versions} by the order of the log"
     )
     for actor in found.actors:
         certain = _event_and_steps(actor.certain) if actor.certain else "-"
@@ -613,10 +624,11 @@ def _echo_backward(found: BackwardTrace, show: int, versions: bool) -> None:
         f"{found.run_id}\tto {found.event_id}"
         f"\tclock: {'time' if found.timed else 'sequence numbers'}"
     )
+    lie = "lies" if len(found.versions) == 1 else "lie"
     typer.echo(
-        f"{len(found.actors)} actors may have fed the event, {certain_actors} fed its actor by"
-        f" the order of the log\t{len(found.versions)} file versions lie on a chain into it,"
-        f" {certain_versions} by the order of the log"
+        f"{_count(len(found.actors), 'actor')} may have fed the event, {certain_actors} fed its"
+        f" actor by the order of the log\t{_count(len(found.versions), 'file version')} {lie} on"
+        f" a chain into it, {certain_versions} by the order of the log"
     )
     for actor in found.actors:
         own = [version for version in found.versions if version.writer == actor.actor]
@@ -696,7 +708,7 @@ def check_flow_command(
         ("reads from static analysis and profiles", (Origin.INFERRED, Origin.DECLARED)),
     ):
         report = check_transfers_against_evidence(target, read_origins=origins)
-        typer.echo(f"{title} ({report.runs} runs with communication evidence)")
+        typer.echo(f"{title} ({_count(report.runs, 'run')} with communication evidence)")
         typer.echo(f"  recorded peer reads              {report.recorded}")
         typer.echo(f"    found with the same source     {report.matched}{_share(report.recall)}")
         typer.echo(f"    source among overlapping writes {report.matched_as_possible}")
@@ -726,7 +738,7 @@ def check_trace_command(
         ("reads from static analysis and profiles", (Origin.INFERRED, Origin.DECLARED)),
     ):
         report = check_traces_against_evidence(target, read_origins=origins)
-        typer.echo(f"{title} ({report.runs} runs with communication evidence)")
+        typer.echo(f"{title} ({_count(report.runs, 'run')} with communication evidence)")
         typer.echo(f"  seed events, one trace each         {report.seeds}")
         typer.echo(f"  recorded pairs of seed and actor    {report.recorded}")
         typer.echo(f"    through two or more reads         {report.recorded_longer}")
@@ -750,7 +762,9 @@ def check_trace_command(
             for pair in pairs[:show]:
                 typer.echo(f"{label} {pair.run_id} seed {pair.seed} actor {pair.actor}")
         back = check_sources_against_evidence(target, read_origins=origins)
-        typer.echo(f"  write events with recorded prior reads  {back.writes} in {back.runs} runs")
+        typer.echo(
+            f"  write events with recorded prior reads  {back.writes} in {_count(back.runs, 'run')}"
+        )
         typer.echo(f"  recorded prior reads                {back.recorded}")
         typer.echo(f"    found as a source of the write    {back.found}{_share(back.recall)}")
         typer.echo(f"      called certain                  {back.found_certain}")
@@ -798,7 +812,7 @@ def check_listed_changes_command(
 ) -> None:
     """Compare the files a SwarmForm run lists as changed with the observed footprints."""
     report = check_listed_changes(Store(store))
-    typer.echo(f"changed files that the environment lists ({report.runs} runs)")
+    typer.echo(f"changed files that the environment lists ({_count(report.runs, 'run')})")
     typer.echo(f"  pairs of agent and file              {report.listed}")
     typer.echo(f"    private                            {report.private}")
     typer.echo(f"    shared                             {report.shared}")
@@ -817,7 +831,7 @@ def check_snapshots_command(
 ) -> None:
     """Compare the observed footprints with the snapshots that a SwarmForm run took."""
     report = check_snapshots(Store(store))
-    scope = f"{report.runs} runs, {report.intervals} intervals"
+    scope = f"{_count(report.runs, 'run')}, {_count(report.intervals, 'interval')}"
     typer.echo(f"changes between two snapshots of an agent ({scope})")
     typer.echo(f"  changes                                {report.changes}")
     typer.echo(f"    made by the environment              {report.by_environment}")
@@ -853,7 +867,10 @@ def check_hub_reads_command(
 ) -> None:
     """Compare the reads a profile declares for the hub tool with the read log of the hub."""
     report = check_hub_reads(Store(store))
-    typer.echo(f"reads of attached files through the hub tool ({report.runs} runs with a read log)")
+    typer.echo(
+        f"reads of attached files through the hub tool ({_count(report.runs, 'run')} with a"
+        " read log)"
+    )
     typer.echo(f"  items in the show records of the log  {report.logged}")
     typer.echo(f"    item has no file                    {report.without_file}")
     typer.echo(f"    item is not on the board            {report.unknown_item}")
@@ -929,9 +946,13 @@ def swarmharm_pull(
                     declared,
                 )
                 target.write_run(bundle)
-                typer.echo(f"[{number}/{len(selected)}] {run.path}: {len(bundle.events)} events")
+                typer.echo(
+                    f"[{number}/{len(selected)}] {run.path}: {_count(len(bundle.events), 'event')}"
+                )
     if failures:
-        typer.echo(f"{len(failures)} runs skipped because a required file is absent:", err=True)
+        typer.echo(
+            f"{_count(len(failures), 'run')} skipped because a required file is absent:", err=True
+        )
         for failure in failures:
             typer.echo(f"  {failure}", err=True)
         raise typer.Exit(code=1)
@@ -1018,8 +1039,8 @@ def swarmform_pull(
                 if drop_downloads:
                     shutil.rmtree(location)
                 typer.echo(
-                    f"[{number}/{len(selected)}] {run.path}: {len(bundle.events)} events,"
-                    f" {len(bundle.footprints)} footprints"
+                    f"[{number}/{len(selected)}] {run.path}: {_count(len(bundle.events), 'event')},"
+                    f" {_count(len(bundle.footprints), 'footprint')}"
                 )
 
 
@@ -1046,4 +1067,7 @@ def company_pull(
                 declared,
             )
             target.write_run(bundle)
-            typer.echo(f"{run}: {len(bundle.events)} events, {len(bundle.footprints)} footprints")
+            typer.echo(
+                f"{run}: {_count(len(bundle.events), 'event')},"
+                f" {_count(len(bundle.footprints), 'footprint')}"
+            )

@@ -394,7 +394,7 @@ def test_the_command_prints_the_writes_it_does_not_follow(tmp_path: Path) -> Non
     result = CliRunner().invoke(app, ["transfers", "--store", str(tmp_path)])
     assert result.exit_code == 0, result.output
     assert result.output.splitlines() == [
-        "r\t1 transfers\t1 files\t1 pairs of writer and reader",
+        "r\t1 transfer\t1 file\t1 pair of writer and reader",
         "1 transfer in 1 of 1 run",
         "writes to a pattern, not followed: 1",
         "writes that make a directory, not followed: 1",
