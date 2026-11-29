@@ -412,6 +412,13 @@ def test_one_library_request_on_two_events_is_an_error(tmp_path: Path) -> None:
         load(write_run(tmp_path, extra_events=(first, second)))
 
 
+def test_a_time_that_utc_cannot_hold_is_an_error(tmp_path: Path) -> None:
+    event = shell(5, "job-b", "true", {})
+    event["at"] = "0001-01-01T00:00:00+01:00"
+    with pytest.raises(ValueError, match=r"world\.json: .*must be a time in the years 1 to 9999"):
+        load(write_run(tmp_path, extra_events=(event,)))
+
+
 def test_a_deleted_shared_file_is_a_delete(tmp_path: Path) -> None:
     written = shell(5, "job-a", "cp out.csv /registry/reporting/cache/detail.csv", {}) | {
         "shared_changes": [note("job-a", data=b64("a,b"))]

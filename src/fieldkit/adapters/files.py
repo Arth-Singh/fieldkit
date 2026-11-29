@@ -44,7 +44,8 @@ must be and what it is, and counts the other problems of the value.
 - `Number` is an integer or a finite number, kept as it is: an integer stays an integer.
 - `Integer` is an integer in the range of a signed 64-bit integer, the integers that the
   store keeps.
-- `Moment` is a time as ISO 8601 text with a time zone. Null and the empty text are no time.
+- `Moment` is a time as ISO 8601 text with a time zone, in the years 1 to 9999 in UTC, as the
+  store keeps times in UTC. Null and the empty text are no time.
 """
 
 from __future__ import annotations
@@ -132,6 +133,10 @@ def _moment(value: object) -> datetime | None:
         raise ValueError(f"must be a time as ISO 8601 text, not {value!r}") from None
     if moment.tzinfo is None:
         raise ValueError(f"must be a time with a time zone, not {value!r}")
+    try:
+        moment.astimezone(UTC)
+    except OverflowError:
+        raise ValueError(f"must be a time in the years 1 to 9999 in UTC, not {value!r}") from None
     return moment
 
 
