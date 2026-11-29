@@ -906,6 +906,20 @@ _SIMPLE_MODELS: dict[str, _Simple] = {
         reads={"-F": "pidfile", "--pidfile": "pidfile"},
         reads_only=True,
     ),
+    # net-tools (netstat.c). It reads /proc and opens no file to write; it takes no operand.
+    "netstat": _Simple(
+        _options(
+            "CFMacdeghilnNoprsStuUvVWw2fx64Z",
+            "A",
+            long_flags="version interfaces help route masquerade tcp sctp udp udplite raw unix "
+            "l2cap rfcomm listening all timers continuous extend programs verbose statistics "
+            "notrim wide numeric numeric-hosts numeric-ports numeric-users symbolic cache fib "
+            "groups context",
+            long_values="protocol",
+        ),
+        effect=None,
+        reads_only=True,
+    ),
     "date": _Simple(
         _options(
             "ujRI",
@@ -2615,6 +2629,41 @@ def _zcat(context: CommandContext, arguments: Sequence[Argument]) -> None:
 
 # -- network ----------------------------------------------------------------------------------
 
+# The ss of iproute2 (misc/ss.c).
+_SS_OPTIONS = _options(
+    "halBetuwxnro460spTbEmMivVzZKHQSO",
+    "fADFN",
+    "numeric resolve options extended memory info processes threads bpf events tcp sctp udp "
+    "raw unix tipc vsock all listening bound-inactive ipv4 ipv6 packet summary version help "
+    "context contexts tipcinfo tos cgroup kill no-header no-queues xdp mptcp oneline "
+    "inet-sockopt bpf-maps",
+    "family socket query diag filter net bpf-map-id",
+)
+
+
+def _ss(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    """Model `ss` of iproute2, which shows sockets.
+
+    The operands are a filter expression and name no file (misc/ss.c). `-F FILE` reads the
+    filter from FILE, and `-D FILE` can write raw data of TCP sockets to FILE; a value that
+    starts with `-` stands for standard input or output. `-h`, `-v` and `-V` exit after the
+    options. `-K` closes the sockets that the filter selects, and `-N NAME` moves ss into a
+    network namespace; both are reported.
+    """
+    parsed = _parse(context, "ss", arguments, _SS_OPTIONS)
+    for value in parsed.values_of("-F", "--filter"):
+        if value.value is None or not value.value.startswith("-"):
+            context.effect(value, Effect.READ, "cmd.ss.filter")
+    if parsed.has("-h", "--help", "-v", "-V", "--version"):
+        return
+    for option in ("-K", "--kill", "-N", "--net"):
+        if parsed.has(option):
+            _unmodelled_option(context, "ss", option)
+    for value in parsed.values_of("-D", "--diag"):
+        if value.value is None or not value.value.startswith("-"):
+            context.effect(value, Effect.WRITE, "cmd.ss.diag")
+
+
 _CURL_OPTIONS = _options(
     "sSLfkIivgGOJNRq#046Z",
     "odHXAeuxmwbcDFTKErCyYzQ",
@@ -3332,6 +3381,7 @@ def _build_models() -> dict[str, CommandModel]:
         "gunzip": _gunzip,
         "zcat": _zcat,
         "gzcat": _zcat,
+        "ss": _ss,
         "curl": _curl,
         "wget": _wget,
         "python": _python,
