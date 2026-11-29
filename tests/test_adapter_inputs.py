@@ -1,9 +1,10 @@
-"""Every adapter but `inspect` gives a bundle, or a ValueError that names the damaged file.
+"""Every adapter gives a bundle, or a ValueError that names the damaged file.
 
 For each adapter the test builds a valid run with the builders of the adapter's own tests,
 damages one file of a copy in one way, loads the copy and checks the contract of
 `fieldkit.adapters.Adapter.load`: the load gives a bundle, or a ValueError whose message
-names the damaged file. Any other exception fails the test. The damage is one of:
+names the damaged file. Any other exception fails the test. The runs of `inspect` are the
+logs in `tests/data/inspect`, one file each. The damage is one of:
 
 - `value`: one JSON value of the file, or of one of its lines, replaced by a value of
   another type, or one key of an object dropped;
@@ -15,9 +16,11 @@ names the damaged file. Any other exception fails the test. The damage is one of
   NaN or of huge numbers.
 
 A gzip file takes `cut`, `bytes` and `empty` in its compressed bytes and the others in its
-text, which is compressed again. `value` is drawn three times as often as each other kind,
-as it reaches the most fields. Hypothesis draws the file and the damage with a fixed seed
-for each test (`derandomize`), so the test runs the same every time.
+text, which is compressed again. An `.eval` archive takes the damage in one member, and the
+archive is written again with the compression it had (zstd or deflate); or, as `archive`,
+`cut`, `bytes` or `empty` in the bytes of the archive. `value` is drawn three times as often
+as each other kind, as it reaches the most fields. Hypothesis draws the file and the damage
+with a fixed seed for each test (`derandomize`), so the test runs the same every time.
 """
 
 from __future__ import annotations
@@ -26,6 +29,7 @@ import gzip
 import json
 import shutil
 import tempfile
+import zipfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -33,6 +37,7 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+import test_inspect_adapter as inspect_tests
 import test_session_adapters as sessions
 import test_swarm_company_adapter as company
 import test_swarmform_adapter as swarmform
@@ -43,9 +48,12 @@ from hypothesis import strategies as st
 from strace_lines import cwd, on, quoted
 
 from fieldkit import adapters
+from fieldkit.adapters.files import ZIP_ZSTANDARD, zip_members
 from fieldkit.model import RunBundle
 
 EXAMPLES = 300
+INSPECT_EXAMPLES = 150
+INSPECT_LOGS = sorted(path.name for path in inspect_tests.DATA.iterdir())
 ODD_VALUES: list[Any] = [
     None,
     0,
@@ -306,8 +314,36 @@ def replace_column(path: Path, data: st.DataObject) -> None:
     pq.write_table(table.set_column(table.column_names.index(name), name, column), path)
 
 
+def damage_archive(path: Path, data: st.DataObject) -> str:
+    """Damage one member of a zip archive in one way, or the bytes of the archive."""
+    kind = data.draw(st.sampled_from((*TEXT_DAMAGE, *BYTE_DAMAGE, "archive")), label="damage")
+    raw = path.read_bytes()
+    if kind == "archive":
+        path.write_bytes(damaged_bytes(raw, data.draw(st.sampled_from(BYTE_DAMAGE)), data))
+        return kind
+    with zipfile.ZipFile(path) as listing:
+        zstd = any(info.compress_type == ZIP_ZSTANDARD for info in listing.infolist())
+    with zip_members(path) as archive:
+        members = [(name, archive.read(name)) for name in archive.names]
+    index = data.draw(st.integers(0, len(members) - 1), label="member")
+    name, content = members[index]
+    if kind in BYTE_DAMAGE:
+        members[index] = (name, damaged_bytes(content, kind, data))
+    else:
+        members[index] = (name, damaged_text(content, kind, data))
+    if zstd:
+        path.write_bytes(inspect_tests.zstd_archive(members))
+    else:
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as rewritten:
+            for member, member_content in members:
+                rewritten.writestr(member, member_content)
+    return f"{kind} of member {name}"
+
+
 def damage(path: Path, data: st.DataObject) -> str:
     """Damage one file in one way and return the kind of the damage."""
+    if path.suffix == ".eval":
+        return damage_archive(path, data)
     if path.suffix == ".parquet":
         kind = data.draw(st.sampled_from(("column", *BYTE_DAMAGE)), label="damage")
     else:
@@ -324,9 +360,35 @@ def damage(path: Path, data: st.DataObject) -> str:
     return kind
 
 
+def load_damaged(name: str, location: Path, data: st.DataObject) -> None:
+    """Load a copy of the run at `location` with one file damaged, and check the contract."""
+    with tempfile.TemporaryDirectory() as scratch:
+        if location.is_file():
+            run = Path(scratch) / location.name
+            shutil.copy(location, run)
+            files = [run]
+        else:
+            run = Path(scratch) / "run"
+            shutil.copytree(location, run)
+            files = sorted(path for path in run.rglob("*") if path.is_file())
+        target = data.draw(st.sampled_from(files), label="file")
+        kind = damage(target, data)
+        try:
+            bundle = load(name, run)
+        except ValueError as error:
+            assert target.name in str(error), f"{kind} damage of {target.name}"
+        else:
+            assert isinstance(bundle, RunBundle)
+
+
 @pytest.mark.parametrize("name", sorted(RUNS))
 def test_each_run_loads_as_it_is_built(name: str, pristine: dict[str, Path]) -> None:
     assert load(name, pristine[name]).events
+
+
+@pytest.mark.parametrize("log", INSPECT_LOGS)
+def test_each_inspect_log_loads_as_it_is(log: str) -> None:
+    assert load("inspect", inspect_tests.DATA / log).events
 
 
 @pytest.mark.parametrize("name", sorted(RUNS))
@@ -335,15 +397,13 @@ def test_each_run_loads_as_it_is_built(name: str, pristine: dict[str, Path]) -> 
 def test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it(
     name: str, pristine: dict[str, Path], data: st.DataObject
 ) -> None:
-    with tempfile.TemporaryDirectory() as scratch:
-        run = Path(scratch) / "run"
-        shutil.copytree(pristine[name], run)
-        files = sorted(path for path in run.rglob("*") if path.is_file())
-        target = data.draw(st.sampled_from(files), label="file")
-        kind = damage(target, data)
-        try:
-            bundle = load(name, run)
-        except ValueError as error:
-            assert target.name in str(error), f"{kind} damage of {target.relative_to(run)}"
-        else:
-            assert isinstance(bundle, RunBundle)
+    load_damaged(name, pristine[name], data)
+
+
+@pytest.mark.parametrize("log", INSPECT_LOGS)
+@settings(derandomize=True, database=None, max_examples=INSPECT_EXAMPLES, deadline=None)
+@given(data=st.data())
+def test_a_damaged_inspect_log_gives_a_bundle_or_an_error_that_names_it(
+    log: str, data: st.DataObject
+) -> None:
+    load_damaged("inspect", inspect_tests.DATA / log, data)
