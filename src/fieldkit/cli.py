@@ -48,6 +48,7 @@ from fieldkit.enrich import (
     without_shell_analysis,
 )
 from fieldkit.evidence.digest import tree_digest, with_source_digest
+from fieldkit.evidence.pseudonym import create_key
 from fieldkit.model import Origin, RunBundle
 from fieldkit.profiles import load_profiles
 from fieldkit.rules import evaluate, load_rules
@@ -282,6 +283,23 @@ def digest(
     """
     found = tree_digest(location)
     typer.echo(f"{found.digest}\t{found.files} files\t{found.bytes} bytes")
+
+
+@app.command("package-key")
+def package_key(
+    out: Annotated[Path, typer.Option("--out", help="The key file to write.")],
+    replace: Annotated[
+        bool, typer.Option("--replace", help="Overwrite an existing key file.")
+    ] = False,
+) -> None:
+    """Write a new secret key for the pseudonyms of evidence packages.
+
+    The file gets mode 0600. Keep it with the assessor and out of every package: it opens
+    every name that a package made with it withholds. Use one key per assessment; packages
+    made with one key can be linked by their pseudonyms.
+    """
+    create_key(out, replace=replace)
+    typer.echo(f"wrote a new key to {out}")
 
 
 @app.command()
