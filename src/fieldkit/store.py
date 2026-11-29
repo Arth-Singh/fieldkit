@@ -5,10 +5,13 @@ Writing a run replaces what the store held for that run, so ingestion can be rep
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +31,8 @@ from fieldkit.model import (
     TableSpec,
 )
 
+# The file in the root of a store that writers lock while they replace the files of a run.
+WRITE_LOCK = "write.lock"
 _FILE_PATH = "regexp_extract(f.resource, '^file://[^/]*(/.*)$', 1)"
 _REASONS = """from_json({column}, '["VARCHAR"]')"""
 # Views that every connection has on top of the stored tables.
@@ -84,27 +89,48 @@ class Store:
         self.root = root
 
     def write_run(self, bundle: RunBundle) -> None:
-        """Write the tables of one run, each file by an atomic rename.
+        """Write the tables of one run, so that the store holds the old run or the new one.
 
-        The `runs` file is written last, so a run that `run_ids` lists has all its tables,
-        also after a write that stopped part way. Each write goes to its own temporary file,
-        so two processes that write the same run never mix their files: the last rename wins.
+        Every table is first written to a temporary file of its own. A write that stops
+        before all of them are written leaves the stored run as it was. The files then
+        replace the stored ones by renames, the `runs` file last, while the write holds the
+        lock file of the store, so writers of one run, in threads or in processes, never
+        mix their tables: the run of the last writer stays whole. The lock is `flock`, which
+        a network file system may not honour. Only a crash between the renames, a few
+        system calls, can leave a run of two writes; a run that `run_ids` lists first has
+        all its tables in any case.
+
+        A reader does not take the lock: a query that runs while a run is written can see
+        the old tables of that run with the new ones.
         """
         key = _run_key(bundle.run.run_id)
-        for spec in sorted(TABLES, key=lambda spec: spec.name == "runs"):
-            value = getattr(bundle, spec.bundle_field)
-            records: tuple[Record, ...] = value if isinstance(value, tuple) else (value,)
-            table = _to_table(spec, records)
-            directory = self.root / spec.name
-            directory.mkdir(parents=True, exist_ok=True)
-            handle, temporary = tempfile.mkstemp(dir=directory, prefix=f".{key}.", suffix=".tmp")
-            os.close(handle)
-            try:
+        staged: list[tuple[Path, Path]] = []
+        try:
+            for spec in sorted(TABLES, key=lambda spec: spec.name == "runs"):
+                value = getattr(bundle, spec.bundle_field)
+                records: tuple[Record, ...] = value if isinstance(value, tuple) else (value,)
+                table = _to_table(spec, records)
+                directory = self.root / spec.name
+                directory.mkdir(parents=True, exist_ok=True)
+                handle, temporary = tempfile.mkstemp(
+                    dir=directory, prefix=f".{key}.", suffix=".tmp"
+                )
+                os.close(handle)
+                staged.append((Path(temporary), directory / f"{key}.parquet"))
                 pq.write_table(table, temporary, compression="zstd")
-                os.replace(temporary, directory / f"{key}.parquet")
-            except BaseException:
-                os.unlink(temporary)
-                raise
+            with self._write_lock():
+                for written, target in staged:
+                    os.replace(written, target)
+        finally:
+            for written, _ in staged:
+                written.unlink(missing_ok=True)
+
+    @contextmanager
+    def _write_lock(self) -> Iterator[None]:
+        """Hold the lock file of the store; it serialises the renames of all writers."""
+        with open(self.root / WRITE_LOCK, "a") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            yield
 
     def connect(self) -> duckdb.DuckDBPyConnection:
         """Open an in-memory DuckDB connection with one view per table and the derived views."""

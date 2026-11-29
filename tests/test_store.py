@@ -1,5 +1,9 @@
+import os
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
+from multiprocessing import get_context
+from multiprocessing.synchronize import Event as EventType
 from pathlib import Path
 
 import pytest
@@ -172,6 +176,79 @@ def test_a_run_whose_write_stopped_part_way_is_not_listed(
         store.write_run(make_bundle())
     assert store.run_ids() == []
     assert [path.name for path in tmp_path.rglob(".*")] == []
+
+
+@pytest.mark.parametrize("failing", ["events", "footprints", "annotations", "runs"])
+def test_a_rewrite_that_stopped_part_way_leaves_the_old_run_whole(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: str
+) -> None:
+    store = Store(tmp_path)
+    old = make_bundle()
+    store.write_run(old)
+    real = store_module.pq.write_table
+
+    def write_table(table: object, where: str, **options: object) -> None:
+        if Path(where).parent.name == failing:
+            raise KeyboardInterrupt
+        real(table, where, **options)
+
+    monkeypatch.setattr(store_module.pq, "write_table", write_table)
+    with pytest.raises(KeyboardInterrupt):
+        store.write_run(make_bundle(write_path="/shared/other.txt"))
+    assert store.read_run(RUN_ID) == old
+    assert [path.name for path in tmp_path.rglob(".*")] == []
+
+
+def test_a_writer_in_another_process_waits_for_the_lock_of_the_store(tmp_path: Path) -> None:
+    store = Store(tmp_path)
+    store.write_run(make_bundle("other/run"))
+    context = get_context("spawn")
+    ready = context.Event()
+    writer = context.Process(target=write_into, args=(tmp_path, make_bundle(), ready))
+    with store._write_lock():
+        writer.start()
+        assert ready.wait(timeout=60)
+        writer.join(timeout=0.5)
+        assert writer.is_alive()
+        assert store.run_ids() == ["other/run"]
+    writer.join(timeout=60)
+    assert writer.exitcode == 0
+    assert store.run_ids() == ["other/run", RUN_ID]
+
+
+def write_into(root: Path, bundle: RunBundle, ready: EventType) -> None:
+    """Write one run into the store at `root`; a worker process runs it."""
+    ready.set()
+    Store(root).write_run(bundle)
+
+
+def test_a_writer_between_the_renames_of_another_does_not_mix_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = Store(tmp_path)
+    first, second = make_bundle(), make_bundle(write_path="/shared/other.txt")
+    real = os.replace
+    first_renamed, second_done = threading.Event(), threading.Event()
+
+    def replace(source: str, target: str) -> None:
+        real(source, target)
+        if threading.current_thread().name == "first" and not first_renamed.is_set():
+            first_renamed.set()
+            second_done.wait(timeout=0.5)
+
+    def write_second() -> None:
+        first_renamed.wait(timeout=60)
+        store.write_run(second)
+        second_done.set()
+
+    monkeypatch.setattr(store_module.os, "replace", replace)
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="second") as pool:
+        later = pool.submit(write_second)
+        writer = threading.Thread(target=store.write_run, args=(first,), name="first")
+        writer.start()
+        writer.join()
+        later.result()
+    assert store.read_run(RUN_ID) == second
 
 
 def test_two_writers_of_one_run_leave_one_whole_run(tmp_path: Path) -> None:

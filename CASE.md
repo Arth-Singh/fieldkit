@@ -1221,6 +1221,15 @@ Limits of this result, in order of weight:
   On the 2,019 SWE-Gym OpenHands trajectories, all load, 6,406 of 7,647 commands have a
   proven start, 5,357 (70.1%) can hide a change, and 21 editor calls have a runtime
   error.
+- 2026-11-30: the claim of 2026-11-29 that two writers of one run cannot mix their files
+  was wrong. Each table file was whole, but the tables of one run could come from two
+  writers (the test of 40 concurrent writes failed in 3 of 40 repeats), and a rewrite
+  that stopped part way kept the old tables next to the new ones. `write_run` now writes
+  every table to a temporary file first and renames them while it holds the lock file of
+  the store (`write.lock`, `flock`). A write that stops before the renames leaves the old
+  run whole, and writers in threads or processes leave the run of the last one. Two
+  tests force the interleaving and fail without the lock. A crash between the renames
+  can still mix a run, and `flock` may not hold on a network file system.
 
 ## 12. Sources
 
