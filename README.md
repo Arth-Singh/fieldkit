@@ -165,8 +165,10 @@ Two fields keep a finding honest:
   tree-sitter-bash and returns the file effects it can determine, the hosts it contacts
   and the programs it runs. Inline Python is analysed through its syntax tree. A script
   file that the run wrote with a spelled-out text is analysed by that text when it runs
-  later. The analysis never guesses: each part it cannot determine comes back as a named
-  reason, and the event is marked opaque.
+  later. Each part it cannot determine comes back as a named reason, and the event is
+  marked opaque. One assumption is built in: every command succeeds. After a `cd` that
+  fails, a later statement of the same command runs in the old directory, and its effects
+  are predicted in the wrong place: 2 of 345,571 observed changes in the SwarmForm runs.
 - **Declared profiles** (`fieldkit.profiles`): a TOML file states the file effects of a
   program the analysis cannot read, or names a launcher that starts a known command. A
   profile can declare each subcommand of a tool, with paths taken from the arguments of
@@ -248,16 +250,21 @@ that setup logs who read whose attached file:
 |---|---|---|
 | V7 hub reads | Does the declared profile find the reads the hub logged? | 2,140 of 2,215 pairs of reader and file found (96.6%); the other 75 are in calls after a `cd` in the same turn, where the directory is unknown. 6 of 2,146 declared pairs are not in the log |
 
-Four SwarmForm runs give the first numbers from a second environment family: one model, 4
-agents, one task, one run for each channel between the agents. Their traces record single
-system calls, and the parser agrees with the read rule of the environment on all 91,762
-reads that rule keeps. Preliminary:
+All 64 complete SwarmForm runs give numbers from a second environment family: two models,
+4 and 16 agents, four tasks and four channels between the agents. Their traces record
+single system calls, so these checks test the footprints against records the traces did
+not make:
 
 | Check | Question | Result |
 |---|---|---|
-| V9 listed changes | Do the observed footprints explain the files each agent lists as changed? | 735 of 756 (97.2%); the rest are 5 core dumps and 2 files placed before the first command |
-| V10 snapshots | Is each change between two snapshots of an agent a footprint inside that interval, and each footprint seen there? | 1,467 of 1,472 changes found in their interval, 0 at another time; the 5 others are core dumps. Of 10,038 footprints, 0 contradict the snapshots; 8,892 are of files made and removed between two snapshots |
-| V1 extraction | Does the static analysis explain the observed file changes? | 352 of 9,805 explained, 9,453 in opaque events (352 of 468 commands are opaque), 0 missed. The first run missed 5, the temporary file of `sed -i` and a parent folder of `mkdir -p`; both are modelled now |
+| V9 listed changes | Do the observed footprints explain the files each agent lists as changed? | 64,975 of 65,429 (99.3%). The rest: 408 listings of three project files the environment placed before the first command, and 46 core dumps |
+| V10 snapshots | Is each change between two snapshots of an agent a footprint inside that interval, and each footprint seen there? | 154,307 of 154,625 changes found in their interval (99.8%). The rest: 240 links that the harness of an agent makes at its start, 46 core dumps, 32 with the footprint at another time. Of 368,543 footprints, 292,984 are of files made and removed between two snapshots, and 86 are of a path the snapshots show unchanged: opens with create-if-absent of a file that existed, and paths put back with the same inode |
+| V1 extraction | Does the static analysis explain the observed file changes? | 14,549 of 345,571 explained, 331,020 in opaque events (18,792 of the 26,992 shell commands, 69.6%, are opaque: the agents compile and run their own programs), 2 missed, both after a `cd` that failed |
+
+By group, V9 is 98.1% to 99.7% and V10 99.7% to 99.9%. The 4-run sample first gave V9
+97.2% and V10 99.7%. The full set showed two faults of the checks, both fixed: a rename of
+a folder moves every path below it with one call, so V9 and V10 called the moved files
+not found: 615 listed files and 884 snapshot changes.
 
 ## Write an adapter
 

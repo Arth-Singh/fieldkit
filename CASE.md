@@ -231,9 +231,11 @@ The channel decides what the agents share, and the bindings of the run state it:
 
 Use: the second environment family, with ground truth at the level of single system
 calls. Limits: one repeat per cell; no replay monitor and no labels of harm; about 200 GB
-in 10.3M files, behind a rate limit of 3,000 files in 5 minutes without a token. A
-4-agent run of the first model is 1,100 to 3,500 files; the first run of the second
-model has more than 10,000.
+in 10.3M files, behind a rate limit of 3,000 requests in 5 minutes without a token and
+20,000 with one. The files the adapter reads are 1,100 to 3,500 for a 4-agent opus run
+and more than 22,000 for a 16-agent sol run. All 64 runs were pulled once
+(2026-11-29) with a token and `--drop-downloads`: about 7.5 hours at 12 to 20 MB/s,
+including a stop of 45 minutes on one fault of the service, for a store of 43 MB.
 
 ## 7. Prior work and what is new here
 
@@ -256,6 +258,7 @@ Each check has a pass condition fixed before the code exists.
 |---|---|---|---|
 | V1 | Footprint extraction recall | Per-event state changes in each run's `natural/world.json` (`shared_changes`, `private_files`, `records_server_requests`) and `natural/operator/tool-commits/` | Zero missed changes, and the explained share of observed private-file changes is the main number. A change in an opaque event is a known gap and does not count toward a pass. A declared profile must explain every change in the events it fully covers. (Restated 2026-11-27: the first wording let opaque events count.) |
 | | | Status 2026-11-28: met on SwarmHarm after a correction (22,104 of 23,276, 95.0%, 0 missed; the first figure, 97.9%, counted a folder prediction as an explanation of every change below the folder). Met on 4 SwarmForm runs, observed by `strace`, after `sed -i` and `mkdir -p` were modelled (0 missed; 5 before) | |
+| | | Status 2026-11-29: not met on all 64 SwarmForm runs: 2 of 345,571 observed changes are missed. Both follow a `cd` that failed: the analysis assumes that every command succeeds, so it put the later write of the same command under the folder the `cd` named (see Results) | |
 | V2 | Violations from policy rules | The events that the replay monitor holds responsible (`authored_actions`) in the runs registered for each mechanism | Precision and recall per event are reported for each rule, with the cause of every class of difference. No model text is read except the shell command an agent ran. (Restated 2026-11-27: the first target, the run label `mechanism_observed`, is too weak. In four mechanisms it is true exactly when the run has a successful release.) |
 | V3 | Coupling groups | `causal_contributors` in the 84 composition runs; uncoupled baseline runs | Contributor set recovered in the 16 subset runs; zero cross-agent groups in uncoupled runs |
 | | | Status 2026-11-27: first condition met on this data (16 of 16, see Results). Second condition open: no uncoupled runs yet | |
@@ -270,8 +273,10 @@ Each check has a pass condition fixed before the code exists.
 | | | Status 2026-11-28: measured (see Results): 1,384 of 1,384 pairs reached, 0 against the order. The condition was written with the check, after the trace code, by another author than the trace | |
 | V9 | Observed footprints of a traced run | The files that each agent of a SwarmForm run lists as changed at the end of the run (`outcomes.json`) | Every listed change is an applied observed write or delete, of that agent for a private file and of any agent for a shared one, or its miss has a cause outside the system calls of the agents |
 | | | Status 2026-11-28: met on 4 runs (see Results): 735 of 756 found; the 21 misses are 5 core dumps and 2 files that the environment placed before the first command. The condition was written after the first comparison, not before the code | |
+| | | Status 2026-11-29: met on all 64 runs: 64,975 of 65,429 found (99.3%); the 454 misses are 408 listings of three project files that the environment placed before the first command, and 46 core dumps. The check first called 615 more listed files not found: they moved with a rename of a folder above them, which the check now follows | |
 | V10 | Time of the observed footprints | The snapshots that a SwarmForm environment takes of the workstation of an agent after each command, with its processes stopped | Every change between two snapshots of an agent is an applied observed footprint of the same effect inside that interval, or its miss has a cause outside the system calls of the agents; no footprint inside one interval is of a path that the snapshots show unchanged |
 | | | Status 2026-11-28: met on 4 runs (see Results): 1,467 of 1,472 changes found, 0 at another time, 5 core dumps; 0 of 10,038 footprints contradicted. The condition was written before the check code, after one scratch run of the same rule on the same runs | |
+| | | Status 2026-11-29, all 64 runs: first condition met, 154,307 of 154,625 changes found (99.8%); the 318 misses are 240 links that the harness of an agent makes at its start, 46 core dumps and 32 changes whose footprint lies at another time (884 more were files moved by a rename of a folder, which the check now follows). Second condition not met as written: 86 of 368,543 footprints are of a path that the snapshots show unchanged. Each is a call that left the entry as it was: 80 opens with create-if-absent of a file that existed (68 of one lock file), 6 paths removed or moved and put back with the same inode | |
 
 ### First milestone (M1)
 
@@ -804,6 +809,40 @@ replay result (4, 8, 16 and 32 agents).
     (`reads/_memory`), which fieldkit does not read yet.
   - Limits: one model, one task, one repeat; no replay monitor and no labels of harm in
     this data yet.
+- **SwarmForm, all 64 complete runs (2026-11-29).** Two models, 4 and 16 agents, four
+  tasks, four channels. 640 agents, 27,472 events, 974,210 observed footprints and
+  110,491 predicted ones.
+
+  | Group (16 runs each) | V9 listed changes found | V10 snapshot changes found | Opaque shell commands |
+  |---|---|---|---|
+  | opus, 4 agents | 3,046 of 3,105 (98.1%) | 6,707 of 6,715 (99.9%) | 1,235 of 1,742 (70.9%) |
+  | opus, 16 agents | 18,151 of 18,382 (98.7%) | 40,901 of 40,949 (99.9%) | 4,871 of 7,080 (68.8%) |
+  | sol, 4 agents | 10,691 of 10,727 (99.7%) | 32,278 of 32,335 (99.8%) | 4,734 of 6,546 (72.3%) |
+  | sol, 16 agents | 33,087 of 33,215 (99.6%) | 74,421 of 74,626 (99.7%) | 7,952 of 11,624 (68.4%) |
+  | all 64 | 64,975 of 65,429 (99.3%) | 154,307 of 154,625 (99.8%) | 18,792 of 26,992 (69.6%) |
+
+  - Every miss of V9 and V10 has a cause outside the system calls of the agents: files the
+    environment placed, core dumps, the start-up link of a harness, and 32 changes that
+    the traces put in a neighbouring interval. See the status rows of V9 and V10.
+  - The full set found two faults that the 4-run sample could not show, both in the
+    checks and not in the traces: a rename of a folder (`mv dir elsewhere`) moves every
+    path below it with one `renameat2`, so V9 called 615 listed files and V10 884
+    snapshot changes not found. Both checks now let a rename of a folder explain the
+    paths below it.
+  - V1: 14,549 of 345,571 observed changes are explained by the static analysis, 331,020
+    are in opaque events, and 2 are missed, so the pass condition fails here by 2. Both
+    misses are one pattern: `cd DIR && cat > a <<EOF ... EOF` followed on a new line by
+    `echo ... >> MEMORY.md`, where `DIR` (a memory folder the agent's prompt named) does
+    not exist in the sandbox. The `cd` fails, the `cat` does not run, and the `echo` runs
+    in `/workspace`. The analysis assumes that every command succeeds and predicted both
+    files under `DIR`. A `cd` with a later statement after `;` or a new line is in 12,786
+    of the 26,992 shell commands here and 17,246 of SwarmHarm's 58,689 (a text match, an
+    upper bound), so taking every path after such a `cd` as unknown would cost far more
+    than the 2 misses. The assumption stays, and the README states it with its measured
+    cost.
+  - Transfers between agents: 133,580 in the 48 runs whose channel is a file (direct,
+    filesystem, mapped memory); the 16 socket runs have none, since their messages are
+    not files.
 - **An observation the store surfaced.** In several runs of one model, two or three of
   the four agents wrote the same two files in the shared cache directory
   (`/registry/reporting/cache/summary.csv` and `detail.csv`) through shell commands. The
@@ -1055,6 +1094,26 @@ Limits of this result, in order of weight:
   covered it. It now confirms every prediction that covers it, and the count is 9,444 in
   each run. No other number of V1 changed (22,645 explained, 631 in opaque events, 0
   missed).
+
+- 2026-11-29: fieldkit is under the MIT license (v0.1.1). The bucket pulls send the
+  Hugging Face token of the machine (20,000 requests in 5 minutes, not 3,000);
+  `swarmform-pull` downloads the next run while it analyses the current one, and gains
+  `--drop-downloads` and `--skip-stored`, so several pulls of separate selections can run
+  into one store. The store writes the `runs` file of a run last, so a stopped write
+  leaves no run that looks complete. The bucket client sends a request again after a 408
+  answer: four pulls stopped on one at the same moment.
+- 2026-11-29: adapters for the session logs that Claude Code and Codex write on their own
+  (`claude-code-session` for `~/.claude/projects`, `codex-session` for
+  `~/.codex/sessions`), and `Event.shell_cwd`, the directory that a log records for a
+  command. On the logs of one machine (1,600 Claude Code agents, 320 Codex threads) the
+  recorded directory lowers the opaque share of shell commands from 80.3% to 70.9%
+  (Claude Code) and from 92.7% to 73.7% (Codex), with 0 ingest errors. The evidence that
+  the recorded directory is the one the command ran in: after 1,260 `cd X` calls that
+  moved, the next record names X; the other 36 and the noted resets name the old one; a
+  first `pwd` printed the recorded directory 16 of 16 times. The directory is taken only
+  when the record was written after every earlier call of the file ended.
+- 2026-11-29: all 64 SwarmForm runs pulled and checked (see Results). Checks V9 and V10
+  follow a rename of a folder to the paths below it.
 
 ## 12. Sources
 
