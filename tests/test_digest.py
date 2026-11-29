@@ -8,7 +8,13 @@ from hypothesis import strategies as st
 from typer.testing import CliRunner
 
 from fieldkit.cli import app
-from fieldkit.evidence.digest import ALGORITHM, TreeDigest, tree_digest
+from fieldkit.evidence.digest import (
+    ALGORITHM,
+    SOURCE_DIGEST_LABEL,
+    TreeDigest,
+    tree_digest,
+    with_source_digest,
+)
 
 
 def sha(data: bytes) -> str:
@@ -167,3 +173,16 @@ def test_the_digest_command_prints_the_digest_files_and_bytes(tmp_path: Path) ->
     outcome = CliRunner().invoke(app, ["digest", str(root)])
     assert outcome.exit_code == 0, outcome.output
     assert outcome.output == f"{found.digest}\t3 files\t4 bytes\n"
+
+
+def test_a_new_digest_replaces_the_one_a_run_had() -> None:
+    from builders import make_run
+
+    from fieldkit.model import Effect
+
+    bundle = make_run("r", [("a", "file://shared/x", Effect.WRITE)])
+    first = with_source_digest(bundle, TreeDigest("a" * 64, files=1, bytes=1))
+    second = with_source_digest(first, TreeDigest("b" * 64, files=2, bytes=2))
+    digests = [note.value for note in second.annotations if note.label == SOURCE_DIGEST_LABEL]
+    assert digests == [TreeDigest("b" * 64, files=2, bytes=2).as_value()]
+    assert len(second.annotations) == len(bundle.annotations) + 1
