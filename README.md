@@ -41,8 +41,10 @@ and no network call outside the `*-pull` commands.
 An install from source builds the Rust core (see [below](#the-rust-core)) with
 [maturin](https://www.maturin.rs). It needs a Rust toolchain, 1.88 or later, with `cargo`
 on the `PATH`, and a C compiler. A prebuilt wheel needs neither: `uv build --wheel` makes
-one for the platform it runs on, for Python 3.11 and later. The example profiles and rules
-below are files of the repository, not of the wheel.
+one for the platform it runs on, for Python 3.11 and later. `scripts/build-wheels.sh OUT`
+builds the release set: the sdist, a wheel for the machine it runs on, and manylinux2014
+wheels for x86_64 and aarch64, cross-compiled with zig (it needs `rustup`). The example
+profiles and rules below are files of the repository, not of the wheel.
 
 ## First run, on public data
 
@@ -343,6 +345,22 @@ A profile is a claim, and nothing in it is guessed for you. A call with a subcom
 option that the profile does not declare, an argument the analysis cannot know, or a name
 the run never binds gives no effect and a reason such as `undeclared-option:hub:check:--fast`.
 The event then stays opaque. `fieldkit.profiles` has the full rules.
+
+## Analyse a store again
+
+The store keeps every event, so a newer version of the analysis, or a new profile, needs no
+raw logs:
+
+```sh
+fieldkit reanalyse --store data/mine --profiles profiles.toml
+```
+
+The command takes away the footprints and notes that the shell analysis added and runs it
+again on what the adapter gave. With the same version and profiles it writes the same
+rows: re-analysis of the SwarmHarm, SwarmForm and company stores and of 440 runs of local
+session logs gave every table back unchanged. A run that was analysed with a profile that
+`--profiles` does not declare would lose what the profile declared, so the command stops
+before it writes anything; `--forget-profiles` analyses such runs without it.
 
 ## Development
 
