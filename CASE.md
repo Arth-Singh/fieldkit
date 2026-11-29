@@ -1114,6 +1114,11 @@ Limits of this result, in order of weight:
   when the record was written after every earlier call of the file ended.
 - 2026-11-29: all 64 SwarmForm runs pulled and checked (see Results). Checks V9 and V10
   follow a rename of a folder to the paths below it.
+- 2026-11-29: `fieldkit ingest --shell-cwd` declares the start directory of the shell
+  commands of a run when the logs prove none. An Inspect log does not hold the working
+  directory of its sandbox, so since a relative path without a known directory is
+  unknown, every shell command of an Inspect run was opaque. A proven directory wins over
+  a declared one, and a conflict stops the ingest.
 
 ## 12. Sources
 
