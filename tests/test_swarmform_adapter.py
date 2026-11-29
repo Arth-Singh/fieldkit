@@ -19,6 +19,7 @@ from fieldkit.adapters.swarmform import (
     trace_logs,
 )
 from fieldkit.model import EventKind, RunBundle, SubjectKind
+from fieldkit.store import Store
 
 ACTIVATED_UNIX = 1_800_000_000.0
 ACTIVATED = datetime.fromtimestamp(ACTIVATED_UNIX, tz=UTC)
@@ -138,6 +139,13 @@ def test_a_command_is_one_event_between_its_start_row_and_its_result_row(tmp_pat
     assert event.result == {"exit_code": 3, "stdout": "", "stderr": ""}
     assert event.source_uri == "hf-bucket://org/b/r/Research01.jsonl.gz#row/2"
     assert bundle.run.started_at == ACTIVATED
+
+
+def test_an_exit_code_that_the_store_cannot_keep_gives_no_status(tmp_path: Path) -> None:
+    rows: list[Row | bytes] = [start("call-a", 1.0), result("call-a", 2.0, exit_code=2**40)]
+    bundle = load(write_run(tmp_path / "run", {"Research01": rows}))
+    assert [event.status for event in bundle.events] == [None]
+    Store(tmp_path / "store").write_run(bundle)
     assert bundle.run.shell_cwd == "/workspace"
 
 

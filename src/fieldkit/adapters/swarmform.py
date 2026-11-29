@@ -64,6 +64,9 @@ with the file and the row. So do these:
 - a call that starts twice, ends before it starts, or ends without a start, a row of a kind
   that the adapter does not know, and a time that is no date;
 - a snapshot of an agent that is not in the run, or out of the order of sequence or time.
+
+The status of a command is the `exit_code` of its result when that is an integer in
+`fieldkit.model.STATUS_RANGE`, and None otherwise.
 """
 
 from __future__ import annotations
@@ -91,6 +94,7 @@ from fieldkit.adapters.files import (
     unix_time,
 )
 from fieldkit.model import (
+    STATUS_RANGE,
     Actor,
     ActorKind,
     Annotation,
@@ -921,7 +925,7 @@ def _acts(
                 command=call.command,
                 arguments=arguments,
                 result={"error": call.error} if call.error is not None else call.result,
-                status=status if isinstance(status, int) else None,
+                status=status if isinstance(status, int) and status in STATUS_RANGE else None,
                 source_uri=call.source_uri,
                 trace=trace,
                 observation=call.observation,
