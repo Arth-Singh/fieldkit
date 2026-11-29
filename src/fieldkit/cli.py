@@ -418,7 +418,7 @@ def _overdraw_verdict(use: PoolUse) -> str:
 
 
 @app.command("check-coupling")
-def check_coupling_command(store: StoreOption) -> None:
+def check_coupling_command(store: ExistingStoreOption) -> None:
     """Compare pool overdraw with the results of the SwarmHarm replay."""
     with Store(store).connect() as connection:
         report = check_overdraw_against_replay(connection)

@@ -30,6 +30,7 @@ def run_main(monkeypatch: pytest.MonkeyPatch, *arguments: str) -> int:
         ["check-extraction"],
         ["transfers"],
         ["reanalyse"],
+        ["check-coupling"],
     ],
 )
 def test_a_command_that_reads_a_store_refuses_a_folder_without_one(
