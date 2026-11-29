@@ -925,10 +925,8 @@ _PURE_COMMANDS = frozenset(
         "false",
         "fg",
         "hash",
-        "hostname",
         "id",
         "jobs",
-        "kill",
         "logout",
         "nproc",
         "printenv",
@@ -957,6 +955,57 @@ _PURE_COMMANDS = frozenset(
 
 def _pure(context: CommandContext, arguments: Sequence[Argument]) -> None:
     del context, arguments
+
+
+# -- commands that change the state of a process or of the system -----------------------------
+
+_KILL_LISTS = frozenset({"-l", "-L", "--list", "--table"})
+_KILL_SIGNAL_ZERO = (["-0"], ["-s", "0"], ["-n", "0"], ["--signal", "0"])
+
+
+def _kill(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    """Model `kill`: it sends a signal, which changes the state of a process.
+
+    The analysis has no footprint for a process, so a signal gives the reason `signal:kill`,
+    which stands for a change. Two forms send no signal (the `kill` builtin of bash, kill(1)
+    of procps-ng, kill(2)): `-l`, `-L`, `--list` or `--table` as the first word lists the
+    names of signals, and the signal 0 only checks that the process exists.
+    """
+    words = [argument.value for argument in arguments]
+    if words[:1] and words[0] in _KILL_LISTS:
+        return
+    if words[:1] in _KILL_SIGNAL_ZERO or words[:2] in _KILL_SIGNAL_ZERO:
+        return
+    context.opaque("signal:kill")
+
+
+def _signals(name: str) -> CommandModel:
+    """Model a command that sends a signal to the processes it selects: `pkill`, `killall`."""
+
+    def model(context: CommandContext, arguments: Sequence[Argument]) -> None:
+        del arguments
+        context.opaque(f"signal:{name}")
+
+    return model
+
+
+# The `hostname` of Debian and of GNU inetutils.
+_HOSTNAME_OPTIONS = _options(
+    "adfAiIsyvVhb",
+    "F",
+    "alias aliases domain fqdn long all-fqdns ip-address ip-addresses all-ip-addresses short "
+    "yp nis verbose version help boot",
+    "file",
+)
+
+
+def _hostname(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    """Model `hostname`: with a name, `-F FILE` or `-b` it sets the name of the system."""
+    parsed = _parse(context, "hostname", arguments, _HOSTNAME_OPTIONS)
+    for value in parsed.values_of("-F", "--file"):
+        context.effect(value, Effect.READ, "cmd.hostname.file")
+    if parsed.operands or parsed.has("-F", "--file", "-b", "--boot"):
+        context.opaque("hostname:set")
 
 
 # -- commands with a known output -------------------------------------------------------------
@@ -2819,6 +2868,10 @@ def _build_models() -> dict[str, CommandModel]:
         "cmp": _cmp,
         "od": _od,
         "xxd": _xxd,
+        "kill": _kill,
+        "pkill": _signals("pkill"),
+        "killall": _signals("killall"),
+        "hostname": _hostname,
         "tee": _tee,
         "cp": _cp,
         "mv": _mv,

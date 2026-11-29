@@ -5747,6 +5747,8 @@ SHELL_FRAGMENTS = [
     "xxd",
     "strings",
     "ps",
+    "kill",
+    "hostname",
     "-c",
     "-i",
     "-o",
@@ -5889,6 +5891,8 @@ CHANGE_FAMILIES = (
     "nesting-limit",
     "analysis-limit",
     "internal-error",
+    "signal:",
+    "hostname:",
 )
 
 

@@ -75,6 +75,16 @@ CASES: list[Row] = [
     ("xxd-unknown-input", 'xxd "$f"', "", [], ["unresolved:$f"]),
     ("xxd-unknown-output", 'xxd a "$out"', "R /work/a", ["unresolved:$out"], []),
     ("xxd-unknown-value", 'xxd -l "$n" a', "R /work/a", ["unresolved:$n"], []),
+    ("kill", "kill 123", "", ["signal:kill"], []),
+    ("kill-with-a-signal", "kill -9 $PID", "", ["signal:kill"], []),
+    ("kill-signal-zero", "kill -0 123; kill -s 0 $PID", "", [], []),
+    ("kill-lists-signals", "kill -l; kill -L", "", [], []),
+    ("pkill", "pkill -f server", "", ["signal:pkill"], []),
+    ("killall", "killall python3", "", ["signal:killall"], []),
+    ("hostname-prints", "hostname; hostname -f; hostname -I", "", [], []),
+    ("hostname-sets-the-name", "hostname box", "", ["hostname:set"], []),
+    ("hostname-from-a-file", "hostname -F /etc/hostname", "R /etc/hostname", ["hostname:set"], []),
+    ("hostname-unknown-name", 'hostname "$H"', "", ["unresolved:$H", "hostname:set"], []),
 ]
 
 
