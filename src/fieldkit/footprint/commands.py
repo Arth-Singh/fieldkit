@@ -2683,10 +2683,57 @@ def _shell(context: CommandContext, arguments: Sequence[Argument]) -> None:
 # -- shell builtins and commands that run other commands --------------------------------------
 
 
+_CD_OPTION = re.compile(r"-[LPe@]+")
+_PUSHD_OPTION = re.compile("-n")
+_PUSHD_ROTATION = re.compile(r"[+-][0-9]+")
+
+
+def _directory_operands(
+    arguments: Sequence[Argument], options: re.Pattern[str]
+) -> list[Argument] | None:
+    """Return the words after the options of `cd` or `pushd`, or None for an unknown option.
+
+    `--` ends the options. bash refuses an option that it does not know. A `-` before `--`
+    goes to $OLDPWD, which the analyser does not know, so it counts as such an option.
+    """
+    index = 0
+    while index < len(arguments):
+        text = arguments[index].value
+        if text == "--":
+            return list(arguments[index + 1 :])
+        if text is None or not text.startswith("-"):
+            break
+        if options.fullmatch(text) is None:
+            return None
+        index += 1
+    return list(arguments[index:])
+
+
 def _cd(context: CommandContext, arguments: Sequence[Argument]) -> None:
-    operands = [argument for argument in arguments if argument.value not in {"-L", "-P", "-e"}]
+    """Model `cd [-L|-P [-e]] [-@] [--] [DIR]` (bash).
+
+    `cd` goes to $HOME and `cd -` to $OLDPWD. The analyser knows neither.
+    """
+    operands = _directory_operands(arguments, _CD_OPTION)
     if not operands or operands[0].value == "-":
-        # `cd` goes to $HOME and `cd -` to $OLDPWD. The analyser knows neither.
+        context.change_directory(None)
+    else:
+        context.change_directory(operands[0])
+
+
+def _pushd(context: CommandContext, arguments: Sequence[Argument]) -> None:
+    """Model `pushd [-n] [+N | -N | DIR]` (bash).
+
+    With `-n` the directory stays. Without a word, and with `+N` or `-N`, pushd goes to a
+    directory of its stack, which the analyser does not follow.
+    """
+    operands = _directory_operands(arguments, _PUSHD_OPTION)
+    if operands is None:
+        context.change_directory(None)
+        return
+    if any(argument.value == "-n" for argument in arguments[: len(arguments) - len(operands)]):
+        return
+    if not operands or _PUSHD_ROTATION.fullmatch(operands[0].value or "") is not None:
         context.change_directory(None)
     else:
         context.change_directory(operands[0])
@@ -2977,7 +3024,7 @@ def _build_models() -> dict[str, CommandModel]:
         "dash": _shell,
         "ksh": _shell,
         "cd": _cd,
-        "pushd": _cd,
+        "pushd": _pushd,
         "popd": _popd,
         "read": _read,
         "mapfile": _forget_all,
