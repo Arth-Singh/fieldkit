@@ -1147,6 +1147,15 @@ Limits of this result, in order of weight:
   0.3.189) ingest; three failed before. In the three logs of the second dataset 208 of 208
   calls of the task's shell tool now give a command (0 before); most stay opaque, since
   they run the task's own scripts.
+- 2026-11-29: the log adapters other than Inspect check the shape of what they read (shared
+  readers in `fieldkit/adapters/files.py`), so a damaged file gives a `ValueError` that names
+  the file and the line, row or field. A fuzzer had found 39 places where a damaged file
+  escaped as a `KeyError`, `TypeError`, gzip or Parquet error; 6,550 damaged loads now give
+  none, and a deterministic test damages runs of seven adapters (2,100 loads, 8 s).
+  `Event.status` is limited to the 32-bit range that the store keeps (an exit code of 2^40
+  passed `load` and broke the store write). On valid input nothing changed: the stores from
+  the cached SwarmHarm (527) and SwarmForm (4) runs, the company store and stores from one
+  copy of the local Claude Code and Codex logs are identical to those of the code before.
 
 ## 12. Sources
 
