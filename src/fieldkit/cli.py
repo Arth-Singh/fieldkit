@@ -94,13 +94,14 @@ def main() -> None:
     """Run the command line.
 
     An error in what a command reads stops it with one line on stderr and exit code 1: a
-    `ValueError` (adapters, profiles and checks raise it for input they cannot accept) or an
-    error of DuckDB in a query. Set the environment variable `FIELDKIT_DEBUG` to 1 to get
-    the traceback instead. Any other exception is a fault of fieldkit and keeps its traceback.
+    `ValueError` (adapters, profiles and checks raise it for input they cannot accept), a
+    `FileNotFoundError` (a run lacks a file that it needs), or an error of DuckDB in a
+    query. Set the environment variable `FIELDKIT_DEBUG` to 1 to get the traceback instead.
+    Any other exception is a fault of fieldkit and keeps its traceback.
     """
     try:
         app()
-    except (ValueError, duckdb.Error) as error:
+    except (ValueError, FileNotFoundError, duckdb.Error) as error:
         if os.environ.get(DEBUG_VARIABLE) == "1":
             raise
         typer.echo(f"error: {error}", err=True)

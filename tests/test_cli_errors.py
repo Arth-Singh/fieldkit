@@ -126,3 +126,20 @@ def test_main_keeps_the_traceback_of_a_fault(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr("fieldkit.cli.app", broken)
     with pytest.raises(RuntimeError, match="a fault of fieldkit"):
         main()
+
+
+def test_main_prints_a_missing_file_of_a_run_as_one_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv(DEBUG_VARIABLE, raising=False)
+    run = tmp_path / "run"
+    run.mkdir()
+    store = str(tmp_path / "store")
+    assert (
+        run_main(monkeypatch, "ingest", "swarmform", str(run), "--run-id", "r", "--store", store)
+        == 1
+    )
+    error = capsys.readouterr().err
+    assert error.startswith("error: ")
+    assert "registration.json" in error
+    assert "Traceback" not in error
