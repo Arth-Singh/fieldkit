@@ -167,19 +167,24 @@ fieldkit coverage --store data/mine
     `--shell-cwd`.
   - `str_replace_editor` and `str_replace_based_edit_tool` give observed footprints:
     `view` reads, `create` and `undo_edit` write, `str_replace` and `insert` read and write.
-    A result that is the error of the editor or of OpenHands gives none.
+    Only a refusal of the editor (`ERROR:`, or `is_error`) removes them. A call with an
+    error of the OpenHands runtime (a 503, a 504 or a timeout of its request to the
+    sandbox), or with no result, keeps them with `{"outcome": "unknown"}` in their
+    `detail`: the sandbox may have run the action.
   - `execute_ipython_cell` has no command: the kernel keeps names, imports and its
     directory from earlier cells, so no analysis of one cell alone is sound. Calls of other
     tools are counted by name in the annotation `chat.ignored`.
 
   What it cannot know: a program that prints text in the form of the prompt makes
-  OpenHands read a false directory, and the message cannot show it; a file that the editor
-  creates is analysed, when it runs, as a file of unknown content. On the 2,019 public
-  OpenHands trajectories of SWE-Gym (`OpenHands-Sampled-Trajectories`, train shard 0) all
-  load: 30,035 events and 7,647 shell commands. 6,406 commands have a proven start
-  directory, and 1,092 of the other 1,241 are the first command of their run. Without
-  `--shell-cwd`, 3 commands have `cwd-unknown` and 2 `cwd-may-have-changed`, because the
-  agents mostly use absolute paths. The analysis cannot fully read 5,360 commands (70.1%).
+  OpenHands read a false directory, and the message cannot show it; a runtime error does
+  not say whether the action ran; a file that the editor creates is analysed, when it
+  runs, as a file of unknown content. On the 2,019 public OpenHands trajectories of
+  SWE-Gym (`OpenHands-Sampled-Trajectories`, train shard 0) all load: 30,035 events and
+  7,647 shell commands. 6,406 commands have a proven start directory, and 1,092 of the
+  other 1,241 are the first command of their run. Without `--shell-cwd`, 3 commands have
+  `cwd-unknown` and 2 `cwd-may-have-changed`, because the agents mostly use absolute paths.
+  The analysis cannot fully read 5,360 commands (70.1%). 21 editor calls have a runtime
+  error, and 1,161 have no result.
 - `--shell-cwd` works with every adapter. A directory that the logs prove wins, and a
   declared one that differs from it stops the ingest; the run attribute `cwd_evidence`
   records `declared` when the declaration is used.

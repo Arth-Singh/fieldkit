@@ -55,13 +55,17 @@ Sources. The rules follow the source of the tools at these commits:
   `openhands/runtime/plugins/agent_skills/file_editor/` (the editor). OpenHands 0.12.0 to
   0.18.0 write the same form of a command result; 0.12.0 and 0.13.0 put `OBSERVATION:\\n`
   before it.
+- OpenHands 0.12.3 (commit 24117143aef4): `openhands/runtime/impl/remote/remote_runtime.py`
+  and `openhands/runtime/impl/eventstream/eventstream_runtime.py` (the texts of the errors
+  of the runtime; 0.13.0 no longer writes them).
 - OpenHands 0.62.0 (commit 7fbb48c40679): `openhands/agenthub/codeact_agent/function_calling.py`
   and `tools/` (`execute_bash` with `command`, `is_input` and `timeout`;
   `str_replace_editor`, `execute_ipython_cell` with `code`, `think` with `thought`,
   `finish`), `openhands/runtime/utils/bash.py` (the tmux `BashSession`),
   `openhands/events/observation/commands.py` (`CmdOutputMetadata`, the PS1 of JSON, and
-  `to_agent_observation`), `openhands/memory/conversation_memory.py`, and
-  `openhands/runtime/action_execution_server.py` with openhands-aci 0.3.2
+  `to_agent_observation`), `openhands/memory/conversation_memory.py`,
+  `openhands/runtime/base.py` and `openhands/controller/agent_controller.py` (an error of the
+  runtime), and `openhands/runtime/action_execution_server.py` with openhands-aci 0.3.2
   (github.com/OpenHands/openhands-aci, commit 8fc0592b0668, `openhands_aci/editor/editor.py`).
   OpenHands 0.19.0 (commit 3733c646aff0) and 0.20.0 write this form without its last line
   `[Command finished with exit code N]`, which 0.25.0 and 0.62.0 write.
@@ -161,20 +165,39 @@ Files. An editor call (`str_replace_editor`, `str_replace_based_edit_tool`) with
 absolute `path` gives observed footprints on that path: `view` reads (a file or a
 directory), `create` and `undo_edit` write, `str_replace` and `insert` read and write. The
 editors refuse a relative path; such a path gives no footprint, and `unplaced_paths` counts
-it. A call that failed gives no footprint. It failed when the result is the error of the
-editor (`ERROR:\\n` and the message, as OpenHands writes it, or a result with `is_error`),
-or an error of OpenHands (`[Error occurred in processing last action]` as its last line).
-The editors check their arguments and the path before they change a file, with one
-exception: a write that fails (`Ran into <error> while trying to write to <path>`) can
-leave the file cut off, so that error keeps the footprints, unless the error is one with
-which `open` refuses the file before it empties it (`[Errno 2] No such file or directory`,
-`[Errno 13] Permission denied`, `[Errno 20] Not a directory`, `[Errno 21] Is a
-directory`). A call without a result keeps its footprints: the log does not say that it
-failed. A result in another form, such as the traceback of the IPython cell that ran the
-editor of OpenHands 0.13.0, keeps them too. The run attribute `editor` counts the calls by
-command and outcome. The text of a created file is not given to the shell analysis, which
-takes file contents only from shell commands: a later run of the file is analysed as a run
-of a file of unknown content.
+it. Only a refusal of the editor removes the footprints of a call (outcome `failed`): a
+result that starts with `ERROR:\\n` (the error of the editor, as OpenHands writes it), or a
+result with `is_error`. The editors check their arguments and the path before they change a
+file, with one exception: a write that fails (`Ran into <error> while trying to write to
+<path>`) can leave the file cut off, so that error keeps the footprints (`write-failed`),
+unless the error is one with which `open` refuses the file before it empties it (`[Errno 2]
+No such file or directory`, `[Errno 13] Permission denied`, `[Errno 20] Not a directory`,
+`[Errno 21] Is a directory`).
+
+An error of OpenHands, a result whose last line is `[Error occurred in processing last
+action]`, keeps the footprints. OpenHands writes that line after each error, also after an
+error of its runtime, which can come after the action server started the action. The
+outcome is `runtime-error` for the texts of the runtime: `[Runtime (ID=<id>)] Action
+execution failed: <error>` (a 503 or a 504 of its HTTP request, for example), `[Runtime
+(ID=<id>)] Action execution timed out`, `Action execution failed: <error>` and `Action
+execution timed out after <N> seconds.` (OpenHands 0.12.3), and the two texts with which
+the controller of OpenHands 0.62.0 answers an action that has no result when the agent
+stops, without knowledge of what the runtime did (`The action has not been executed due to
+a runtime error. ...`, `Stop button pressed. The action has not been executed.`). It is
+`openhands-error` for any other text. OpenHands 0.12.3 makes its texts a fatal error that
+stops the agent; the SWE-Gym trajectories show them with the error line and with calls
+after them, so the OpenHands that wrote them differs from the release there. A call without
+a result (`no-result`) keeps its footprints too: the log does not say that it failed.
+
+The footprints of a call with the outcome `write-failed`, `runtime-error`,
+`openhands-error` or `no-result` have `{"outcome": "unknown"}` in their `detail`: the
+result does not show what the call did. Their `Footprint.outcome` stays `applied`, so the
+shell analysis and the checks count their writes as changes. A result in another form,
+such as the traceback of the IPython cell that ran the editor of OpenHands 0.13.0, is
+`applied` and keeps the footprints without that detail. The run attribute `editor` counts
+the calls by command and outcome. The text of a created file is not given to the shell
+analysis, which takes file contents only from shell commands: a later run of the file is
+analysed as a run of a file of unknown content.
 
 `execute_ipython_cell`. The code runs in a Jupyter kernel that keeps its names, imports and
 working directory from one cell to the next, and IPython reads `!` lines as shell commands
@@ -189,16 +212,20 @@ what the file held: `messages`; `tool_calls` and `calls_without_result` by tool;
 `unparsed_arguments` and `other_arguments`; `no_command` by reason; `bash_results`, the
 results of `execute_bash` by form (`prompt`, `metadata`, `interrupt`, `other`, and `none`
 for no result); `editor`, the editor calls by command and outcome (`applied`, `failed`,
-`write-failed`, `no-result`); `unplaced_paths`; `cwd_proofs`, the events with a proven start
-directory; and `out_of_step_at`, the `execute_bash` event after which the prompt form proves
-no directory, or None.
+`write-failed`, `runtime-error`, `openhands-error`, `no-result`); `unplaced_paths`;
+`cwd_proofs`, the events with a proven start directory; and `out_of_step_at`, the
+`execute_bash` event after which the prompt form proves no directory, or None.
 
 What the adapter cannot know. OpenHands finds its prompt with a regular expression on the
 output of the shell. A program that prints text of the form of a PS1 makes OpenHands read a
 false prompt, and the message cannot show it. OpenHands strips white space at the end of the
 directory of the prompt form, so a directory whose name ends in white space shows as
-another one. An error of the runtime of OpenHands (`Action execution failed: 504 ...`)
-gives a failed call, also when the runtime ran the action.
+another one. An error of the runtime of OpenHands does not say whether the action ran: the
+footprints of an editor call stay with an unknown outcome, the next `execute_bash` command
+has no proven start, and what a command did before the error is not in the log. OpenHands
+0.62.0 removes a call that has no result from the messages that the model sees
+(`ConversationMemory._filter_unmatched_tool_calls`), so a trajectory made of those messages
+does not show that call.
 """
 
 from __future__ import annotations
@@ -296,10 +323,37 @@ OPEN_ERRORS = (
     "[Errno 20] Not a directory",
     "[Errno 21] Is a directory",
 )
+# The errors of the runtime of OpenHands, which can come after the action server started the
+# action: the remote and the event stream runtime of OpenHands 0.12.3, and the texts that the
+# controller of OpenHands 0.62.0 gives an action that has no result when the agent stops.
+RUNTIME_ID = r"\[Runtime \(ID=[^\n]*?\)\] "
+RUNTIME_ERRORS = re.compile(
+    "|".join(
+        (
+            rf"(?:{RUNTIME_ID})?Action execution failed: .*",
+            rf"{RUNTIME_ID}Action execution timed out",
+            r"Action execution timed out after [0-9.]+ seconds\.",
+            re.escape(
+                "The action has not been executed due to a runtime error. The runtime system may"
+                " have crashed and restarted due to resource constraints. Any previously"
+                " established system state, dependencies, or environment variables may have"
+                " been lost."
+            ),
+            re.escape("Stop button pressed. The action has not been executed."),
+        )
+    ),
+    re.DOTALL,
+)
 APPLIED = "applied"
 FAILED = "failed"
 WRITE_FAILED = "write-failed"
+RUNTIME_ERROR = "runtime-error"
+OPENHANDS_ERROR = "openhands-error"
 NO_RESULT = "no-result"
+# The outcomes of a call whose result does not show what it did to the file. Its footprints
+# stay, with this detail.
+UNKNOWN_OUTCOMES = frozenset({WRITE_FAILED, RUNTIME_ERROR, OPENHANDS_ERROR, NO_RESULT})
+UNKNOWN_DETAIL = {"outcome": "unknown"}
 
 # The results of `execute_bash`.
 FINISHED_LINE = re.compile(r"\n\[Command finished with exit code (-?[0-9]+)\]\Z")
@@ -734,21 +788,27 @@ def editor_outcome(command: str, result: _Result | None) -> str:
     if result is None:
         return NO_RESULT
     body = result.text.removeprefix(OBSERVATION_PREFIX)
-    error = body.removeprefix(EDITOR_ERROR_PREFIX) if body.startswith(EDITOR_ERROR_PREFIX) else None
-    if error is None and result.is_error:
-        error = body
-    if error is not None:
-        write_error = WRITE_ERROR.match(error)
-        if (
-            write_error is None
-            or Effect.WRITE not in EDITOR_EFFECTS.get(command, ())
-            or write_error.group(1).startswith(OPEN_ERRORS)
-        ):
-            return FAILED
-        return WRITE_FAILED
+    if body.startswith(EDITOR_ERROR_PREFIX):
+        return _refusal(command, body.removeprefix(EDITOR_ERROR_PREFIX))
     if body.endswith(OPENHANDS_ERROR_LINE):
-        return FAILED
+        if RUNTIME_ERRORS.fullmatch(body.removesuffix(OPENHANDS_ERROR_LINE)):
+            return RUNTIME_ERROR
+        return OPENHANDS_ERROR
+    if result.is_error:
+        return _refusal(command, body)
     return APPLIED
+
+
+def _refusal(command: str, error: str) -> str:
+    """The outcome of an editor call whose result is the error of the editor."""
+    write_error = WRITE_ERROR.match(error)
+    if (
+        write_error is None
+        or Effect.WRITE not in EDITOR_EFFECTS.get(command, ())
+        or write_error.group(1).startswith(OPEN_ERRORS)
+    ):
+        return FAILED
+    return WRITE_FAILED
 
 
 class _Builder:
@@ -779,6 +839,7 @@ class _Builder:
         status: int | None = None
         reason: str | None = None
         effects: tuple[tuple[str, Effect], ...] = ()
+        detail: dict[str, Any] = {}
         arguments = call.arguments
         if call.name not in MAPPED_TOOLS:
             self.ignored[f"tool:{call.name}"] += 1
@@ -799,7 +860,7 @@ class _Builder:
         elif call.name == BASH:
             command, session, reason = self._bash(call, arguments)
         elif call.name in EDITORS:
-            effects = self._editor(call, arguments)
+            effects, detail = self._editor(call, arguments)
         elif call.name == IPYTHON:
             reason = IPYTHON_CELL
         if reason is not None:
@@ -844,6 +905,7 @@ class _Builder:
                     effect=effect,
                     origin=Origin.OBSERVED,
                     extractor=EXTRACTOR,
+                    detail=dict(detail),
                 )
             )
 
@@ -885,18 +947,21 @@ class _Builder:
             return None, None, None
         return text, f"{BASH}/{self.bash_generation}", None
 
-    def _editor(self, call: _Call, arguments: dict[str, Any]) -> tuple[tuple[str, Effect], ...]:
-        """Return the paths and effects that an editor call had."""
+    def _editor(
+        self, call: _Call, arguments: dict[str, Any]
+    ) -> tuple[tuple[tuple[str, Effect], ...], dict[str, Any]]:
+        """Return the paths and effects that an editor call had, and the detail of each."""
         command, path = arguments.get("command"), arguments.get("path")
         if not isinstance(command, str) or not isinstance(path, str):
             self.counts.other_arguments[call.name] += 1
-            return ()
+            return (), {}
         outcome = editor_outcome(command, call.result)
         self.counts.editor.setdefault(command, Counter())[outcome] += 1
         if outcome == FAILED:
-            return ()
+            return (), {}
         if not path.startswith("/"):
             self.counts.unplaced_paths[call.name] += 1
-            return ()
+            return (), {}
         target = normalise_path(path)
-        return tuple((target, effect) for effect in EDITOR_EFFECTS.get(command, ()))
+        effects = tuple((target, effect) for effect in EDITOR_EFFECTS.get(command, ()))
+        return effects, UNKNOWN_DETAIL if outcome in UNKNOWN_OUTCOMES else {}

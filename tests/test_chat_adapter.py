@@ -31,7 +31,18 @@ SIGINT = "[SIGINT was sent to interrupt the command.]"
 INTERRUPTED = (
     f"OBSERVATION:\nctrl+c\r\n^C\r\n\r\n\r\n{SIGINT}\n[Command finished with exit code 130]"
 )
-RUNTIME_ERROR = "OBSERVATION:\n[Runtime] failed: 504\n[Error occurred in processing last action]"
+ERROR_LINE = "\n[Error occurred in processing last action]"
+RUNTIME = "[Runtime (ID=rt-1)] "
+GATEWAY_TIMEOUT = (
+    f"{RUNTIME}Action execution failed: 504 Server Error: Gateway Timeout for url:"
+    " http://runtime.example/execute_action"
+)
+UNAVAILABLE = (
+    f"{RUNTIME}Action execution failed: 503 Server Error: Service Unavailable for url:"
+    " http://runtime.example/execute_action"
+)
+TIMED_OUT = f"{RUNTIME}Action execution timed out"
+RUNTIME_ERROR = f"OBSERVATION:\n{GATEWAY_TIMEOUT}{ERROR_LINE}"
 
 
 def call(call_id: str, name: str, content: str | None = None, **arguments: Any) -> dict[str, Any]:
@@ -398,6 +409,7 @@ def test_a_user_other_than_root_has_a_dollar_prompt(tmp_path: Path) -> None:
         "OBSERVATION:\nsleep 99\r\nstill running\n[Command finished with exit code -1]",
         prompt_result("sleep 99", "", REPO, -1),
         RUNTIME_ERROR,
+        f"OBSERVATION:\n{TIMED_OUT}{ERROR_LINE}",
         f"OBSERVATION:\nsleep 99\r\n{SIGINT}\n[Command finished with exit code -1]",
         f"OBSERVATION:\nsleep 99\r\n{SIGINT}\n[Command finished with exit code 0]",
         None,
@@ -705,8 +717,16 @@ def test_an_editor_call_that_ran_gives_observed_footprints(
     [
         ("OBSERVATION:\nERROR:\nThe path /x does not exist.", False, "failed", False),
         ("ERROR:\nNo replacement was performed.", False, "failed", False),
+        (f"ERROR:\nNo replacement was performed.{ERROR_LINE}", False, "failed", False),
         ("No replacement was performed.", True, "failed", False),
-        (RUNTIME_ERROR, False, "failed", False),
+        (RUNTIME_ERROR, False, "runtime-error", True),
+        (RUNTIME_ERROR, True, "runtime-error", True),
+        (
+            f"Action run_ipython is not supported in the current runtime.{ERROR_LINE}",
+            True,
+            "openhands-error",
+            True,
+        ),
         (
             "ERROR:\nRan into [Errno 28] No space left on device while trying to write to /x",
             False,
@@ -751,14 +771,79 @@ def test_an_editor_call_that_ran_gives_observed_footprints(
         ),
         (None, False, "no-result", True),
         ("[Code executed successfully with no output]", False, "applied", True),
+        (GATEWAY_TIMEOUT, False, "applied", True),
     ],
 )
-def test_an_editor_call_that_failed_gives_no_footprint(
+def test_only_a_refusal_of_the_editor_removes_its_footprints(
     tmp_path: Path, text: str | None, is_error: bool, outcome: str, kept: bool
 ) -> None:
     bundle = editor(tmp_path, "str_replace_editor", "create", text, is_error=is_error)
     assert bool(bundle.footprints) is kept
     assert bundle.run.attributes["editor"] == {"create": {outcome: 1}}
+    unknown = outcome in {"write-failed", "runtime-error", "openhands-error", "no-result"}
+    detail = {"outcome": "unknown"} if unknown else {}
+    assert all(f.detail == detail and f.outcome == "applied" for f in bundle.footprints)
+
+
+@pytest.mark.parametrize("command", ["create", "str_replace", "view"])
+@pytest.mark.parametrize(
+    ("text", "outcome"),
+    [
+        (GATEWAY_TIMEOUT, "runtime-error"),
+        (UNAVAILABLE, "runtime-error"),
+        (TIMED_OUT, "runtime-error"),
+        ("Action execution failed: Server error '500 Internal Server Error'", "runtime-error"),
+        ("Action execution failed: ", "runtime-error"),
+        ("Action execution timed out after 120 seconds.", "runtime-error"),
+        (
+            "The action has not been executed due to a runtime error. The runtime system may have"
+            " crashed and restarted due to resource constraints. Any previously established"
+            " system state, dependencies, or environment variables may have been lost.",
+            "runtime-error",
+        ),
+        ("Stop button pressed. The action has not been executed.", "runtime-error"),
+        (f"{TIMED_OUT} after 120 seconds.", "openhands-error"),
+        ("Action execution timed out", "openhands-error"),
+        ("Action execution timed out after 120 seconds", "openhands-error"),
+        (f"Note: {GATEWAY_TIMEOUT}", "openhands-error"),
+        ("The action has not been executed.", "openhands-error"),
+    ],
+)
+def test_an_error_of_the_runtime_keeps_the_footprints_of_an_editor_call(
+    tmp_path: Path, command: str, text: str, outcome: str
+) -> None:
+    bundle = trajectory(
+        tmp_path,
+        call("a", "str_replace_editor", command=command, path=f"{REPO}/a.py"),
+        result("a", f"OBSERVATION:\n{text}{ERROR_LINE}"),
+    )
+    effects = {"create": ["write"], "str_replace": ["read", "write"], "view": ["read"]}[command]
+    assert footprints(bundle) == [
+        ("call/2/0", "file://agent/workspace/repo/a.py", effect) for effect in effects
+    ]
+    assert all(f.detail == {"outcome": "unknown"} for f in bundle.footprints)
+    assert bundle.run.attributes["editor"] == {command: {outcome: 1}}
+
+
+@pytest.mark.parametrize(
+    ("text", "opaque"),
+    [(RUNTIME_ERROR, True), ("OBSERVATION:\nERROR:\nInvalid `path` parameter.", False)],
+)
+def test_the_write_of_an_editor_call_with_a_runtime_error_is_a_change(
+    tmp_path: Path, text: str, opaque: bool
+) -> None:
+    script = f"{REPO}/t.sh"
+    bundle = infer_shell_footprints(
+        trajectory(
+            tmp_path,
+            call("a", "execute_bash", command=f"echo true > {script}"),
+            result("a", prompt_result(f"echo true > {script}", "", REPO)),
+            call("b", "str_replace_editor", command="create", path=script, file_text="rm -rf /"),
+            result("b", text),
+            call("c", "execute_bash", command=f"sh {script}"),
+        )
+    )
+    assert ("call/6/0" in labels(bundle, OPAQUE_LABEL)) is opaque
 
 
 def test_a_write_error_of_a_view_is_a_failure(tmp_path: Path) -> None:
