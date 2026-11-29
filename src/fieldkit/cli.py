@@ -87,6 +87,20 @@ ProfilesOption = Annotated[
 ]
 
 
+def _runs_of(store: Path, run: str | None) -> list[str]:
+    """The runs a command reads: all runs of the store, or the one that `--run` names.
+
+    A run that the store does not hold is refused, since a typo would otherwise read as a
+    run with nothing in it.
+    """
+    stored = Store(store).run_ids()
+    if run is None:
+        return stored
+    if run not in stored:
+        raise typer.BadParameter(f"the store {store} holds no run {run!r}", param_hint="--run")
+    return [run]
+
+
 DEBUG_VARIABLE = "FIELDKIT_DEBUG"
 
 
@@ -211,7 +225,7 @@ def reanalyse(
     anything, unless `--forget-profiles` is given.
     """
     target = Store(store)
-    run_ids = [run] if run is not None else target.run_ids()
+    run_ids = _runs_of(store, run)
     if not run_ids:
         raise typer.BadParameter(f"the store {store} holds no runs", param_hint="--store")
     declared = load_profiles(profiles) if profiles else NO_PROFILES
@@ -253,6 +267,7 @@ def coverage_command(
     runs: Annotated[int, typer.Option("--runs", help="Runs to print, least read first.")] = 10,
 ) -> None:
     """Show how much of the runs the analysis can read, and why it cannot read the rest."""
+    _runs_of(store, run)
     found = coverage(Store(store), run_id=run)
     typer.echo(f"{found.runs} runs, {found.actors} actors, {found.events} events")
     for kind, count in found.events_by_kind.items():
@@ -377,14 +392,19 @@ def coupling(
     ] = False,
 ) -> None:
     """List the groups of actors that a shared resource couples, per run."""
+    scanned = _runs_of(store, None)
     with Store(store).connect() as connection:
         groups = coupling_groups(connection, include_declared=not undeclared_only)
-    for group in groups:
-        if len(group.actors) < 2:
-            continue
+    coupled = [group for group in groups if len(group.actors) >= 2]
+    for group in coupled:
         typer.echo(f"{group.run_id}\t{len(group.actors)} actors\t{', '.join(group.actors)}")
         for resource in group.resources:
             typer.echo(f"    {resource.basis.value}\t{resource.resource}")
+    runs_with = len({group.run_id for group in coupled})
+    typer.echo(
+        f"{_count(len(coupled), 'group')} of coupled actors in {runs_with} of"
+        f" {_count(len(scanned), 'run')}"
+    )
 
 
 @app.command()
@@ -409,6 +429,8 @@ def overdraw(
         )
         if use.determinate:
             typer.echo(f"    contributors: {', '.join(use.contributors) or '-'}")
+    overdrawn = sum(use.displaced > 0 for use in uses)
+    typer.echo(f"{overdrawn} of {_count(len(uses), 'limited pool')} overdrawn")
 
 
 def _overdraw_verdict(use: PoolUse) -> str:
@@ -458,6 +480,7 @@ def transfers(
     show: Annotated[int, typer.Option("--show", help="Transfers to print for each run.")] = 0,
 ) -> None:
     """List, per run, which actors read files that other actors wrote."""
+    scanned = _runs_of(store, run)
     read_origins = tuple(reads) if reads else tuple(Origin)
     scan = scan_transfers(Store(store), read_origins=read_origins, run_id=run)
     by_run: dict[str, list[int]] = {}
@@ -484,6 +507,10 @@ def transfers(
                 f"{transfer.reader} (event {transfer.read_event})\t{transfer.resource}"
                 f"\t{', '.join(marks)}"
             )
+    typer.echo(
+        f"{_count(len(scan.transfers), 'transfer')} in {len(by_run)} of"
+        f" {_count(len(scanned), 'run')}"
+    )
     if scan.unfollowed_pattern_writes:
         typer.echo(f"writes to a pattern, not followed: {scan.unfollowed_pattern_writes}")
     if scan.directory_writes:
@@ -525,6 +552,7 @@ def trace(
     """Follow the file transfers of a run from seed events, or back from one event."""
     if bool(seeds or seed_files) == (to is not None):
         raise typer.BadParameter("give --from or --from-file, or give --to, and not both")
+    _runs_of(store, run)
     read_origins = tuple(reads) if reads else tuple(Origin)
     if to is not None:
         _echo_backward(

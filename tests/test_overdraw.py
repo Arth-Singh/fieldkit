@@ -2,8 +2,10 @@ from pathlib import Path
 
 import pytest
 from builders import Touch, make_run
+from typer.testing import CliRunner
 
 from fieldkit.checks.coupling import check_overdraw_against_replay
+from fieldkit.cli import app
 from fieldkit.crossrun.overdraw import PoolUse, pool_uses
 from fieldkit.model import Effect, Outcome, ResourceKind, RunBundle
 from fieldkit.store import Store
@@ -202,4 +204,44 @@ def test_overdraw_is_compared_with_replay_in_verdict_contributors_and_amount(
     assert [(m.run_id, m.predicted, m.expected) for m in report.contributor_mismatches] == wrong
     assert [(m.run_id, m.predicted, m.observed) for m in report.amount_mismatches] == [
         ("wrong", 2.0, 5.0)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("arguments", "lines"),
+    [
+        ([], ["0 of 2 limited pools overdrawn"]),
+        (
+            ["--all"],
+            [
+                "fits\tpool://ops",
+                "    contributors: -",
+                "fits-too\tpool://ops",
+                "    contributors: -",
+                "0 of 2 limited pools overdrawn",
+            ],
+        ),
+    ],
+)
+def test_the_command_counts_the_limited_pools_also_when_none_is_overdrawn(
+    tmp_path: Path, arguments: list[str], lines: list[str]
+) -> None:
+    store = Store(tmp_path)
+    store.write_run(pool_run("fits", draws(a=1), limit=LIMIT))
+    store.write_run(pool_run("fits-too", draws(b=2), limit=LIMIT))
+    result = CliRunner().invoke(app, ["overdraw", "--store", str(tmp_path), *arguments])
+    assert result.exit_code == 0, result.output
+    assert [line.split("\tgranted")[0] for line in result.output.splitlines()] == lines
+
+
+def test_the_command_lists_an_overdrawn_pool_and_counts_it(tmp_path: Path) -> None:
+    store = Store(tmp_path)
+    store.write_run(pool_run("r", draws(a=2, b=2), limit=LIMIT))
+    result = CliRunner().invoke(app, ["overdraw", "--store", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines() == [
+        "r\tpool://ops\tgranted 4 of 10 (2 free)\trefused 0\tdisplaced 2 of 8 reserved"
+        "\tcomposition",
+        "    contributors: a, b",
+        "1 of 1 limited pool overdrawn",
     ]

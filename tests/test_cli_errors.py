@@ -41,6 +41,29 @@ def test_a_command_that_reads_a_store_refuses_a_folder_without_one(
     assert "holds no fieldkit store" in output
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["coverage"],
+        ["transfers"],
+        ["reanalyse"],
+        ["trace", "--from", "0"],
+        ["trace", "--to", "0"],
+    ],
+)
+def test_a_command_refuses_a_run_that_the_store_does_not_hold(
+    tmp_path: Path, command: list[str]
+) -> None:
+    store = tmp_path / "store"
+    ingested, _ = invoke(
+        "ingest", "inspect", str(INSPECT_LOG), "--run-id", "r1", "--store", str(store)
+    )
+    assert ingested == 0
+    code, output = invoke(*command, "--run", "r2", "--store", str(store))
+    assert code == 2
+    assert "holds no run 'r2'" in output
+
+
 def test_an_unknown_adapter_is_a_usage_error(tmp_path: Path) -> None:
     code, output = invoke("ingest", "nosuch", str(tmp_path), "--run-id", "r", "--store", "s")
     assert code == 2

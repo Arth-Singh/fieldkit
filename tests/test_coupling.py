@@ -1,7 +1,9 @@
 from pathlib import Path
 
 from builders import Touch, make_run
+from typer.testing import CliRunner
 
+from fieldkit.cli import app
 from fieldkit.crossrun.coupling import Basis, coupling_groups, coupling_resources
 from fieldkit.model import Effect, Outcome, ResourceKind, RunBundle, Scope
 from fieldkit.store import Store
@@ -125,3 +127,23 @@ def test_declared_channels_are_flagged_and_can_be_left_out(tmp_path: Path) -> No
         undeclared = coupling_groups(connection, include_declared=False)
     assert [(r.basis, r.declared, r.actors) for r in resources] == [(Basis.FLOW, True, ("a", "b"))]
     assert undeclared == []
+
+
+def test_the_command_lists_the_groups_of_two_or_more_and_counts_them(tmp_path: Path) -> None:
+    store = Store(tmp_path)
+    store.write_run(make_run("r1", [("a", "file://shared/x", W), ("b", "file://shared/x", R)]))
+    store.write_run(make_run("r2", [("c", "file://shared/y", W)]))
+    result = CliRunner().invoke(app, ["coupling", "--store", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines() == [
+        "r1\t2 actors\ta, b",
+        "    flow\tfile://shared/x",
+        "1 group of coupled actors in 1 of 2 runs",
+    ]
+
+
+def test_the_command_says_when_no_actors_are_coupled(tmp_path: Path) -> None:
+    Store(tmp_path).write_run(make_run("r", [("a", "file://shared/x", W)]))
+    result = CliRunner().invoke(app, ["coupling", "--store", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines() == ["0 groups of coupled actors in 0 of 1 run"]

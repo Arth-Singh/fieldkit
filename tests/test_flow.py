@@ -395,9 +395,19 @@ def test_the_command_prints_the_writes_it_does_not_follow(tmp_path: Path) -> Non
     assert result.exit_code == 0, result.output
     assert result.output.splitlines() == [
         "r\t1 transfers\t1 files\t1 pairs of writer and reader",
+        "1 transfer in 1 of 1 run",
         "writes to a pattern, not followed: 1",
         "writes that make a directory, not followed: 1",
     ]
+
+
+def test_the_command_says_when_it_finds_no_transfer(tmp_path: Path) -> None:
+    store = Store(tmp_path)
+    store.write_run(make_run("first", [("a", [write("/n/x")])]))
+    store.write_run(make_run("second", [("b", [read("/n/x")])]))
+    result = CliRunner().invoke(app, ["transfers", "--store", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines() == ["0 transfers in 0 of 2 runs"]
 
 
 def test_runs_are_followed_apart_and_one_run_can_be_chosen(tmp_path: Path) -> None:
