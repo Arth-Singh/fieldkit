@@ -13,8 +13,11 @@ checks, in order:
    violations table is there exactly when the summary lists rules.
 3. References. Every row names a run, an actor and an event that the tables hold, with the
    same sequence number; ids are unique; the times are the ones the ledger's mode allows.
-4. Counts. Every count of the ledger (`counts`, `totals`) and of `results/summary.json` is
-   the count that the tables give (`fieldkit.evidence.layout.recount_runs`).
+4. Counts. Every count of the ledger (`counts`, `totals`, `not_checkable`, `not_counted`)
+   and of `results/summary.json` is the count that the tables give
+   (`fieldkit.evidence.layout.recount_runs`, `ledger_limits`). The ledger's account of the
+   columns (`pseudonymised`, `kept`, `timed`, `derived`, `withheld`) is the one of this
+   version (`ledger_columns`).
 5. Transfers. The transfers that are not through a pattern are recomputed from the
    tables with the transfer scan of `fieldkit.crossrun.flow`, and must be the same rows.
    A transfer through a pattern must name an applied read through a pattern of its
@@ -57,6 +60,8 @@ from fieldkit.evidence.layout import (
     Times,
     connect_package,
     coupling_tables,
+    ledger_columns,
+    ledger_limits,
     package_digest,
     recount_runs,
     recount_summary,
@@ -128,6 +133,9 @@ def verify_package(root: Path, openings: Sequence[Path] = ()) -> Verification:
         _check_times(package, ledger.get("times"), failures)
         recounted = recount_runs(package, rules=rules is not None)
         _check_ledger(ledger, recounted, failures)
+        described = ledger_columns() | ledger_limits(package, rules=rules is not None)
+        for part, expected in described.items():
+            _compare_values(f"{LEDGER}: {part}", ledger.get(part), expected, failures)
         try:
             scan_rows, unfollowed, directory_writes = _recompute_transfers(package)
         except ValueError as error:

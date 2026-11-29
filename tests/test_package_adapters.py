@@ -13,8 +13,10 @@ from test_ingest_cli import INSPECT_LOG
 from test_source_digest import invoke, stored_digests
 
 from fieldkit import adapters
+from fieldkit.adapters.chat import LABEL_IGNORED as CHAT_IGNORED
 from fieldkit.evidence.digest import tree_digest
 from fieldkit.evidence.layout import (
+    COUNTS_IN_ATTRIBUTES,
     DERIVED,
     FAMILY_PATTERN,
     KEPT,
@@ -145,3 +147,28 @@ def test_the_package_of_every_adapter_holds_no_name_or_text_of_the_store(
         if not any(secret in word for word in (keys if where.endswith(".json") else allowed))
     ]
     assert leaks == []
+
+
+def test_the_ledger_names_the_runs_whose_ignored_input_stays_in_run_attributes(
+    ingested: dict[str, Any],
+) -> None:
+    assert set(COUNTS_IN_ATTRIBUTES) <= set(adapters.available())
+    found = json.loads((ingested["package"] / LEDGER).read_text())
+    gap = found["not_counted"]["ignored_input_in_run_attributes"]
+    assert gap["runs_by_adapter"] == dict.fromkeys(sorted(COUNTS_IN_ATTRIBUTES), 1)
+
+
+def test_the_ledger_counts_what_the_chat_adapter_ignored(ingested: dict[str, Any]) -> None:
+    with Store(ingested["store"]).connect() as connection:
+        values = [
+            json.loads(value)
+            for (value,) in connection.execute(
+                "SELECT value FROM annotations WHERE label = ?", [CHAT_IGNORED]
+            ).fetchall()
+        ]
+    assert values
+    chat = pseudonym(ingested["key"], Kind.RUN, run_id("chat"))
+    entries = json.loads((ingested["package"] / LEDGER).read_text())["runs"]
+    stated = next(entry["stated"] for entry in entries if entry["run"] == chat)
+    expected = sum(sum(value.values()) for value in values)
+    assert stated["ignored_input"][CHAT_IGNORED] == {"records": expected}

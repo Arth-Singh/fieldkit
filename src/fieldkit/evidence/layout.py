@@ -229,6 +229,67 @@ WITHHELD: dict[str, tuple[str, ...]] = {
 }
 
 
+# The adapters that count input they left out in run attributes, which a package withholds
+# because attributes can hold paths. The ledger names the runs whose counts it lacks.
+COUNTS_IN_ATTRIBUTES = ("chat", "claude-code-session", "codex-session", "inspect")
+
+
+def ledger_columns() -> dict[str, Any]:
+    """The part of the ledger that says how the package treats each column of the store."""
+    return {
+        "pseudonymised": {
+            f"{table}.{column}": kind.value
+            for table, columns in PSEUDONYMISED.items()
+            for column, kind in columns.items()
+        },
+        "kept": {table: list(columns) for table, columns in KEPT.items()},
+        "timed": {table: list(columns) for table, columns in TIMED.items()},
+        "derived": dict(DERIVED),
+        "withheld": {table: list(columns) for table, columns in WITHHELD.items() if columns},
+    }
+
+
+def ledger_limits(package: duckdb.DuckDBPyConnection, *, rules: bool) -> dict[str, Any]:
+    """The part of the ledger that names what a reader cannot check and what it does not count.
+
+    Each limit gives the number of rows or runs it concerns, from the package tables.
+    """
+    found = package.execute(
+        "SELECT count(*) FILTER (WHERE through_pattern) FROM transfers"
+    ).fetchone()
+    not_checkable: dict[str, Any] = {
+        "stated": "the digests of the raw inputs and the counts of ignored input are what"
+        " the store holds; the tables do not hold them",
+        "transfers_through_a_pattern": {
+            "transfers": found[0] if found else 0,
+            "checked": "against their footprints, not recomputed: the pattern and the names"
+            " it matches are pseudonyms",
+        },
+    }
+    if rules:
+        found = package.execute("SELECT count(*) FROM violations").fetchone()
+        not_checkable["violations"] = {
+            "violations": found[0] if found else 0,
+            "checked": "against the events, not recomputed: the rule text is withheld and"
+            " summary.json gives the SHA-256 of the rule file",
+        }
+    listed = ", ".join(f"'{adapter}'" for adapter in COUNTS_IN_ATTRIBUTES)
+    runs = dict(
+        package.execute(
+            f"SELECT adapter, count(*) FROM runs WHERE adapter IN ({listed})"
+            " GROUP BY adapter ORDER BY adapter"
+        ).fetchall()
+    )
+    not_counted = {
+        "ignored_input_in_run_attributes": {
+            "what": "the counts of input that the adapter left out and keeps in the run"
+            " attributes, which the package withholds",
+            "runs_by_adapter": runs,
+        }
+    }
+    return {"not_checkable": not_checkable, "not_counted": not_counted}
+
+
 # The columns of the package that hold pseudonyms of each kind: (view, column, is a list).
 PACKAGE_NAMES: dict[Kind, tuple[tuple[str, str, bool], ...]] = {
     Kind.RUN: (

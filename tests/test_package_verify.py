@@ -205,6 +205,35 @@ def test_a_run_twice_in_the_ledger_fails(package: Path) -> None:
     assert failures(package) == [f"{LEDGER}: a run occurs more than once, or an entry is no run"]
 
 
+@pytest.mark.parametrize(
+    ("part", "change"),
+    [
+        (
+            "not_checkable",
+            lambda ledger: ledger["not_checkable"]["transfers_through_a_pattern"].update(
+                transfers=3
+            ),
+        ),
+        ("not_checkable", lambda ledger: ledger["not_checkable"].pop("violations")),
+        (
+            "not_counted",
+            lambda ledger: ledger["not_counted"]["ignored_input_in_run_attributes"][
+                "runs_by_adapter"
+            ].update(inspect=1),
+        ),
+        ("withheld", lambda ledger: ledger["withheld"]["events"].remove("command")),
+        ("pseudonymised", lambda ledger: ledger["pseudonymised"].pop("events.operation")),
+    ],
+    ids=["pattern count", "violations limit", "attribute runs", "withheld", "pseudonymised"],
+)
+def test_a_changed_account_of_the_ledger_fails(
+    package: Path, part: str, change: Callable[[Any], None]
+) -> None:
+    edit_json(package, LEDGER, change)
+    found = failures(package)
+    assert len(found) == 1 and found[0].startswith(f"{LEDGER}: {part}: "), found
+
+
 def test_a_changed_total_fails(package: Path) -> None:
     edit_json(package, LEDGER, lambda ledger: ledger["totals"].update(events=17))
     assert failures(package) == [f"{LEDGER}: totals: events is 17, the tables give 16"]

@@ -21,8 +21,12 @@ release and a reader can check without the store and without the key:
   The rule text stays out: a query names the operations and resources of the setup.
 - `ledger.json`: per run, the counts that the tables give (`counts`), and what the store
   states that the tables do not hold (`stated`): the digest of the raw inputs, or that
-  they are not committed, and the counts of input the adapter ignored. It lists every
-  withheld column by name, every pseudonymised column with its kind, and the times mode.
+  they are not committed, and the counts of input the adapter ignored that its
+  annotations hold. It lists every withheld column by name, every pseudonymised column
+  with its kind, and the times mode. `not_checkable` names, with their counts, the rows
+  that a reader checks only in part; `not_counted` names the runs whose adapter keeps
+  further counts of ignored input in run attributes, which the package withholds because
+  attributes can hold paths (`COUNTS_IN_ATTRIBUTES` in `fieldkit.evidence.layout`).
 - `manifest.json`: the fieldkit version, the design version, the creation time, the size
   and SHA-256 of every other file, and the package digest over all of them.
 
@@ -41,9 +45,10 @@ through a pattern, every violation and every footprint names rows that exist; an
 opening of a name that the assessor discloses.
 
 Limits: the reader takes `stated` on trust, and a transfer through a pattern is checked
-against the footprints, not recomputed: the pattern itself is a pseudonym. The limits of
-the pseudonyms are in `fieldkit.evidence.pseudonym`; the digest of public raw inputs links
-a pseudonymous run to the public run it came from.
+against the footprints, not recomputed: the pattern itself is a pseudonym. Adapter and
+extractor names and rule ids stay readable, so a lab checks them before it shares a
+package. The limits of the pseudonyms are in `fieldkit.evidence.pseudonym`; the digest of
+public raw inputs links a pseudonymous run to the public run it came from.
 """
 
 from __future__ import annotations
@@ -66,6 +71,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 import fieldkit
+from fieldkit.adapters.chat import LABEL_IGNORED as LABEL_CHAT_IGNORED
 from fieldkit.adapters.inspect_log import LABEL_NO_COMMAND
 from fieldkit.adapters.swarmform import LABEL_INCOMPLETE_TRACES, LABEL_TRACE_COUNTS
 from fieldkit.adapters.swarmharm import LABEL_REFUSAL_POOL_UNKNOWN
@@ -74,9 +80,7 @@ from fieldkit.coverage import coverage
 from fieldkit.crossrun.flow import FlowScan, scan_transfers
 from fieldkit.evidence.digest import SOURCE_DIGEST_LABEL, TreeDigest
 from fieldkit.evidence.layout import (
-    DERIVED,
     FAMILY_PATTERN,
-    KEPT,
     LEDGER,
     LEDGER_FORMAT,
     OPENINGS_FORMAT,
@@ -85,13 +89,13 @@ from fieldkit.evidence.layout import (
     SCHEMAS,
     SUMMARY,
     TEXT,
-    TIMED,
     TIMESTAMP,
-    WITHHELD,
     Times,
     add_counts,
     connect_package,
     coupling_tables,
+    ledger_columns,
+    ledger_limits,
     recount_runs,
     recount_summary,
     totals,
@@ -146,6 +150,7 @@ def _incomplete_traces(value: Any) -> dict[str, int]:
 # their counts, under keys that this code fixes; never the keys or the text of the value.
 IGNORED_INPUT: dict[str, Callable[[Any], dict[str, int]]] = {
     LABEL_IGNORED: lambda value: {"records": _total(LABEL_IGNORED, value)},
+    LABEL_CHAT_IGNORED: lambda value: {"records": _total(LABEL_CHAT_IGNORED, value)},
     LABEL_TRACE_COUNTS: _trace_counts,
     LABEL_INCOMPLETE_TRACES: _incomplete_traces,
     LABEL_NO_COMMAND: lambda value: {"events": 1},
@@ -274,8 +279,9 @@ def _write_package(
             rules=rule_summary,
         )
         counts = recount_runs(package, rules=rules is not None)
+        limits = ledger_limits(package, rules=rules is not None)
     _check_against_coverage(store, counts, names)
-    ledger = _ledger(counts, stated, times)
+    ledger = _ledger(counts, stated, times, limits)
     write_json(root / SUMMARY, summary)
     write_json(root / LEDGER, ledger)
     total: dict[str, Any] = ledger["totals"]
@@ -573,27 +579,14 @@ def _ledger(
     counts: Mapping[str, Mapping[str, Any]],
     stated: Mapping[str, Mapping[str, Any]],
     times: Times,
+    limits: Mapping[str, Any],
 ) -> dict[str, Any]:
     return {
         "format": LEDGER_FORMAT,
         "design": DESIGN,
         "times": times.value,
-        "pseudonymised": {
-            f"{table}.{column}": kind.value
-            for table, columns in PSEUDONYMISED.items()
-            for column, kind in columns.items()
-        },
-        "kept": {table: list(columns) for table, columns in KEPT.items()},
-        "timed": {table: list(columns) for table, columns in TIMED.items()},
-        "derived": DERIVED,
-        "withheld": {table: list(columns) for table, columns in WITHHELD.items() if columns},
-        "not_checkable": [
-            "stated: the digests of the raw inputs and the counts of ignored input are what"
-            " the store holds; the tables do not hold them",
-            "transfers through a pattern: checked against the footprints, not recomputed",
-            "violations: checked against the events, not recomputed; the rule text is"
-            " withheld and summary.json gives the SHA-256 of the rule file",
-        ],
+        **ledger_columns(),
+        **limits,
         "runs": [
             {"run": run_id, "counts": counts[run_id], "stated": stated[run_id]} for run_id in counts
         ],

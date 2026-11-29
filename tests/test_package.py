@@ -295,6 +295,19 @@ def test_the_ledger_states_the_inputs_and_the_ignored_input(
         assert counts["unparsed"] == 0
 
 
+def test_the_ledger_counts_what_a_reader_cannot_check(made: dict[str, Any], tmp_path: Path) -> None:
+    package = build(made, tmp_path / "package")
+    found = ledger(package)
+    patterned = found["not_checkable"]["transfers_through_a_pattern"]["transfers"]
+    rows = table(package, "results/transfers.parquet")
+    assert patterned == sum(row["through_pattern"] for row in rows) == 2
+    assert found["not_checkable"]["violations"]["violations"] == 4
+    # The fixture's adapter keeps no counts in run attributes.
+    assert found["not_counted"]["ignored_input_in_run_attributes"]["runs_by_adapter"] == {}
+    without = build(made, tmp_path / "without", rules=False)
+    assert "violations" not in ledger(without)["not_checkable"]
+
+
 def test_the_violations_of_the_rules_are_kept_with_pseudonyms(
     made: dict[str, Any], tmp_path: Path
 ) -> None:
