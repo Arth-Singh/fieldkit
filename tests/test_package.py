@@ -433,7 +433,7 @@ def test_the_package_commands_write_a_package_and_openings(
         ],
     )
     assert opened.exit_code == 0, opened.output
-    assert opened.output == f"wrote 1 openings of actor names to {openings}\n"
+    assert opened.output == f"wrote 1 actor opening to {openings}\n"
     again = CliRunner().invoke(
         app,
         [

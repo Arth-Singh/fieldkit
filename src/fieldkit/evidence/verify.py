@@ -314,7 +314,7 @@ def _check_references(package: duckdb.DuckDBPyConnection, failures: list[str]) -
         found = package.execute(query).fetchone()
         number = found[0] if found else 0
         if number:
-            failures.append(f"tables: {number} {problem}")
+            failures.append(f"tables: {problem}: {number}")
     pattern = PSEUDONYM_PATTERN.pattern
     for kind, columns in PACKAGE_NAMES.items():
         for view, column, is_list in columns:
@@ -326,7 +326,7 @@ def _check_references(package: duckdb.DuckDBPyConnection, failures: list[str]) -
             found = package.execute(f"SELECT count(*) FROM {view} WHERE {condition}").fetchone()
             if found and found[0]:
                 failures.append(
-                    f"tables: {found[0]} rows of {view} whose {column} is no {kind} pseudonym"
+                    f"tables: rows of {view} whose {column} is no {kind} pseudonym: {found[0]}"
                 )
 
 
@@ -339,7 +339,7 @@ def _check_times(package: duckdb.DuckDBPyConnection, mode: Any, failures: list[s
             "SELECT (SELECT count(ts) FROM events) + (SELECT count(started_at) FROM runs)"
         ).fetchone()
         if found and found[0]:
-            failures.append(f"tables: {found[0]} times in a package whose times are dropped")
+            failures.append(f"tables: times in a package whose times are dropped: {found[0]}")
     if mode == Times.RELATIVE.value:
         found = package.execute(
             """
@@ -349,8 +349,8 @@ def _check_times(package: duckdb.DuckDBPyConnection, mode: Any, failures: list[s
         ).fetchone()
         if found and found[0]:
             failures.append(
-                f"tables: {found[0]} runs whose first event is not at time 0, in a package"
-                " whose times are relative"
+                "tables: runs whose first event is not at time 0, in a package whose times are"
+                f" relative: {found[0]}"
             )
 
 
@@ -449,12 +449,12 @@ def _compare_rows(
     missing = Counter(expected) - Counter(stated)
     if extra:
         failures.append(
-            f"results: {sum(extra.values())} {what} that the tables do not give,"
+            f"results: {what} that the tables do not give: {sum(extra.values())},"
             f" such as {next(iter(extra))}"
         )
     if missing:
         failures.append(
-            f"results: {sum(missing.values())} {what} that the tables give are missing,"
+            f"results: {what} that the tables give, missing: {sum(missing.values())},"
             f" such as {next(iter(missing))}"
         )
 
@@ -482,13 +482,13 @@ def _check_pattern_transfers(package: duckdb.DuckDBPyConnection, failures: list[
     total, without_read, without_write = found if found else (0, 0, 0)
     if without_read:
         failures.append(
-            f"results: {without_read} transfers through a pattern whose reader has no applied"
-            " read through a pattern in that event"
+            "results: transfers through a pattern whose reader has no applied read through a"
+            f" pattern in that event: {without_read}"
         )
     if without_write:
         failures.append(
-            f"results: {without_write} transfers through a pattern whose writer has no applied"
-            " write of the file in that event"
+            "results: transfers through a pattern whose writer has no applied write of the file"
+            f" in that event: {without_write}"
         )
     return int(total)
 

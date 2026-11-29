@@ -286,7 +286,7 @@ def digest(
     the store was made from. The rule is in `fieldkit.evidence.digest`.
     """
     found = tree_digest(location)
-    typer.echo(f"{found.digest}\t{found.files} files\t{found.bytes} bytes")
+    typer.echo(f"{found.digest}\t{_count(found.files, 'file')}\t{_count(found.bytes, 'byte')}")
 
 
 @app.command("package-key")
@@ -334,11 +334,15 @@ def package_command(
     """
     made = build_package(Store(store), key, out, times=times, rules=rules)
     typer.echo(
-        f"{made.path}: {made.runs} runs, {made.events} events, {made.footprints} footprints,"
-        f" {made.transfers} transfers, {made.coupling_groups} coupling groups"
-        + ("" if made.violations is None else f", {made.violations} violations")
+        f"{made.path}: {_count(made.runs, 'run')}, {_count(made.events, 'event')},"
+        f" {_count(made.footprints, 'footprint')}, {_count(made.transfers, 'transfer')},"
+        f" {_count(made.coupling_groups, 'coupling group')}"
+        + ("" if made.violations is None else f", {_count(made.violations, 'violation')}")
     )
-    typer.echo(f"  {made.files} files, {made.bytes} bytes, package digest {made.digest}")
+    typer.echo(
+        f"  {_count(made.files, 'file')}, {_count(made.bytes, 'byte')},"
+        f" package digest {made.digest}"
+    )
 
 
 @app.command("package-open")
@@ -359,7 +363,7 @@ def package_open(
         raise typer.BadParameter(f"{out} exists; give a new file", param_hint="--out")
     openings = open_names(Store(store), key, kind, names)
     out.write_text(json.dumps(openings, indent=1, sort_keys=True) + "\n", encoding="utf-8")
-    typer.echo(f"wrote {len(openings['openings'])} openings of {kind} names to {out}")
+    typer.echo(f"wrote {_count(len(openings['openings']), f'{kind} opening')} to {out}")
 
 
 @app.command("package-verify")
@@ -388,14 +392,16 @@ def package_verify(
     if not found.passed:
         raise typer.Exit(code=1)
     typer.echo(
-        f"ok: {found.files} files, {found.runs} runs, {found.transfers_recomputed} transfers"
-        f" recomputed, {found.transfers_through_a_pattern} through a pattern checked against"
-        f" the footprints, {found.coupling_groups} coupling groups recomputed (with and without"
-        " the declared channels)"
+        f"ok: {_count(found.files, 'file')}, {_count(found.runs, 'run')},"
+        f" {_count(found.transfers_recomputed, 'transfer')} recomputed,"
+        f" {found.transfers_through_a_pattern} through a pattern checked against the"
+        f" footprints, {_count(found.coupling_groups, 'coupling group')} recomputed (with and"
+        " without the declared channels)"
     )
     for opened in found.opened:
         typer.echo(
-            f"opened {opened.kind} {opened.name!r} = {opened.pseudonym} ({opened.rows} rows)"
+            f"opened {opened.kind} {opened.name!r} = {opened.pseudonym}"
+            f" ({_count(opened.rows, 'row')})"
         )
 
 

@@ -238,9 +238,9 @@ def test_a_changed_transfer_fails(package: Path) -> None:
 
     edit_table(package, "results/transfers.parquet", flip)
     found = failures(package)
-    assert any("transfers not through a pattern that the tables do not give" in f for f in found)
+    assert any("transfers not through a pattern that the tables do not give: 1" in f for f in found)
     assert any(
-        "transfers not through a pattern that the tables give are missing" in f for f in found
+        "transfers not through a pattern that the tables give, missing: 1" in f for f in found
     )
 
 
@@ -251,7 +251,7 @@ def test_a_removed_transfer_fails_also_when_the_counts_follow(package: Path) -> 
 
     edit_table(package, "results/transfers.parquet", drop)
     found = failures(package)
-    assert any("that the tables give are missing" in line for line in found), found
+    assert any("that the tables give, missing: 1" in line for line in found), found
 
 
 def test_a_transfer_through_a_pattern_without_its_pattern_read_fails(package: Path) -> None:
@@ -262,7 +262,8 @@ def test_a_transfer_through_a_pattern_without_its_pattern_read_fails(package: Pa
 
     edit_table(package, "results/transfers.parquet", move)
     assert any(
-        "transfers through a pattern whose reader has no applied read" in line
+        "transfers through a pattern whose reader has no applied read through a pattern in"
+        " that event: 1" in line
         for line in failures(package)
     )
 
@@ -275,7 +276,8 @@ def test_a_transfer_through_a_pattern_without_its_write_fails(package: Path) -> 
 
     edit_table(package, "results/transfers.parquet", move)
     assert any(
-        "transfers through a pattern whose writer has no applied write" in line
+        "transfers through a pattern whose writer has no applied write of the file in that"
+        " event: 1" in line
         for line in failures(package)
     )
 
@@ -288,7 +290,7 @@ def test_a_changed_coupling_group_fails(package: Path) -> None:
     edit_table(package, "results/coupling_groups.parquet", shrink)
     found = failures(package)
     assert any(
-        line.startswith("results: 1 coupling groups that the tables do not") for line in found
+        line.startswith("results: coupling groups that the tables do not give: 1") for line in found
     )
 
 
@@ -308,7 +310,7 @@ def test_a_footprint_of_an_unknown_event_fails(package: Path) -> None:
 
     edit_table(package, "tables/footprints.parquet", orphan)
     assert (
-        "tables: 1 footprints whose event, sequence number or actor the events table lacks"
+        "tables: footprints whose event, sequence number or actor the events table lacks: 1"
         in failures(package)
     )
 
@@ -319,67 +321,67 @@ def test_a_footprint_of_an_unknown_event_fails(package: Path) -> None:
         (
             "tables/events.parquet",
             lambda rows: [*rows, dict(rows[0])],
-            "tables: 1 events whose id occurs more than once in a run",
+            "tables: events whose id occurs more than once in a run: 1",
         ),
         (
             "tables/actors.parquet",
             lambda rows: [{**rows[0], "parent_actor_id": "e" * 32}, *rows[1:]],
-            "tables: 1 actors whose parent the actors table lacks",
+            "tables: actors whose parent the actors table lacks: 1",
         ),
         (
             "tables/opaque_reasons.parquet",
             lambda rows: rows[1:],
-            "tables: 1 opaque events without a reason",
+            "tables: opaque events without a reason: 1",
         ),
         (
             "results/violations.parquet",
             lambda rows: [{**rows[0], "seq": 99}, *rows[1:]],
-            "tables: 1 violations whose event, sequence number or actor the events table lacks",
+            "tables: violations whose event, sequence number or actor the events table lacks: 1",
         ),
         (
             "tables/events.parquet",
             lambda rows: [{**rows[0], "operation": "zq-op-bash"}, *rows[1:]],
-            "tables: 1 rows of events whose operation is no operation pseudonym",
+            "tables: rows of events whose operation is no operation pseudonym: 1",
         ),
         (
             "results/coupling_groups.parquet",
             lambda rows: [{**rows[0], "actors": [*rows[0]["actors"], "zq-agent"]}, *rows[1:]],
-            "tables: 1 rows of coupling_groups whose actors is no actor pseudonym",
+            "tables: rows of coupling_groups whose actors is no actor pseudonym: 1",
         ),
         (
             "tables/runs.parquet",
             lambda rows: [*rows, dict(rows[0])],
-            "tables: 1 runs that occur more than once",
+            "tables: runs that occur more than once: 1",
         ),
         (
             "tables/actors.parquet",
             lambda rows: [*rows, dict(rows[0])],
-            "tables: 1 actors that occur more than once in a run",
+            "tables: actors that occur more than once in a run: 1",
         ),
         (
             "tables/events.parquet",
             lambda rows: [{**rows[0], "seq": rows[1]["seq"]}, *rows[1:]],
-            "tables: 1 events whose sequence number occurs more than once in a run",
+            "tables: events whose sequence number occurs more than once in a run: 1",
         ),
         (
             "tables/actors.parquet",
             lambda rows: [*rows, {**rows[0], "run_id": "d" * 32}],
-            "tables: 1 actors of a run that the runs table lacks",
+            "tables: actors of a run that the runs table lacks: 1",
         ),
         (
             "tables/events.parquet",
             lambda rows: [{**rows[0], "actor_id": "c" * 32}, *rows[1:]],
-            "tables: 1 events of an actor that the actors table lacks",
+            "tables: events of an actor that the actors table lacks: 1",
         ),
         (
             "tables/opaque_reasons.parquet",
             lambda rows: [*rows, {**rows[0], "event_id": "b" * 32}],
-            "tables: 1 opaque reasons of an event that is not an opaque shell command",
+            "tables: opaque reasons of an event that is not an opaque shell command: 1",
         ),
         (
             "tables/opaque_reasons.parquet",
             lambda rows: [{**row, "hides_change": False} for row in rows],
-            "tables: 6 events that can hide a change without a reason that can",
+            "tables: events that can hide a change without a reason that can: 6",
         ),
     ],
     ids=[
@@ -438,10 +440,10 @@ def test_a_table_with_another_column_fails(package: Path) -> None:
 
 def test_times_that_the_mode_does_not_allow_fail(package: Path, built: dict[str, Path]) -> None:
     edit_json(package, LEDGER, lambda ledger: ledger.update(times="drop"))
-    assert failures(package) == ["tables: 18 times in a package whose times are dropped"]
+    assert failures(package) == ["tables: times in a package whose times are dropped: 18"]
     edit_json(package, LEDGER, lambda ledger: ledger.update(times="relative"))
     assert failures(package) == [
-        "tables: 2 runs whose first event is not at time 0, in a package whose times are relative"
+        "tables: runs whose first event is not at time 0, in a package whose times are relative: 2"
     ]
     edit_json(package, LEDGER, lambda ledger: ledger.update(times="local"))
     assert failures(package) == [f"{LEDGER}: unknown times mode 'local'"]
