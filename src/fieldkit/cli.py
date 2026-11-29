@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 from collections.abc import Sequence
@@ -48,7 +49,9 @@ from fieldkit.enrich import (
     without_shell_analysis,
 )
 from fieldkit.evidence.digest import tree_digest, with_source_digest
-from fieldkit.evidence.pseudonym import create_key
+from fieldkit.evidence.layout import Times
+from fieldkit.evidence.package import build_package, open_names
+from fieldkit.evidence.pseudonym import Kind, create_key
 from fieldkit.model import Origin, RunBundle
 from fieldkit.profiles import load_profiles
 from fieldkit.rules import evaluate, load_rules
@@ -300,6 +303,62 @@ def package_key(
     """
     create_key(out, replace=replace)
     typer.echo(f"wrote a new key to {out}")
+
+
+@app.command("package")
+def package_command(
+    store: ExistingStoreOption,
+    key: Annotated[Path, typer.Option("--key", help="Key file from `fieldkit package-key`.")],
+    out: Annotated[Path, typer.Option("--out", help="New folder for the package.")],
+    times: Annotated[
+        Times,
+        typer.Option(
+            "--times",
+            help="given: times as the store holds them; relative: from the first event of"
+            " each run; drop: no times.",
+        ),
+    ] = Times.GIVEN,
+    rules: Annotated[
+        Path | None,
+        typer.Option("--rules", help="TOML file of policy rules whose violations to include."),
+    ] = None,
+) -> None:
+    """Write an evidence package of the store that survives redaction.
+
+    Every name becomes a pseudonym and every column of free text is left out. The package
+    holds the tables, the transfers and coupling groups (and the violations of `--rules`),
+    a ledger of what was assessed and what is withheld, and a manifest of digests. A reader
+    checks it with `fieldkit package-verify`, without the store and without the key. What
+    the package holds and withholds is in `fieldkit.evidence.package`.
+    """
+    made = build_package(Store(store), key, out, times=times, rules=rules)
+    typer.echo(
+        f"{made.path}: {made.runs} runs, {made.events} events, {made.footprints} footprints,"
+        f" {made.transfers} transfers, {made.coupling_groups} coupling groups"
+        + ("" if made.violations is None else f", {made.violations} violations")
+    )
+    typer.echo(f"  {made.files} files, {made.bytes} bytes, package digest {made.digest}")
+
+
+@app.command("package-open")
+def package_open(
+    store: ExistingStoreOption,
+    key: Annotated[Path, typer.Option("--key", help="Key file the package was made with.")],
+    kind: Annotated[Kind, typer.Option("--kind", help="The kind of the names.")],
+    names: Annotated[list[str], typer.Option("--name", help="A name to disclose; repeatable.")],
+    out: Annotated[Path, typer.Option("--out", help="New JSON file of the openings.")],
+) -> None:
+    """Disclose chosen names of a package: write their openings for `package-verify`.
+
+    An opening proves which name stands behind one pseudonym and says nothing about any
+    other. Keep the file outside the package folder: a file that the manifest does not list
+    fails the check of the package.
+    """
+    if out.exists() or out.is_symlink():
+        raise typer.BadParameter(f"{out} exists; give a new file", param_hint="--out")
+    openings = open_names(Store(store), key, kind, names)
+    out.write_text(json.dumps(openings, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    typer.echo(f"wrote {len(openings['openings'])} openings of {kind} names to {out}")
 
 
 @app.command()
