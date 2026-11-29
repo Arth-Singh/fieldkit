@@ -3177,7 +3177,7 @@ class _Context:
         is_known = analyser.run_script(
             program, arguments, rule, interpreter, self._stdin, self._environment, imports
         )
-        if is_known and analyser.reported == reported:
+        if is_known and analyser.reported == reported and analyser.clock == clock:
             # The content says all that the program does with its arguments.
             return True
         if not is_known:

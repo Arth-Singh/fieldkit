@@ -225,6 +225,14 @@ def test_a_known_program_whose_content_can_change_a_file_hides_a_change_in_its_w
     assert set(result.hidden_changes) == {"unresolved:$1", "unresolved:$X"}
 
 
+def test_a_known_program_in_doubt_reads_the_words_that_look_like_paths() -> None:
+    # The content has no reason, but another content can run in its place.
+    script = "cat > s.sh <<'EOF'\necho hi\nEOF\n"
+    result = analyse(script + 'rm "$f"\nbash s.sh b/c', cwd="/work")
+    assert set(result.hidden_changes) == {"unresolved:$f", "script-may-have-changed:/work/s.sh"}
+    assert ("/work/b/c", "arg.exec") in {(e.path, e.rule) for e in result.effects}
+
+
 def test_the_reasons_keep_their_order_and_the_widest_scope() -> None:
     reasons = Reasons()
     reasons.add("a", Hides.READS)
