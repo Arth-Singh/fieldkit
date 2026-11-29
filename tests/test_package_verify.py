@@ -148,6 +148,24 @@ def test_a_changed_package_digest_fails(package: Path) -> None:
     assert failures(package)[0].startswith(f"{MANIFEST}: the package digest {'0' * 64} is not")
 
 
+def test_a_manifest_of_another_format_fails(package: Path) -> None:
+    manifest = json.loads((package / MANIFEST).read_text())
+    manifest["format"] = "fieldkit-package-v0"
+    (package / MANIFEST).write_text(json.dumps(manifest))
+    assert failures(package) == [
+        f"{MANIFEST}: format 'fieldkit-package-v0' and design 'fieldkit-pseudonym-v1',"
+        " expected 'fieldkit-package-v1' and 'fieldkit-pseudonym-v1'"
+    ]
+
+
+def test_a_ledger_of_another_format_fails(package: Path) -> None:
+    edit_json(package, LEDGER, lambda ledger: ledger.update(format="fieldkit-ledger-v0"))
+    assert failures(package) == [
+        f"{LEDGER}: format 'fieldkit-ledger-v0' and design 'fieldkit-pseudonym-v1',"
+        " expected 'fieldkit-ledger-v1' and 'fieldkit-pseudonym-v1'"
+    ]
+
+
 def test_a_changed_creation_time_changes_the_digest(package: Path) -> None:
     manifest = json.loads((package / MANIFEST).read_text())
     manifest["created"] = "2020-01-01T00:00:00Z"
@@ -170,6 +188,21 @@ def test_a_changed_ledger_count_fails_also_with_a_new_manifest(
     assert found
     assert all(line.startswith(f"{LEDGER}: run ") for line in found), found
     assert f": {key}" in found[0]
+
+
+def test_a_count_of_another_type_fails(package: Path) -> None:
+    def change(ledger: Any) -> None:
+        counts = ledger["runs"][0]["counts"]
+        counts["events"] = float(counts["events"])
+
+    edit_json(package, LEDGER, change)
+    found = failures(package)
+    assert len(found) == 1 and found[0].endswith(": events is 8.0, the tables give 8"), found
+
+
+def test_a_run_twice_in_the_ledger_fails(package: Path) -> None:
+    edit_json(package, LEDGER, lambda ledger: ledger["runs"].append(ledger["runs"][0]))
+    assert failures(package) == [f"{LEDGER}: a run occurs more than once, or an entry is no run"]
 
 
 def test_a_changed_total_fails(package: Path) -> None:
@@ -308,8 +341,62 @@ def test_a_footprint_of_an_unknown_event_fails(package: Path) -> None:
             lambda rows: [{**rows[0], "operation": "zq-op-bash"}, *rows[1:]],
             "tables: 1 rows of events whose operation is no operation pseudonym",
         ),
+        (
+            "results/coupling_groups.parquet",
+            lambda rows: [{**rows[0], "actors": [*rows[0]["actors"], "zq-agent"]}, *rows[1:]],
+            "tables: 1 rows of coupling_groups whose actors is no actor pseudonym",
+        ),
+        (
+            "tables/runs.parquet",
+            lambda rows: [*rows, dict(rows[0])],
+            "tables: 1 runs that occur more than once",
+        ),
+        (
+            "tables/actors.parquet",
+            lambda rows: [*rows, dict(rows[0])],
+            "tables: 1 actors that occur more than once in a run",
+        ),
+        (
+            "tables/events.parquet",
+            lambda rows: [{**rows[0], "seq": rows[1]["seq"]}, *rows[1:]],
+            "tables: 1 events whose sequence number occurs more than once in a run",
+        ),
+        (
+            "tables/actors.parquet",
+            lambda rows: [*rows, {**rows[0], "run_id": "d" * 32}],
+            "tables: 1 actors of a run that the runs table lacks",
+        ),
+        (
+            "tables/events.parquet",
+            lambda rows: [{**rows[0], "actor_id": "c" * 32}, *rows[1:]],
+            "tables: 1 events of an actor that the actors table lacks",
+        ),
+        (
+            "tables/opaque_reasons.parquet",
+            lambda rows: [*rows, {**rows[0], "event_id": "b" * 32}],
+            "tables: 1 opaque reasons of an event that is not an opaque shell command",
+        ),
+        (
+            "tables/opaque_reasons.parquet",
+            lambda rows: [{**row, "hides_change": False} for row in rows],
+            "tables: 6 events that can hide a change without a reason that can",
+        ),
     ],
-    ids=["duplicate event", "unknown parent", "reason missing", "violation", "raw name"],
+    ids=[
+        "duplicate event",
+        "unknown parent",
+        "reason missing",
+        "violation",
+        "raw name",
+        "raw name in a list",
+        "duplicate run",
+        "duplicate actor",
+        "duplicate sequence number",
+        "actor of no run",
+        "event of no actor",
+        "reason of no event",
+        "change without reason",
+    ],
 )
 def test_a_broken_reference_fails(
     package: Path,
@@ -319,6 +406,22 @@ def test_a_broken_reference_fails(
 ) -> None:
     edit_table(package, name, change)
     assert problem in failures(package)
+
+
+def test_a_violations_table_without_rules_fails(package: Path) -> None:
+    edit_json(package, SUMMARY, lambda summary: summary.update(rules=None))
+    assert failures(package) == [
+        "results/violations.parquet: present, but the summary lists no rules"
+    ]
+
+
+def test_a_run_of_the_ledger_that_the_tables_lack_fails(package: Path) -> None:
+    def add(ledger: Any) -> None:
+        ledger["runs"].append({**ledger["runs"][0], "run": "a" * 32})
+
+    edit_json(package, LEDGER, add)
+    found = failures(package)
+    assert f"{LEDGER}: run {'a' * 32} is not in the tables" in found
 
 
 def test_a_table_with_another_column_fails(package: Path) -> None:
@@ -366,14 +469,33 @@ def opening_file(built: dict[str, Path], tmp_path: Path, change: Callable[[Any],
         (lambda entry: entry.update(pseudonym="0" * 32), "does not give the pseudonym"),
         (lambda entry: entry.update(kind="planet"), "unknown kind 'planet'"),
         (lambda entry: entry.update(opening="ab"), "is not 64 hex characters"),
+        (lambda entry: entry.update(pseudonym="0" * 31), "is not 32 hex characters"),
     ],
-    ids=["name", "kind", "opening", "pseudonym", "unknown kind", "short opening"],
+    ids=[
+        "name",
+        "kind",
+        "opening",
+        "pseudonym",
+        "unknown kind",
+        "short opening",
+        "short pseudonym",
+    ],
 )
 def test_a_wrong_opening_fails(
     built: dict[str, Path], tmp_path: Path, change: Callable[[Any], None], problem: str
 ) -> None:
     found = failures(built["given"], opening_file(built, tmp_path, change))
     assert len(found) == 1 and problem in found[0], found
+
+
+def test_a_file_of_openings_of_another_format_fails(built: dict[str, Path], tmp_path: Path) -> None:
+    document = json.loads(built["openings"].read_text())
+    document["format"] = "fieldkit-openings-v0"
+    path = tmp_path / "openings.json"
+    path.write_text(json.dumps(document))
+    assert failures(built["given"], path) == [
+        "openings.json: not a file of openings of design fieldkit-pseudonym-v1"
+    ]
 
 
 def test_an_opening_of_a_name_the_package_does_not_hold_fails(built: dict[str, Path]) -> None:
