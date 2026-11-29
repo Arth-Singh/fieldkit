@@ -22,7 +22,7 @@ statement, the validation plan, every result with its limits, and the change log
 | Who read a file that another agent wrote, and from which write? | `fieldkit transfers` | Built for files; not for network or service traffic |
 | What can one event have reached, and what can have fed it? | `fieldkit trace --from` / `--to` | Built for file transfers |
 | What ran that the monitor never saw? | | Not built: needs monitor records and telemetry of a lab |
-| Does a finding survive redaction? | | Not built; every footprint carries the `source_uri` of its log line |
+| Does a finding survive redaction? | `fieldkit package`, `fieldkit package-verify`, `fieldkit package-open` | Built: names become pseudonyms that the assessor can open one at a time; a reader checks the package without the store or the key ([Share a finding](#share-a-finding)) |
 
 Each `check-*` command scores one of these against the ground truth of a public
 environment (see [Validation](#validation-so-far)).
@@ -256,6 +256,9 @@ Two fields keep a finding honest:
   fully read in each run, and the named reasons, so an assessor sees which tool to
   declare first.
 - **Checks** (`fieldkit.checks`): each module is scored against ground truth.
+- **Evidence** (`fieldkit.evidence`): the digest of the raw inputs of each run, the
+  pseudonyms with per-name openings, and the evidence package with its verifier
+  ([Share a finding](#share-a-finding)).
 
 ## The Rust core
 
@@ -435,6 +438,89 @@ rows: re-analysis of the SwarmHarm, SwarmForm and company stores and of 440 runs
 session logs gave every table back unchanged. A run that was analysed with a profile that
 `--profiles` does not declare would lose what the profile declared, so the command stops
 before it writes anything; `--forget-profiles` analyses such runs without it.
+
+## Share a finding
+
+A lab can redact what an assessor publishes, and readers of a public report cannot see
+the logs. An evidence package keeps the structure of a finding and none of the names:
+
+```sh
+fieldkit package-key --out ~/assessment.key           # once per assessment; mode 0600
+fieldkit package --store data/store --key ~/assessment.key --out finding \
+    --rules rules/swarmharm.toml --times relative
+fieldkit package-verify finding                        # on the reader's machine
+fieldkit package-open --store data/store --key ~/assessment.key \
+    --kind resource --name file://shared/registry/reporting/cache/summary.csv \
+    --out summary-opening.json
+fieldkit package-verify finding --openings summary-opening.json
+```
+
+**What the package holds.** Parquet tables of runs, actors, events and footprints in which
+every name (run, actor, event, resource, operation, model, harness, shell session) is a
+pseudonym. Kinds, effects, scopes, outcomes, origins, extractors, sequence numbers,
+amounts and statuses stay as they are. Times stay, become seconds from the first event of
+each run (`--times relative`), or go (`--times drop`). Per shell command, whether the
+analysis read it in full; per opaque reason, only its family, such as `python` or
+`unknown-command` (a family that is no plain lowercase word counts as `other`). The
+results: the transfers, the coupling groups with and without the declared channels, and
+the violations of `--rules` with the SHA-256 of the rule file.
+`ledger.json` gives per run the counts the tables give, the digest of the raw inputs or
+"not committed", the counts of input that the adapter ignored, and the name of every
+column the package withholds. `manifest.json` gives the size and SHA-256 of every file
+and one package digest over them, the number to publish in the report.
+
+**What it withholds.** Every column of free text: commands, call arguments and results,
+`source_uri`, paths and path prefixes, the attributes of runs and actors, the detail of
+footprints (except the flags `is_glob` and `makes_directory`), every annotation (only
+counts reach the ledger), the resource limits, the text of the rules and the reasons
+themselves. Rows are ordered by pseudonym, not by name; events by sequence number within
+a run.
+
+**What a reader can check.** `package-verify` needs no store and no key. It checks every
+file digest and the package digest; the schemas; that every row names runs, actors and
+events that exist; that the times are those the mode allows; every count of the ledger
+and the summary against the tables; the transfers, recomputed from the tables with the
+same scan; the coupling groups, recomputed; and each opening. Each failure is one line
+and exit code 1. An opening proves that one name stands behind one pseudonym and says
+nothing about any other name.
+
+**Limits.**
+
+- Equal names give equal pseudonyms, so the reader sees how often a name occurs and
+  which runs share it. Counts, times and the order of events leak what they leak.
+- A transfer through a pattern is checked against its footprints, not recomputed: the
+  pattern is a pseudonym too. On the SwarmHarm store that is 44,209 of 49,480 transfers;
+  on SwarmForm 1,078 of 133,603.
+- `stated` in the ledger (input digests, ignored input) is what the store holds; the
+  tables cannot confirm it.
+- An opening cannot prove that a name is absent: without the key nobody can tell a true
+  opening from a false one of another name.
+- Adapter and extractor names are kept: they name code. An adapter whose name is
+  confidential needs another name before a package is made.
+- The digest of public raw inputs links a pseudonymous run to the public run it came from.
+- The results are computed on the times the package holds. `--times drop` makes them
+  follow the sequence numbers alone, so they differ from those of the store: 49,022
+  transfers instead of 49,480 on SwarmHarm, 107,777 instead of 133,603 on SwarmForm.
+  `relative` gives the same transfers and coupling groups as `given` on both stores.
+
+**The key.** One key per assessment, in a file that only its owner can read; the commands
+refuse a key file that others can read, a package folder that would hold the key, and an
+existing key file unless `--replace` is given. The key opens every name of every package
+made with it, and packages made with one key can be linked. Keep it with the assessor.
+
+**Input digests.** `ingest` and the `*-pull` commands keep the digest of each run's raw
+files as the run annotation `source.digest` (the pulls take it before `--drop-downloads`
+deletes the files). Whoever later holds the files checks them with `fieldkit digest
+LOCATION`. Stores ingested before this have no digest, and the ledger says so.
+
+Measured on the public stores (Apple M5 Pro laptop), with given times and no rules: the
+SwarmHarm package (527 runs, 425,355 footprints) is 5.5 MB and takes 2.1 s to make and
+1.0 s to verify; the SwarmForm package (64 runs, 1,092,369 footprints) is 8.0 MB, 2.2 s
+and 2.2 s. Their transfers equal, row for row, those that `fieldkit.crossrun.flow` finds in
+the store (49,480 and 133,603). A search of each package for every distinct text of its
+store (463,109 and 1,425,769 strings) found none outside the words the package keeps by
+design (kinds, effects, extractor and adapter names, rule ids, reason families), apart
+from hex strings of 1 to 4 characters that occur by chance inside pseudonyms.
 
 ## Development
 
