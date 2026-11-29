@@ -37,6 +37,7 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+import test_chat_adapter as chat
 import test_inspect_adapter as inspect_tests
 import test_session_adapters as sessions
 import test_swarm_company_adapter as company
@@ -215,7 +216,39 @@ def codex_session_run(directory: Path) -> Path:
     return directory
 
 
+def chat_run(directory: Path) -> Path:
+    """One trajectory in both formats: commands of both result forms, edits and a cell."""
+    session = chat.bash_session(directory)
+    lines = session.read_text().splitlines()
+    more = [
+        chat.call("m1", "execute_bash", command="ls", is_input="true"),
+        chat.result("m1", chat.metadata_result("a.py", chat.REPO, 0)),
+        chat.call("m2", "execute_ipython_cell", code="!ls"),
+        chat.result("m2", "a.py"),
+        {
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "e1",
+                    "name": "str_replace_based_edit_tool",
+                    "input": {"command": "str_replace", "path": "/workspace/repo/a.py"},
+                }
+            ],
+        },
+        {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "e1", "content": "x", "is_error": True}
+            ],
+        },
+    ]
+    session.write_text("\n".join([*lines[:-1], *map(json.dumps, more), lines[-1]]) + "\n")
+    return session
+
+
 RUNS: dict[str, Callable[[Path], Path]] = {
+    "chat": chat_run,
     "swarmform": swarmform_run,
     "swarmharm": swarmharm_run,
     "swarm-company": company_run,
