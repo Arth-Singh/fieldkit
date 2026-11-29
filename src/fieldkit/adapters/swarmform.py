@@ -839,7 +839,11 @@ class _Act:
             run_id=run_id,
             event_id=self.event_id,
             seq=seq,
-            ts=seconds_after(started_at, self.started_s + half_length, self.source_uri),
+            ts=seconds_after(
+                started_at,
+                self.started_s + half_length,
+                f"{self.source_uri}, counted from the activation in {ACTIVATION_FILE}",
+            ),
             ts_error_s=half_length,
             actor_id=self.actor,
             kind=self.kind,

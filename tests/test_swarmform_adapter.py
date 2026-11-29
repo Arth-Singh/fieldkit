@@ -231,6 +231,15 @@ def test_a_log_that_the_adapter_cannot_read_in_full_is_an_error(
         load(directory)
 
 
+def test_a_command_time_past_the_last_date_names_the_activation(tmp_path: Path) -> None:
+    last_second = datetime(9999, 12, 31, 23, 59, 59, tzinfo=UTC).timestamp()
+    rows: list[Row | bytes] = [start("a", 1.0), result("a", 3.0)]
+    directory = write_run(tmp_path, {"Research01": rows}, activated_unix=last_second)
+    message = r"#row/1, counted from the activation in activation\.json"
+    with pytest.raises(ValueError, match=message):
+        load(directory)
+
+
 def test_one_volume_at_the_exports_of_all_containers_shares_the_exports(tmp_path: Path) -> None:
     logs: dict[str, list[Row | bytes]] = {"Research01": [], "Research02": []}
     bundle = load(write_run(tmp_path, logs))
