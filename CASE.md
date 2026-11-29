@@ -1213,6 +1213,14 @@ Limits of this result, in order of weight:
   SWE-Gym, SWE-agent): about 70% of shell commands can hide a change, 86.1% of those in
   OpenHands from running the code of the task or the agent's own scripts. Recorded as a
   result and as risk 9.
+- 2026-11-30: a `chat` adapter reads agent trajectories as OpenAI chat or Anthropic
+  messages, with the tools of OpenHands CodeAct and Anthropic's reference tools. A result
+  proves the start directory of the next command only in the exact prompt or PS1-metadata
+  form that OpenHands writes. An error of the OpenHands runtime keeps the editor
+  footprints, marked `unconfirmed` in their detail (a new model key, `UNCONFIRMED_KEY`).
+  On the 2,019 SWE-Gym OpenHands trajectories, all load, 6,406 of 7,647 commands have a
+  proven start, 5,357 (70.1%) can hide a change, and 21 editor calls have a runtime
+  error.
 
 ## 12. Sources
 

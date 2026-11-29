@@ -342,7 +342,8 @@ transcripts. Of 7,652 shell commands of OpenHands agents on SWE-Gym tasks (one s
 run the code of the task or a script that the agent wrote (`python3 reproduce_error.py`);
 most of the rest run tools of the task's own environment (`mypy`, `pip`). SWE-agent
 trajectories (one shard of `nebius/SWE-agent-trajectories`, 55,709 commands) give 69.7%.
-More models of tools cannot change this much: what such a command does to files is known
+The `chat` adapter, which carries the directory of one command to the next, gives the
+same share on the OpenHands shard: 5,357 of 7,647 commands can hide a change. More models of tools cannot change this much: what such a command does to files is known
 only from observed footprints, such as the `strace` traces of SwarmForm or the sandbox
 events of an Inspect log.
 
