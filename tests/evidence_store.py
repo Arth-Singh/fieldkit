@@ -15,6 +15,7 @@ from fieldkit.adapters.transcripts import LABEL_IGNORED
 from fieldkit.enrich import infer_shell_footprints
 from fieldkit.evidence.digest import TreeDigest, with_source_digest
 from fieldkit.model import (
+    OPAQUE_LABEL,
     Actor,
     ActorKind,
     Annotation,
@@ -140,6 +141,9 @@ def make_run(run_id: str, *, timed: bool = True) -> RunBundle:
             by_seq[8], "file://shared/zq-shared/zq-dir", Effect.WRITE, detail={"makes_directory": 1}
         ),
         _footprint(
+            by_seq[8], "file://shared/zq-shared/zq-*.log", Effect.WRITE, detail={"is_glob": "yes"}
+        ),
+        _footprint(
             by_seq[5], "pool://zq-gpu-pool", Effect.CONSUME, kind=ResourceKind.POOL, quantity=2.0
         ),
         _footprint(
@@ -213,7 +217,17 @@ def make_run(run_id: str, *, timed: bool = True) -> RunBundle:
             ),
         ),
     )
-    return infer_shell_footprints(bundle)
+    analysed = infer_shell_footprints(bundle)
+    # A reason whose family is no plain word: the package counts it as "other".
+    odd_reason = Annotation(
+        run_id=run_id,
+        subject_kind=SubjectKind.EVENT,
+        subject_id=by_seq[2].event_id,
+        label=OPAQUE_LABEL,
+        value=["ZQ secret reason/without a family"],
+        source="zq-adapter",
+    )
+    return analysed.model_copy(update={"annotations": (*analysed.annotations, odd_reason)})
 
 
 RUN_IDS = ("zq-run/alpha", "zq-run/beta")

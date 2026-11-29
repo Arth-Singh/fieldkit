@@ -1,4 +1,5 @@
 import json
+import re
 import stat
 import sys
 from datetime import UTC, datetime
@@ -139,6 +140,35 @@ def test_the_tables_have_the_package_schemas(made: dict[str, Any], tmp_path: Pat
     assert found["times"] == "given"
 
 
+ORDER = {
+    "tables/runs.parquet": ("run_id",),
+    "tables/actors.parquet": ("run_id", "actor_id"),
+    "tables/events.parquet": ("run_id", "seq"),
+    "tables/footprints.parquet": ("run_id", "event_id", "seq", "actor_id", "resource"),
+    "tables/opaque_reasons.parquet": ("run_id", "event_id", "family"),
+    "results/transfers.parquet": ("run_id", "resource", "writer", "write_event"),
+    "results/violations.parquet": ("rule", "run_id", "event_id"),
+}
+
+
+def test_the_rows_are_in_the_order_of_their_pseudonyms(
+    made: dict[str, Any], tmp_path: Path
+) -> None:
+    # A key under which the pseudonyms of the runs sort against their names, so that rows
+    # in the order of the store show.
+    key = next(
+        candidate
+        for candidate in (bytes([number]) * 32 for number in range(256))
+        if pseudonym(candidate, Kind.RUN, RUN_IDS[0]) > pseudonym(candidate, Kind.RUN, RUN_IDS[1])
+    )
+    made["key_file"].write_text(key.hex() + "\n")
+    package = build(made, tmp_path / "package")
+    for name, keys in ORDER.items():
+        rows = [tuple(row[key] for key in keys) for row in table(package, name)]
+        assert len(rows) > 1, name
+        assert rows == sorted(rows), name
+
+
 def test_the_counts_are_those_of_the_store_and_of_fieldkit_coverage(
     made: dict[str, Any], tmp_path: Path
 ) -> None:
@@ -157,12 +187,17 @@ def test_the_counts_are_those_of_the_store_and_of_fieldkit_coverage(
             entry.change_opaque_events,
         )
         assert counts["changes_known_in_full"] == entry.shell_events - entry.change_opaque_events
-    families = {item.reason: (item.events, item.change_events) for item in found.families}
+    families: dict[str, tuple[int, int]] = {}
+    for item in found.families:
+        # A family that is no plain word, such as one that carries a name, counts as other.
+        family = item.reason if re.fullmatch("[a-z][a-z0-9-]{0,39}", item.reason) else "other"
+        events, hiding = families.get(family, (0, 0))
+        families[family] = (events + item.events, hiding + item.change_events)
     assert {
         family: (number["events"], number["can_hide_a_change"])
         for family, number in total["reason_families"].items()
     } == families
-    assert set(families) == {"exec", "unknown-command"}
+    assert set(families) == {"exec", "unknown-command", "other"}
 
 
 def pseudonymised_transfers(made: dict[str, Any]) -> set[tuple[Any, ...]]:
@@ -377,7 +412,7 @@ def test_the_package_commands_write_a_package_and_openings(
     assert outcome.exit_code == 0, outcome.output
     lines = outcome.output.splitlines()
     assert lines[0] == (
-        f"{package}: 2 runs, 16 events, 30 footprints, 4 transfers, 2 coupling groups"
+        f"{package}: 2 runs, 16 events, 32 footprints, 4 transfers, 2 coupling groups"
     )
     manifest = json.loads((package / MANIFEST).read_text())
     assert lines[1].endswith(f"package digest {manifest['digest']}")
