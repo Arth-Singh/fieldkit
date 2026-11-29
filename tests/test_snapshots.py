@@ -66,6 +66,7 @@ def footprint(
     *,
     outcome: Outcome = Outcome.APPLIED,
     origin: Origin = Origin.OBSERVED,
+    syscalls: tuple[str, ...] = ("openat",),
 ) -> dict[str, Any]:
     return {
         "actor": actor,
@@ -75,6 +76,7 @@ def footprint(
         "effect": effect,
         "outcome": outcome,
         "origin": origin,
+        "syscalls": syscalls,
     }
 
 
@@ -125,7 +127,11 @@ def write(
                 outcome=item["outcome"],
                 origin=item["origin"],
                 extractor="test",
-                detail={"first_us": item["first"], "last_us": item["last"]},
+                detail={
+                    "first_us": item["first"],
+                    "last_us": item["last"],
+                    "syscalls": list(item["syscalls"]),
+                },
             )
         )
     annotations = tuple(
@@ -198,6 +204,44 @@ def test_a_shared_change_can_come_from_any_agent(tmp_path: Path) -> None:
         [footprint("B", board, 120, 130)],
     )
     assert (found.found, found.not_found) == (1, ())
+
+
+def test_a_rename_of_a_folder_explains_the_paths_that_move_below_it(tmp_path: Path) -> None:
+    old, new = "/var/tmp/exports/project/check", "/var/tmp/exports/moved"
+    found = report(
+        tmp_path,
+        [
+            interval(
+                "A",
+                100,
+                200,
+                [
+                    (f"{old}/a.y4m", "removed"),
+                    (f"{old}/sub/b.cmd", "removed"),
+                    (f"{new}/a.y4m", "created"),
+                    (f"{new}/sub/b.cmd", "created"),
+                    ("/var/tmp/exports/oldish/c", "removed"),
+                    ("/tmp/private/d", "created"),
+                    ("/tmp/later/e", "created"),
+                ],
+            )
+        ],
+        [
+            footprint("B", old, 150, 150, Effect.DELETE, syscalls=("renameat2",)),
+            footprint("B", new, 150, 150, syscalls=("renameat2",)),
+            footprint(
+                "A", "/var/tmp/exports/oldish", 150, 150, Effect.DELETE, syscalls=("unlinkat",)
+            ),
+            footprint("B", "/tmp/private", 150, 150, syscalls=("rename",)),
+            footprint("A", "/tmp/later", 300, 300, syscalls=("rename",)),
+        ],
+    )
+    assert found.found == 4
+    assert [(miss.path, miss.elsewhere) for miss in found.not_found] == [
+        ("/var/tmp/exports/oldish/c", False),
+        ("/tmp/private/d", False),
+        ("/tmp/later/e", True),
+    ]
 
 
 def test_changes_of_the_environment_and_of_attributes_need_no_footprint(tmp_path: Path) -> None:

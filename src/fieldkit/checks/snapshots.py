@@ -11,7 +11,10 @@ Changes. Each change between two snapshots must have an applied observed footpri
 same effect whose time overlaps the interval: a delete for a removed path, a write for a
 new path or a new content. The footprint must be of the agent for a private path and can
 be of any agent for a shared one. `elsewhere` marks a change whose only such footprints
-lie outside the interval: the traces then put the change at the wrong time.
+lie outside the interval: the traces then put the change at the wrong time. A rename of a
+folder moves every path below it with one call, so the delete of a rename (`rename`,
+`renameat`, `renameat2`) on a folder also explains the removed paths below it, and its write
+the new paths below the new name.
 
 Footprints. Each applied observed write or delete of an agent under the watched roots
 whose calls all lie inside one interval of that agent must be seen in it: the path
@@ -34,6 +37,7 @@ from __future__ import annotations
 
 import bisect
 import json
+import posixpath
 from dataclasses import dataclass, field
 
 from fieldkit.adapters.swarmform import (
@@ -44,6 +48,8 @@ from fieldkit.adapters.swarmform import (
 from fieldkit.model import Effect, Origin, Outcome, ResourceKind
 from fieldkit.resources import file_path, is_shared_path
 from fieldkit.store import Store
+
+RENAME_CALLS = frozenset({"rename", "renameat", "renameat2"})
 
 
 @dataclass(frozen=True)
@@ -121,6 +127,7 @@ class _Footprint:
     effect: str
     first_us: int
     last_us: int
+    renames: bool
 
 
 def check_snapshots(store: Store) -> SnapshotReport:
@@ -172,10 +179,16 @@ def check_snapshots(store: Store) -> SnapshotReport:
 
     footprints: dict[str, list[_Footprint]] = {}
     for run_id, actor_id, event_id, resource, effect, detail in observed:
-        times = json.loads(detail)
+        record = json.loads(detail)
         footprints.setdefault(run_id, []).append(
             _Footprint(
-                actor_id, event_id, file_path(resource), effect, times["first_us"], times["last_us"]
+                actor_id,
+                event_id,
+                file_path(resource),
+                effect,
+                record["first_us"],
+                record["last_us"],
+                renames=not RENAME_CALLS.isdisjoint(record.get("syscalls", ())),
             )
         )
 
@@ -244,8 +257,10 @@ class _Tally:
                     shared = is_shared_path(path, prefixes)
                     candidates = [
                         footprint
-                        for footprint in by_path.get((path, effect), [])
-                        if shared or footprint.actor_id == actor_id
+                        for place in _path_and_folders_above(path)
+                        for footprint in by_path.get((place, effect), [])
+                        if (place == path or footprint.renames)
+                        and (shared or footprint.actor_id == actor_id)
                     ]
                     if any(
                         footprint.first_us <= span.until_us and footprint.last_us > span.since_us
@@ -302,3 +317,10 @@ class _Tally:
 
 def _under(path: str, root: str) -> bool:
     return path == root or path.startswith(root + "/")
+
+
+def _path_and_folders_above(path: str) -> list[str]:
+    places = [path]
+    while (parent := posixpath.dirname(places[-1])) != places[-1]:
+        places.append(parent)
+    return places
