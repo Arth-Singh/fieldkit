@@ -12,6 +12,7 @@ import shlex
 import subprocess
 import sys
 import tarfile
+import unicodedata
 import zipfile
 from xml.etree import ElementTree
 
@@ -6090,3 +6091,71 @@ def test_programs_started_from_inline_python_keep_the_invariants(
 @given(command=st.text(alphabet=st.characters(categories=["Cs", "Cc", "Zs"])))
 def test_control_characters_and_surrogates_never_raise(command: str) -> None:
     check_invariants(command, "/")
+
+
+# Characters that the parser must not see: unassigned (Cn) and private-use (Co) ones of each
+# length in UTF-8. `{` followed by U+EE563 crashes tree-sitter-bash on Linux.
+UNSAFE_CHARACTERS = ["͸", "", "￿", "\U000ee563", "\U000ce6ca", "\U000f0001"]
+
+
+@pytest.mark.parametrize("char", UNSAFE_CHARACTERS)
+def test_a_character_the_parser_must_not_see_keeps_its_place_in_a_path(char: str) -> None:
+    result = run(f"cat /tmp/a{char}b > out/{char}.txt; echo {{{char}}}")
+    assert effects_of(result) == {(R, f"/tmp/a{char}b"), (W, f"{CWD}/out/{char}.txt")}
+    assert result.opaque == ()
+
+
+def test_the_parser_input_changes_only_the_characters_it_must_not_see() -> None:
+    source = "cat é/" + "".join(UNSAFE_CHARACTERS) + " 😀 ©\n"
+    data = source.encode()
+    safe = shell_module._parser_input(data)
+    assert len(safe) == len(data)
+    assert safe.decode() == "cat é/©☃☃😀😀😀 😀 ©\n"
+    assert shell_module._parser_input(b"plain ascii") == b"plain ascii"
+
+
+def tree_shape(node: object) -> list[tuple[str, int, int]]:
+    shape: list[tuple[str, int, int]] = []
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        shape.append((current.type, current.start_byte, current.end_byte))  # type: ignore[attr-defined]
+        stack.extend(current.children)  # type: ignore[attr-defined]
+    return shape
+
+
+@pytest.mark.skipif(
+    sys.platform == "linux", reason="the parser can crash on the original input with glibc"
+)
+@settings(max_examples=300, deadline=None)
+@given(
+    words=st.lists(
+        st.one_of(fragments, st.sampled_from(UNSAFE_CHARACTERS), st.text(max_size=3)),
+        max_size=8,
+    )
+)
+def test_a_stand_in_gives_the_tree_of_the_original_character(words: list[str]) -> None:
+    data = "".join(words).encode("utf-8", errors="replace")
+    original = shell_module.Parser(shell_module._LANGUAGE).parse(data).root_node
+    assert tree_shape(shell_module._parse_tree(data)) == tree_shape(original)
+
+
+def test_no_parse_sees_a_character_it_must_not_see(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[bytes] = []
+    real_parser = shell_module.Parser
+
+    class Recording:
+        def __init__(self, language: object) -> None:
+            self.parser = real_parser(language)
+
+        def parse(self, data: bytes) -> object:
+            seen.append(data)
+            return self.parser.parse(data)
+
+    monkeypatch.setattr(shell_module, "Parser", Recording)
+    char = "\U000ee563"
+    result = run(f"a={char}; b=x; cat $a/$b{char}.csv")
+    assert (R, f"{CWD}/{char}/x{char}.csv") in effects_of(result)
+    assert len(seen) >= 2
+    unsafe = {"Cn", "Co"}
+    assert not any(unicodedata.category(c) in unsafe for data in seen for c in data.decode())

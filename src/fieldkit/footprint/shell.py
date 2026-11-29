@@ -102,6 +102,7 @@ import fnmatch
 import itertools
 import posixpath
 import re
+import unicodedata
 from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
@@ -155,6 +156,17 @@ RULE_DIRECT_EXECUTION = "exec.direct"
 RULE_LAUNCHER = "exec.launcher"
 
 _LANGUAGE = Language(tree_sitter_bash.language())
+
+# Characters that tree-sitter-bash must not see. With glibc its scanner reads memory it does
+# not own on some code points that Unicode does not assign, and the process crashes: `{`
+# followed by U+EE563 crashed 15 of 20 fresh processes on Linux with tree-sitter 0.27.0 and
+# tree-sitter-bash 0.25.1, and as often with the releases back to 0.24.0 and 0.23.3. Every
+# crash that scans of all code points found was on an unassigned one; none was on macOS.
+# The parser therefore gets each unassigned or private-use character as an assigned symbol
+# of the same length in UTF-8. The shell reads both as an ordinary character of a word, the
+# offsets of the tree stay those of the source, and every text comes from the source.
+_UNSAFE_CATEGORIES = frozenset({"Cn", "Co"})
+_STAND_INS = {2: "\u00a9", 3: "\u2603", 4: "\U0001f600"}
 
 _IGNORED_PATHS = frozenset({"/dev/null", "/dev/stdin", "/dev/stdout", "/dev/stderr", "/dev/tty"})
 _IGNORED_PREFIX = "/dev/fd/"
@@ -847,11 +859,32 @@ def _cut_names(data: bytes, root: Node) -> list[tuple[int, int]]:
     return sorted(names)
 
 
+def _parser_input(data: bytes) -> bytes:
+    """Return `data` with each character the parser must not see replaced by a stand-in.
+
+    `data` is UTF-8. The result has the same length and the same characters at the same
+    offsets, except the replaced ones (see `_UNSAFE_CATEGORIES`).
+    """
+    if data.isascii():
+        return data
+    text = data.decode("utf-8")
+    safe = "".join(
+        _STAND_INS[len(char.encode())] if unicodedata.category(char) in _UNSAFE_CATEGORIES else char
+        for char in text
+    ).encode()
+    assert len(safe) == len(data)
+    return safe
+
+
+def _parse_tree(data: bytes) -> Node:
+    return Parser(_LANGUAGE).parse(_parser_input(data)).root_node
+
+
 def _parse_source(text: str) -> tuple[_Source, Node]:
     """Parse shell source. Returns the source as it was parsed and the root of its tree."""
     data = text.encode("utf-8", errors="replace")
     is_added = bytes(len(data))
-    root = Parser(_LANGUAGE).parse(data).root_node
+    root = _parse_tree(data)
     for _ in range(_MAX_PARSES):
         names = [] if root.has_error else _cut_names(data, root)
         if not names:
@@ -865,7 +898,7 @@ def _parse_source(text: str) -> tuple[_Source, Node]:
             cursor = end
         data = b"".join([*pieces, data[cursor:]])
         is_added = b"".join([*flags, is_added[cursor:]])
-        root = Parser(_LANGUAGE).parse(data).root_node
+        root = _parse_tree(data)
     added = frozenset(offset for offset, flag in enumerate(is_added) if flag)
     return _Source(data, added), root
 
