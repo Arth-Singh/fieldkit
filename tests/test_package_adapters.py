@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import test_chat_adapter as chat
 from package_privacy import find_leaks, store_strings
 from test_adapter_inputs import RUNS
 from test_ingest_cli import INSPECT_LOG
@@ -32,7 +33,20 @@ from fieldkit.evidence.verify import verify_package
 from fieldkit.model import TABLES
 from fieldkit.store import Store
 
-INPUTS: dict[str, Callable[[Path], Path]] = {**RUNS, "inspect": lambda _: INSPECT_LOG}
+
+def chat_run_with_a_lone_result(directory: Path) -> Path:
+    """The chat run, and a result whose call no message holds: the adapter ignores it."""
+    session = RUNS["chat"](directory)
+    with session.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(chat.result("never-called", "lost")) + "\n")
+    return session
+
+
+INPUTS: dict[str, Callable[[Path], Path]] = {
+    **RUNS,
+    "chat": chat_run_with_a_lone_result,
+    "inspect": lambda _: INSPECT_LOG,
+}
 
 
 def run_id(adapter: str) -> str:
@@ -155,7 +169,9 @@ def test_the_ledger_names_the_runs_whose_ignored_input_stays_in_run_attributes(
     assert set(COUNTS_IN_ATTRIBUTES) <= set(adapters.available())
     found = json.loads((ingested["package"] / LEDGER).read_text())
     gap = found["not_counted"]["ignored_input_in_run_attributes"]
-    assert gap["runs_by_adapter"] == dict.fromkeys(sorted(COUNTS_IN_ATTRIBUTES), 1)
+    # One run of each adapter whose ignored input partly stays in run attributes.
+    adapters_with_counts = ("chat", "claude-code-session", "codex-session", "inspect")
+    assert gap["runs_by_adapter"] == dict.fromkeys(adapters_with_counts, 1)
 
 
 def test_the_ledger_counts_what_the_chat_adapter_ignored(ingested: dict[str, Any]) -> None:
@@ -171,4 +187,5 @@ def test_the_ledger_counts_what_the_chat_adapter_ignored(ingested: dict[str, Any
     entries = json.loads((ingested["package"] / LEDGER).read_text())["runs"]
     stated = next(entry["stated"] for entry in entries if entry["run"] == chat)
     expected = sum(sum(value.values()) for value in values)
+    assert expected >= 1
     assert stated["ignored_input"][CHAT_IGNORED] == {"records": expected}

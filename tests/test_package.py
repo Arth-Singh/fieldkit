@@ -295,6 +295,24 @@ def test_the_ledger_states_the_inputs_and_the_ignored_input(
         assert counts["unparsed"] == 0
 
 
+def test_the_ledger_accounts_for_every_column_of_the_tables_of_the_store(
+    made: dict[str, Any], tmp_path: Path
+) -> None:
+    package = build(made, tmp_path / "package")
+    found = ledger(package)
+    for name in ("runs", "actors", "events", "footprints"):
+        columns = set(pq.read_schema(package / f"tables/{name}.parquet").names)
+        accounted = {
+            *(key.split(".")[1] for key in found["pseudonymised"] if key.startswith(f"{name}.")),
+            *found["kept"][name],
+            *found["timed"].get(name, []),
+            *(key.split(".")[1] for key in found["derived"] if key.startswith(f"{name}.")),
+        }
+        assert accounted == columns, name
+        store_columns = {spec.name: set(spec.schema.names) for spec in TABLES}[name]
+        assert set(found["withheld"].get(name, [])) == store_columns - accounted, name
+
+
 def test_the_ledger_counts_what_a_reader_cannot_check(made: dict[str, Any], tmp_path: Path) -> None:
     package = build(made, tmp_path / "package")
     found = ledger(package)
