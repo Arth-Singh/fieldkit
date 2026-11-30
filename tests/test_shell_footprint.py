@@ -3662,6 +3662,20 @@ def test_glob_sources_give_glob_destinations() -> None:
         ("f() { cd sub; }", False),
         ("cat <(cd sub; ls)", False),
         ("python3 -c 'import os; os.chdir(\"/srv\")'", False),
+        # A shell that ends runs no next command: the next one runs in another shell.
+        ("exit", True),
+        ("ls; exit 1", True),
+        ("make || exit 1", True),
+        ("logout", True),
+        ("exec bash", True),
+        ("f() { exit; }; f", True),
+        ("exec > log 2>&1", False),
+        ("( exit 1 )", False),
+        ("bash -c 'exit 1'", False),
+        ("exit | cat", False),
+        ("ls $(exit)", False),
+        ("f() { exit; }", False),
+        ("for f in a; do break; done", False),
     ],
 )
 def test_a_command_says_when_its_shell_may_end_in_another_directory(

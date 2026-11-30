@@ -289,6 +289,19 @@ def test_a_cd_in_one_call_makes_a_relative_path_of_the_next_call_unknown() -> No
     assert inferred(enriched) == set()
 
 
+@pytest.mark.parametrize("ending", ["exit", "make || exit 1", "exec bash"])
+def test_after_a_shell_ends_the_next_call_runs_in_a_directory_that_is_unknown(
+    ending: str,
+) -> None:
+    # The shell that ends can be a nested one, whose directory the call before it cannot
+    # show; the next call runs in the shell that started it, or in a new one.
+    enriched = infer_shell_footprints(
+        make_bundle(event(1, "a", ending), event(2, "a", "cat x"), carries_over=("a",))
+    )
+    assert opaque_reasons(enriched)["2"] == [CWD_MAY_HAVE_CHANGED]
+    assert not any(event_id == "2" for event_id, *_ in inferred(enriched))
+
+
 def test_a_cd_reaches_the_later_events_of_its_own_shell_session_only() -> None:
     enriched = infer_shell_footprints(
         make_bundle(

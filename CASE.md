@@ -1230,6 +1230,14 @@ Limits of this result, in order of weight:
   run whole, and writers in threads or processes leave the run of the last one. Two
   tests force the interleaving and fail without the lock. A crash between the renames
   can still mix a run, and `flock` may not hold on a network file system.
+- 2026-11-30: a command that can end its shell (`exit`, `logout`, `exec` with a program,
+  also after `||` or in a function it calls) now counts as one that may change the
+  directory. The next command of a shell that keeps its directory runs in another shell
+  (the one that started a nested shell, or a new one), so its start is unknown. Before,
+  the directory before the `exit` was carried over. Re-analysed copies: SwarmHarm,
+  SwarmForm (V1 included), the local Claude Code and Codex stores give the same output of
+  every check; on the company logs 18 more of 76,460 commands cannot be fully read
+  (21,009 -> 21,027) and 5 of 36,101 transfers go away.
 
 ## 12. Sources
 

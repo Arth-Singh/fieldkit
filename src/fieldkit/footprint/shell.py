@@ -221,6 +221,8 @@ _ARBITRARY_COMMANDS = frozenset({"eval", "source", ".", "command", "builtin", "t
 # Commands after which the rest of the command, or a part of it, does not run in sequence:
 # the shell leaves a loop, a function or itself, or runs a handler at a later time.
 _ESCAPE_COMMANDS = frozenset({"break", "continue", "exec", "exit", "logout", "return", "trap"})
+# Commands that end the shell that runs them. `exec` with a program replaces the shell.
+_SHELL_ENDING_COMMANDS = frozenset({"exit", "logout"})
 # Commands that give the positional parameters other values.
 _PARAMETER_COMMANDS = frozenset({"set", "shift"})
 # The names of the positional parameters that the analysis follows.
@@ -2104,6 +2106,11 @@ class _Analyser:
             return
         if name.value in _ESCAPE_COMMANDS:
             self._sets_contents = False
+        if name.value in _SHELL_ENDING_COMMANDS or (name.value == "exec" and arguments):
+            # This shell may end here. A shell that keeps its directory from one command to
+            # the next then runs the next one in another shell, whose directory the command
+            # does not show.
+            self._state.changed_directory = True
         if name.value == "shift" or (name.value == "set" and _sets_parameters(arguments)):
             self.forget_variables(_PARAMETERS)
         if "/" in name.value:

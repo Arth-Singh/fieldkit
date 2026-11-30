@@ -310,9 +310,9 @@ agents (`fieldkit check-hub-reads`). There, the tool that the agents call most w
 declared from its source, and the share of shell events the analysis cannot read fell from
 80.7% to 23.5%, and to 22.1% with the scripts of the run read by their content and
 models for six standard-library modules. The Bash tool of Claude Code keeps its directory
-from one call to the next in a turn, so after a `cd` the later relative paths of that turn
-are unknown, not guessed: 27.5% (21,009 of 76,460) are opaque, and 24.1% can hide a
-change. Most of the rest is opaque through what
+from one call to the next in a turn, so after a `cd` or an `exit` the later relative paths
+of that turn are unknown, not guessed: 27.5% (21,027 of 76,460) are opaque, and 24.1%
+(18,461) can hide a change. Most of the rest is opaque through what
 the scripts of the run do: imports without a model and paths built at run time. The hub of
 that setup logs who read whose attached file:
 
