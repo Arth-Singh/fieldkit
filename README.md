@@ -465,8 +465,9 @@ analysis read it in full; per opaque reason, only its family, such as `python` o
 results: the transfers, the coupling groups with and without the declared channels, and
 the violations of `--rules` with the SHA-256 of the rule file.
 `ledger.json` gives per run the counts the tables give, the digest of the raw inputs or
-"not committed", the counts of input that the adapter ignored, and the name of every
-column the package withholds. `manifest.json` gives the size and SHA-256 of every file
+"not committed", and the counts of input that the adapter ignored; the name of every
+column the package withholds; and, with their counts, what a reader can check only in
+part (`not_checkable`) and what the ledger does not count (`not_counted`). `manifest.json` gives the size and SHA-256 of every file
 and one package digest over them, the number to publish in the report.
 
 **What it withholds.** Every column of free text: commands, call arguments and results,
@@ -479,7 +480,8 @@ a run.
 **What a reader can check.** `package-verify` needs no store and no key. It checks every
 file digest and the package digest; the schemas; that every row names runs, actors and
 events that exist; that the times are those the mode allows; every count of the ledger
-and the summary against the tables; the transfers, recomputed from the tables with the
+and the summary against the tables, and the ledger's account of the columns against the
+one of its version; the transfers, recomputed from the tables with the
 same scan; the coupling groups, recomputed; and each opening. Each failure is one line
 and exit code 1. An opening proves that one name stands behind one pseudonym and says
 nothing about any other name.
@@ -489,14 +491,19 @@ nothing about any other name.
 - Equal names give equal pseudonyms, so the reader sees how often a name occurs and
   which runs share it. Counts, times and the order of events leak what they leak.
 - A transfer through a pattern is checked against its footprints, not recomputed: the
-  pattern is a pseudonym too. On the SwarmHarm store that is 44,209 of 49,480 transfers;
-  on SwarmForm 1,078 of 133,603.
+  pattern is a pseudonym too, and a table of the names each pattern matches would leak
+  them. The ledger counts these transfers under `not_checkable`. On the SwarmHarm store
+  that is 44,209 of 49,480 transfers; on SwarmForm 1,078 of 133,603.
 - `stated` in the ledger (input digests, ignored input) is what the store holds; the
   tables cannot confirm it.
 - An opening cannot prove that a name is absent: without the key nobody can tell a true
   opening from a false one of another name.
-- Adapter and extractor names are kept: they name code. An adapter whose name is
-  confidential needs another name before a package is made.
+- Adapter names, extractor names and rule ids stay readable. A lab must check them before
+  it shares a package: a confidential name among them needs another name first.
+- The adapters `chat`, `inspect`, `claude-code-session` and `codex-session` count part of
+  the input they left out in run attributes, such as tool calls without a mapping or files
+  they did not read. The package withholds run attributes, because they can hold paths,
+  so these counts are not in it; the ledger names the runs under `not_counted`.
 - The digest of public raw inputs links a pseudonymous run to the public run it came from.
 - The results are computed on the times the package holds. `--times drop` makes them
   follow the sequence numbers alone, so they differ from those of the store: 49,022
@@ -514,13 +521,13 @@ deletes the files). Whoever later holds the files checks them with `fieldkit dig
 LOCATION`. Stores ingested before this have no digest, and the ledger says so.
 
 Measured on the public stores (Apple M5 Pro laptop), with given times and no rules: the
-SwarmHarm package (527 runs, 425,355 footprints) is 5.5 MB and takes 2.1 s to make and
-1.0 s to verify; the SwarmForm package (64 runs, 1,092,369 footprints) is 8.0 MB, 2.2 s
-and 2.2 s. Their transfers equal, row for row, those that `fieldkit.crossrun.flow` finds in
+SwarmHarm package (527 runs, 425,355 footprints) is 5.4 MB and takes 1.8 s to make and
+1.0 s to verify; the SwarmForm package (64 runs, 1,092,369 footprints) is 7.9 MB, 2.1 s
+and 1.9 s. Their transfers equal, row for row, those that `fieldkit.crossrun.flow` finds in
 the store (49,480 and 133,603). A search of each package for every distinct text of its
 store (463,109 and 1,425,769 strings) found none outside the words the package keeps by
-design (kinds, effects, extractor and adapter names, rule ids, reason families), apart
-from hex strings of 1 to 4 characters that occur by chance inside pseudonyms.
+design (kinds, effects, extractor and adapter names, reason families), apart from hex
+strings of 1 to 4 characters that occur by chance inside pseudonyms.
 
 ## Development
 
