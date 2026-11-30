@@ -67,7 +67,7 @@ def test_a_command_refuses_a_run_that_the_store_does_not_hold(
 def test_an_unknown_adapter_is_a_usage_error(tmp_path: Path) -> None:
     code, output = invoke("ingest", "nosuch", str(tmp_path), "--run-id", "r", "--store", "s")
     assert code == 2
-    assert "no adapter named 'nosuch'; installed: chat, claude-code" in output
+    assert "no adapter named 'nosuch'; installed: atif, chat, claude-code" in output
 
 
 def test_a_missing_input_is_a_usage_error(tmp_path: Path) -> None:
