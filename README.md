@@ -92,7 +92,7 @@ hours and keeps only the store, about 1 MB a run.
 
 ## Your own logs
 
-Six adapters read the logs of common harnesses with no code of your own:
+Seven adapters read the logs of common harnesses with no code of your own:
 
 ```sh
 fieldkit ingest claude-code-session ~/.claude/projects/<project> --run-id p1 --store data/mine
@@ -101,6 +101,7 @@ fieldkit ingest claude-code runs/r1 --run-id r1 --store data/mine   # claude -p 
 fieldkit ingest codex runs/r2 --run-id r2 --store data/mine         # codex exec --json
 fieldkit ingest inspect logs/task.eval --run-id r3 --store data/mine --shell-cwd /root  # an Inspect log
 fieldkit ingest chat t1.json --run-id t1 --store data/mine --shell-cwd /workspace/repo  # chat messages
+fieldkit ingest atif trajectory.json --run-id h1 --store data/mine --shell-cwd /app  # a Harbor trial
 fieldkit coverage --store data/mine
 ```
 
@@ -185,6 +186,45 @@ fieldkit coverage --store data/mine
   `cwd-unknown` and 2 `cwd-may-have-changed`, because the agents mostly use absolute paths.
   The analysis cannot fully read 5,360 commands (70.1%). 21 editor calls have a runtime
   error, and 1,161 have no result.
+- `atif` reads one trajectory of Harbor's Agent Trajectory Interchange Format
+  (`trajectory.json`, ATIF-v1.0 to v1.8; the RFC, models and validator of Harbor at commit
+  cf4bd0043f4e). Each tool call is an event, in the order of the steps; the events have no
+  time, because the time stamps of the steps mean different things for different writers.
+  A subagent trajectory that the file embeds (ATIF-v1.7) is an actor whose parent is the
+  trajectory that delegated to it, and a file in which two actors have shell commands is
+  refused. Steps copied from another trajectory (`is_copied_context`) are no events. It
+  maps the tools of Harbor's own agent, Terminus-2, from its source and from tmux 3.4:
+  - `bash_command` types its keystrokes into one tmux terminal and does not wait for the
+    command before to end. A text gives its command to the shell analysis only where the
+    log shows that bash read it: bash was at its prompt (no earlier text of the step
+    submitted a line or sent a key, and the output of the step before ends at a prompt),
+    or the `New Terminal Output` of the step shows the line after a `$ ` or `# ` prompt.
+    Every other text has no command, with the reason in the annotation `atif.no_command`:
+    `wait`, `key` (a tmux key name such as `C-c`), `control-character`, `not-submitted`
+    (no newline yet: it joins the next line), `blank-line`, `line-unknown`,
+    `not-at-prompt`, and `may-not-be-sent` (an older Harbor dropped a text of more than
+    about 16 kB, or one that starts with `-`, and the output does not show it).
+  - The shell keeps its directory from one call to the next. The log records no directory
+    and no exit code: declare the start with `--shell-cwd`.
+  - The tools of other agents are counted by name in the annotation `atif.ignored`. Harbor
+    keeps the own logs of Claude Code and Codex in a `sessions` folder next to the
+    trajectory; `claude-code-session` and `codex-session` read them with times and
+    directories. `final_metrics` becomes the annotation `atif.final_metrics`.
+
+  What it cannot know: a program that prints a line that ends in `$` or `#` looks like
+  the prompt of bash; a command whose echo the output cut off is proven only by the
+  prompt; C-d is a key, so after C-d at an empty line, which ends that bash, the analysis
+  carries the directory over; another tmux than 3.4 can read other texts as keys. On the
+  terminal-bench 2.0 leaderboard (`harborframework/terminal-bench-2-leaderboard`,
+  Apache-2.0, revision 572b2614) all 1,449 ATIF files of four submissions load. The 890
+  Terminus-2 trajectories (Claude Opus 4.6 and GLM-5, with 63 summarization files) give
+  34,215 events and 26,989 shell commands; 5,708 texts have no command, 2,633 of them
+  `not-at-prompt` and 2,079 `wait`. No start directory is proven and no event has a
+  status. Without `--shell-cwd`, 12,265 commands (45.4%) can hide a change; with
+  `--shell-cwd /app`, the directory of the first prompt in 823 of the 890, 10,662
+  (39.5%). All footprints are inferred: 20,737, and 30,583 with the declaration. 9
+  trajectories send C-d, with 759 texts after it. The 396 Claude Code and 100 Codex trajectories load as 20,205 events without
+  a command.
 - `--shell-cwd` works with every adapter. A directory that the logs prove wins, and a
   declared one that differs from it stops the ingest; the run attribute `cwd_evidence`
   records `declared` when the declaration is used.

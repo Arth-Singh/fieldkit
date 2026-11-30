@@ -1273,6 +1273,16 @@ Limits of this result, in order of weight:
   showed only the commands it could place. Its shares stay those of the shell commands;
   the new line gives the calls without a command by adapter and reason, and only when a
   store has some, so the output for the stores above is unchanged.
+- 2026-12-01: an `atif` adapter reads Harbor trajectories (ATIF-v1.0 to v1.8). Embedded
+  subagent trajectories are child actors. The keystrokes of Terminus-2 give a command only
+  where the log shows that bash read them: bash at its prompt, or the echo of the line
+  after a prompt in the output of the step; keys, unsent lines, typeahead and texts that
+  an older Harbor dropped keep a counted reason. On the terminal-bench 2.0 leaderboard
+  (revision 572b2614) all 1,449 files load; the 890 Terminus-2 trajectories give 26,989
+  commands, 5,708 texts without one (2,633 `not-at-prompt`), no proven start directory,
+  and 12,265 commands (45.4%) that can hide a change, 10,662 (39.5%) with `--shell-cwd
+  /app`. C-d at an empty line ends bash without a command, so the analysis carries the
+  directory over it (9 trajectories, 759 texts after it).
 
 ## 12. Sources
 
