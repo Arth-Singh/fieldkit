@@ -552,8 +552,8 @@ nothing about any other name.
   opening from a false one of another name.
 - Adapter names, extractor names and rule ids stay readable. A lab must check them before
   it shares a package: a confidential name among them needs another name first.
-- The adapters `chat`, `inspect`, `claude-code-session` and `codex-session` count part of
-  the input they left out in run attributes, such as tool calls without a mapping or files
+- The adapters `atif`, `chat`, `inspect`, `claude-code-session` and `codex-session` count
+  part of the input they left out in run attributes, such as tool calls without a mapping or files
   they did not read. The package withholds run attributes, because they can hold paths,
   so these counts are not in it; the ledger names the runs under `not_counted`.
 - The digest of public raw inputs links a pseudonymous run to the public run it came from.

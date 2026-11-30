@@ -1,5 +1,6 @@
 """A run of every installed adapter: committed to its inputs, packaged and verified."""
 
+import importlib
 import json
 import re
 from collections.abc import Callable, Iterator
@@ -14,6 +15,7 @@ from test_ingest_cli import INSPECT_LOG
 from test_source_digest import invoke, stored_digests
 
 from fieldkit import adapters
+from fieldkit.adapters.atif import LABEL_IGNORED as ATIF_IGNORED
 from fieldkit.adapters.chat import LABEL_IGNORED as CHAT_IGNORED
 from fieldkit.evidence.digest import tree_digest
 from fieldkit.evidence.layout import (
@@ -27,7 +29,7 @@ from fieldkit.evidence.layout import (
     SUMMARY,
     Times,
 )
-from fieldkit.evidence.package import build_package
+from fieldkit.evidence.package import IGNORED_INPUT, build_package
 from fieldkit.evidence.pseudonym import Kind, create_key, pseudonym, read_key
 from fieldkit.evidence.verify import verify_package
 from fieldkit.model import TABLES
@@ -170,22 +172,52 @@ def test_the_ledger_names_the_runs_whose_ignored_input_stays_in_run_attributes(
     found = json.loads((ingested["package"] / LEDGER).read_text())
     gap = found["not_counted"]["ignored_input_in_run_attributes"]
     # One run of each adapter whose ignored input partly stays in run attributes.
-    adapters_with_counts = ("chat", "claude-code-session", "codex-session", "inspect")
+    adapters_with_counts = ("atif", "chat", "claude-code-session", "codex-session", "inspect")
     assert gap["runs_by_adapter"] == dict.fromkeys(adapters_with_counts, 1)
 
 
-def test_the_ledger_counts_what_the_chat_adapter_ignored(ingested: dict[str, Any]) -> None:
+@pytest.mark.parametrize(("adapter", "label"), [("chat", CHAT_IGNORED), ("atif", ATIF_IGNORED)])
+def test_the_ledger_counts_what_an_adapter_ignored(
+    ingested: dict[str, Any], adapter: str, label: str
+) -> None:
     with Store(ingested["store"]).connect() as connection:
         values = [
             json.loads(value)
             for (value,) in connection.execute(
-                "SELECT value FROM annotations WHERE label = ?", [CHAT_IGNORED]
+                "SELECT value FROM annotations WHERE run_id = ? AND label = ?",
+                [run_id(adapter), label],
             ).fetchall()
         ]
     assert values
-    chat = pseudonym(ingested["key"], Kind.RUN, run_id("chat"))
+    run = pseudonym(ingested["key"], Kind.RUN, run_id(adapter))
     entries = json.loads((ingested["package"] / LEDGER).read_text())["runs"]
-    stated = next(entry["stated"] for entry in entries if entry["run"] == chat)
+    stated = next(entry["stated"] for entry in entries if entry["run"] == run)
     expected = sum(sum(value.values()) for value in values)
     assert expected >= 1
-    assert stated["ignored_input"][CHAT_IGNORED] == {"records": expected}
+    assert stated["ignored_input"][label] == {"records": expected}
+
+
+def test_the_ledger_knows_the_ignored_label_of_every_installed_adapter() -> None:
+    modules = {type(adapters.get(name)).__module__ for name in adapters.available()}
+    labels = {
+        value
+        for module in sorted(modules)
+        for value in vars(importlib.import_module(module)).values()
+        if isinstance(value, str) and value.endswith(".ignored")
+    }
+    assert {"atif.ignored", "chat.ignored", "transcript.ignored"} <= labels
+    assert labels <= set(IGNORED_INPUT)
+
+
+def test_the_ledger_knows_every_ignored_label_that_the_adapters_wrote(
+    ingested: dict[str, Any],
+) -> None:
+    with Store(ingested["store"]).connect() as connection:
+        written = {
+            label
+            for (label,) in connection.execute(
+                "SELECT DISTINCT label FROM annotations WHERE label LIKE '%.ignored'"
+            ).fetchall()
+        }
+    assert {ATIF_IGNORED, CHAT_IGNORED} <= written
+    assert written <= set(IGNORED_INPUT)

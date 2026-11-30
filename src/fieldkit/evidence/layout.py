@@ -231,7 +231,7 @@ WITHHELD: dict[str, tuple[str, ...]] = {
 
 # The adapters that count input they left out in run attributes, which a package withholds
 # because attributes can hold paths. The ledger names the runs whose counts it lacks.
-COUNTS_IN_ATTRIBUTES = ("chat", "claude-code-session", "codex-session", "inspect")
+COUNTS_IN_ATTRIBUTES = ("atif", "chat", "claude-code-session", "codex-session", "inspect")
 
 
 def ledger_columns() -> dict[str, Any]:

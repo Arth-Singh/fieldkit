@@ -71,6 +71,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 import fieldkit
+from fieldkit.adapters.atif import LABEL_IGNORED as LABEL_ATIF_IGNORED
 from fieldkit.adapters.chat import LABEL_IGNORED as LABEL_CHAT_IGNORED
 from fieldkit.adapters.inspect_log import LABEL_NO_COMMAND
 from fieldkit.adapters.swarmform import LABEL_INCOMPLETE_TRACES, LABEL_TRACE_COUNTS
@@ -151,6 +152,7 @@ def _incomplete_traces(value: Any) -> dict[str, int]:
 IGNORED_INPUT: dict[str, Callable[[Any], dict[str, int]]] = {
     LABEL_IGNORED: lambda value: {"records": _total(LABEL_IGNORED, value)},
     LABEL_CHAT_IGNORED: lambda value: {"records": _total(LABEL_CHAT_IGNORED, value)},
+    LABEL_ATIF_IGNORED: lambda value: {"records": _total(LABEL_ATIF_IGNORED, value)},
     LABEL_TRACE_COUNTS: _trace_counts,
     LABEL_INCOMPLETE_TRACES: _incomplete_traces,
     LABEL_NO_COMMAND: lambda value: {"events": 1},

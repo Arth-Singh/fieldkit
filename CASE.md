@@ -1282,7 +1282,8 @@ Limits of this result, in order of weight:
   commands, 5,708 texts without one (2,633 `not-at-prompt`), no proven start directory,
   and 12,265 commands (45.4%) that can hide a change, 10,662 (39.5%) with `--shell-cwd
   /app`. C-d at an empty line ends bash without a command, so the analysis carries the
-  directory over it (9 trajectories, 759 texts after it).
+  directory over it (9 trajectories, 759 texts after it). The evidence ledger counts
+  `atif.ignored` and names the runs whose further counts stay in run attributes.
 
 ## 12. Sources
 
