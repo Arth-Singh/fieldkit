@@ -278,6 +278,8 @@ Each check has a pass condition fixed before the code exists.
 | V10 | Time of the observed footprints | The snapshots that a SwarmForm environment takes of the workstation of an agent after each command, with its processes stopped | Every change between two snapshots of an agent is an applied observed footprint of the same effect inside that interval, or its miss has a cause outside the system calls of the agents; no footprint inside one interval is of a path that the snapshots show unchanged |
 | | | Status 2026-11-28: met on 4 runs (see Results): 1,467 of 1,472 changes found, 0 at another time, 5 core dumps; 0 of 10,038 footprints contradicted. The condition was written before the check code, after one scratch run of the same rule on the same runs | |
 | | | Status 2026-11-29, all 64 runs: first condition met, 154,307 of 154,625 changes found (99.8%); the 318 misses are 240 links that the harness of an agent makes at its start, 46 core dumps and 32 changes whose footprint lies at another time (884 more were files moved by a rename of a folder, which the check now follows). Second condition not met as written: 86 of 368,543 footprints are of a path that the snapshots show unchanged. Each is a call that left the entry as it was: 80 opens with create-if-absent of a file that existed (68 of one lock file), 6 paths removed or moved and put back with the same inode | |
+| V11 | Evidence package (job J5) | The store a package is made from | No distinct text of the store's name and text columns occurs in the package outside the words it keeps by design; the transfers equal those of the store; `package-verify` passes the package as written and fails each changed byte, changed count, removed file and wrong opening |
+| | | Status 2026-11-30: met on SwarmHarm (527 runs) and SwarmForm (64 runs): 0 of 463,109 and 0 of 1,425,769 store texts outside the kept words (apart from hex strings of 1 to 4 characters inside pseudonyms), 49,480 and 133,603 transfers equal row for row, and every check of `package-verify` fails on its own change (156 mutations of the evidence modules, each caught). Transfers through a pattern (44,209 and 1,078) are checked against their footprints, not recomputed. The condition was written after the code, by the author of the code | |
 
 ### First milestone (M1)
 
@@ -1238,6 +1240,18 @@ Limits of this result, in order of weight:
   SwarmForm (V1 included), the local Claude Code and Codex stores give the same output of
   every check; on the company logs 18 more of 76,460 commands cannot be fully read
   (21,009 -> 21,027) and 5 of 36,101 transfers go away.
+- 2026-11-30: evidence package (job J5). `fieldkit digest` and the run annotation
+  `source.digest` commit each run of `ingest` and the pulls to its raw files.
+  `fieldkit package` writes tables, results, a ledger and a manifest in which every name
+  is a keyed pseudonym (`fieldkit-pseudonym-v1`); `package-open` discloses one name;
+  `package-verify` checks a package without the store or the key and recomputes the
+  transfers and coupling groups. Transfers through a pattern (89% on SwarmHarm) are
+  checked only against their footprints, and the ledger counts them under
+  `not_checkable`. The ledger names, under `not_counted`, the runs of the adapters that
+  keep counts of ignored input in run attributes (chat, inspect and the two session
+  adapters), which the package withholds. Adapter and extractor names and rule ids stay
+  readable. SwarmHarm 5.4 MB in 1.8 s, SwarmForm 7.9 MB in 2.1 s; transfers equal those
+  of the store row for row; no text of either store outside the kept words (V11).
 
 ## 12. Sources
 
