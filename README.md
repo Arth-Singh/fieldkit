@@ -467,8 +467,9 @@ the violations of `--rules` with the SHA-256 of the rule file.
 `ledger.json` gives per run the counts the tables give, the digest of the raw inputs or
 "not committed", and the counts of input that the adapter ignored; the name of every
 column the package withholds; and, with their counts, what a reader can check only in
-part (`not_checkable`) and what the ledger does not count (`not_counted`). `manifest.json` gives the size and SHA-256 of every file
-and one package digest over them, the number to publish in the report.
+part (`not_checkable`) and what the ledger does not count (`not_counted`).
+`manifest.json` gives the size and SHA-256 of every file and one package digest over
+them, the number to publish in the report.
 
 **What it withholds.** Every column of free text: commands, call arguments and results,
 `source_uri`, paths and path prefixes, the attributes of runs and actors, the detail of
