@@ -37,6 +37,7 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+import test_atif_adapter as atif
 import test_chat_adapter as chat
 import test_inspect_adapter as inspect_tests
 import test_session_adapters as sessions
@@ -247,7 +248,30 @@ def chat_run(directory: Path) -> Path:
     return session
 
 
+def atif_run(directory: Path) -> Path:
+    """Terminus-2: a copied step, commands, keys and echoes, and an embedded subagent."""
+    helper = atif.sub("helper-1", atif.step(("search", {"q": "x"}), output="found"))
+    data = atif.document(
+        {"source": "user", "message": "earlier", "is_copied_context": True},
+        atif.step(atif.bash("cd /ap"), atif.bash("p\n"), output=atif.running("busy")),
+        atif.step(
+            atif.bash("C-c"),
+            atif.bash("ls\n"),
+            atif.bash(""),
+            results=[{"source_call_id": "call_1", "content": atif.new(atif.echo("ls"))}],
+        ),
+        atif.step(output="Previous response had parsing errors:\nERROR: no JSON"),
+        atif.delegation({"trajectory_id": "helper-1"}, {"trajectory_path": "sub.json"}),
+        atif.step(atif.done(), atif.bash("pwd\n"), output=atif.screen("/app")),
+        version="ATIF-v1.7",
+        subagent_trajectories=[helper],
+        final_metrics={"total_steps": 6},
+    )
+    return atif.write(directory / "trajectory.json", data)
+
+
 RUNS: dict[str, Callable[[Path], Path]] = {
+    "atif": atif_run,
     "chat": chat_run,
     "swarmform": swarmform_run,
     "swarmharm": swarmharm_run,
