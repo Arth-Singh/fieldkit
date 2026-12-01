@@ -576,7 +576,7 @@
     "tests": [
       "tests/test_package_adapters.py",
       "-k",
-      "chat_adapter_ignored"
+      "adapter_ignored and chat"
     ]
   },
   {
