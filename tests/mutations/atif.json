@@ -1196,5 +1196,23 @@
   "tests": [
    "tests/test_package_adapters.py"
   ]
+ },
+ {
+  "name": "chat-no-command-not-counted",
+  "file": "src/fieldkit/evidence/package.py",
+  "old": "    LABEL_CHAT_NO_COMMAND: lambda value: {\"events\": 1},\n",
+  "new": "",
+  "tests": [
+   "tests/test_package_adapters.py"
+  ]
+ },
+ {
+  "name": "atif-no-command-not-counted",
+  "file": "src/fieldkit/evidence/package.py",
+  "old": "    LABEL_ATIF_NO_COMMAND: lambda value: {\"events\": 1},\n",
+  "new": "",
+  "tests": [
+   "tests/test_package_adapters.py"
+  ]
  }
 ]

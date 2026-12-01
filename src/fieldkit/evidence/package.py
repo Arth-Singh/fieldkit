@@ -72,7 +72,9 @@ import pyarrow.parquet as pq
 
 import fieldkit
 from fieldkit.adapters.atif import LABEL_IGNORED as LABEL_ATIF_IGNORED
+from fieldkit.adapters.atif import LABEL_NO_COMMAND as LABEL_ATIF_NO_COMMAND
 from fieldkit.adapters.chat import LABEL_IGNORED as LABEL_CHAT_IGNORED
+from fieldkit.adapters.chat import LABEL_NO_COMMAND as LABEL_CHAT_NO_COMMAND
 from fieldkit.adapters.inspect_log import LABEL_NO_COMMAND
 from fieldkit.adapters.swarmform import LABEL_INCOMPLETE_TRACES, LABEL_TRACE_COUNTS
 from fieldkit.adapters.swarmharm import LABEL_REFUSAL_POOL_UNKNOWN
@@ -156,6 +158,8 @@ IGNORED_INPUT: dict[str, Callable[[Any], dict[str, int]]] = {
     LABEL_TRACE_COUNTS: _trace_counts,
     LABEL_INCOMPLETE_TRACES: _incomplete_traces,
     LABEL_NO_COMMAND: lambda value: {"events": 1},
+    LABEL_CHAT_NO_COMMAND: lambda value: {"events": 1},
+    LABEL_ATIF_NO_COMMAND: lambda value: {"events": 1},
     LABEL_REFUSAL_POOL_UNKNOWN: lambda value: {"events": 1},
     "swarmharm.snapshot_missing": lambda value: {"events": 1},
 }

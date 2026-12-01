@@ -16,7 +16,9 @@ from test_source_digest import invoke, stored_digests
 
 from fieldkit import adapters
 from fieldkit.adapters.atif import LABEL_IGNORED as ATIF_IGNORED
+from fieldkit.adapters.atif import LABEL_NO_COMMAND as ATIF_NO_COMMAND
 from fieldkit.adapters.chat import LABEL_IGNORED as CHAT_IGNORED
+from fieldkit.adapters.chat import LABEL_NO_COMMAND as CHAT_NO_COMMAND
 from fieldkit.evidence.digest import tree_digest
 from fieldkit.evidence.layout import (
     COUNTS_IN_ATTRIBUTES,
@@ -197,15 +199,46 @@ def test_the_ledger_counts_what_an_adapter_ignored(
     assert stated["ignored_input"][label] == {"records": expected}
 
 
-def test_the_ledger_knows_the_ignored_label_of_every_installed_adapter() -> None:
+@pytest.mark.parametrize(
+    ("adapter", "label"), [("chat", CHAT_NO_COMMAND), ("atif", ATIF_NO_COMMAND)]
+)
+def test_the_ledger_counts_the_events_that_an_adapter_gave_no_command(
+    ingested: dict[str, Any], adapter: str, label: str
+) -> None:
+    with Store(ingested["store"]).connect() as connection:
+        found = connection.execute(
+            "SELECT count(*) FROM annotations WHERE run_id = ? AND label = ?",
+            [run_id(adapter), label],
+        ).fetchone()
+    events = found[0] if found else 0
+    assert events >= 1
+    run = pseudonym(ingested["key"], Kind.RUN, run_id(adapter))
+    entries = json.loads((ingested["package"] / LEDGER).read_text())["runs"]
+    stated = next(entry["stated"] for entry in entries if entry["run"] == run)
+    assert stated["ignored_input"][label] == {"events": events}
+
+
+# The suffixes of the annotation labels that count input an adapter ignored or gave no
+# command. The ledger must count each such label (`IGNORED_INPUT`).
+IGNORED_SUFFIXES = (".ignored", ".no_command")
+
+
+def test_the_ledger_knows_the_ignored_labels_of_every_installed_adapter() -> None:
     modules = {type(adapters.get(name)).__module__ for name in adapters.available()}
     labels = {
         value
         for module in sorted(modules)
         for value in vars(importlib.import_module(module)).values()
-        if isinstance(value, str) and value.endswith(".ignored")
+        if isinstance(value, str) and value.endswith(IGNORED_SUFFIXES)
     }
-    assert {"atif.ignored", "chat.ignored", "transcript.ignored"} <= labels
+    assert {
+        ATIF_IGNORED,
+        ATIF_NO_COMMAND,
+        CHAT_IGNORED,
+        CHAT_NO_COMMAND,
+        "inspect.no_command",
+        "transcript.ignored",
+    } <= labels
     assert labels <= set(IGNORED_INPUT)
 
 
@@ -215,9 +248,8 @@ def test_the_ledger_knows_every_ignored_label_that_the_adapters_wrote(
     with Store(ingested["store"]).connect() as connection:
         written = {
             label
-            for (label,) in connection.execute(
-                "SELECT DISTINCT label FROM annotations WHERE label LIKE '%.ignored'"
-            ).fetchall()
+            for (label,) in connection.execute("SELECT DISTINCT label FROM annotations").fetchall()
+            if label.endswith(IGNORED_SUFFIXES)
         }
-    assert {ATIF_IGNORED, CHAT_IGNORED} <= written
+    assert {ATIF_IGNORED, ATIF_NO_COMMAND, CHAT_IGNORED, CHAT_NO_COMMAND} <= written
     assert written <= set(IGNORED_INPUT)
