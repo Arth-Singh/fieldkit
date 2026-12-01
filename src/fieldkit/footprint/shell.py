@@ -156,6 +156,7 @@ from fieldkit.footprint.inline_python import (
     url_host,
 )
 from fieldkit.footprint.scope import Hides, Reasons, hides_for
+from fieldkit.footprint.sessions import Session, session_of
 from fieldkit.model import Effect
 from fieldkit.resources import path_matches
 
@@ -381,9 +382,16 @@ class ShellAnalysis:
     `changes_directory` is true when the shell of the command may end in another working
     directory than the one it started in: it ran `cd`, `pushd` or `popd` outside a subshell,
     shell text that the analysis did not read, or sourced a file whose content came from an
-    earlier command (that content can still turn out to be in doubt). A shell that keeps its
-    directory from one command to the next then starts the next command in an unknown
+    earlier command (that content can still turn out to be in doubt); or anywhere in it a
+    command may have started a shell on the same file system that reads the input after the
+    command (`su`, `sudo -i`, `tmux`: see `fieldkit.footprint.sessions`). A shell that keeps
+    its directory from one command to the next then starts the next command in an unknown
     directory.
+
+    `leaves_the_system` is true when anywhere in the command, in a subshell or a pipeline
+    too, a command may have started a session on another host or under another root
+    (`ssh host`, `chroot DIR`, `docker exec -it`) that reads the input after the command.
+    The next command of such a shell may run there, where no path means what it says.
     """
 
     effects: tuple[PathEffect, ...]
@@ -396,6 +404,7 @@ class ShellAnalysis:
     module_directories: Mapping[str | None, frozenset[str]] = field(default_factory=dict)
     changes_directory: bool = False
     opaque_reads: tuple[str, ...] = ()
+    leaves_the_system: bool = False
 
     @property
     def hidden_changes(self) -> tuple[str, ...]:
@@ -1294,6 +1303,9 @@ class _Analyser:
         self._state = _State(cwd=cwd)
         # True when the analysis stopped before the end of the command.
         self._stopped_early = False
+        # The sessions that a command may have started, from any shell of the command: an
+        # interactive program reads the terminal also from a subshell or a pipeline.
+        self._sessions: set[Session] = set()
         self._source = _Source(b"")
         self._depth = 0
         self._shell_depth = 0
@@ -1367,7 +1379,10 @@ class _Analyser:
         for name in self._shadowed_modules():
             self._opaque.add(import_shadowed_reason(name), Hides.CHANGES)
         return ShellAnalysis(
-            changes_directory=self._state.changed_directory or self._stopped_early,
+            changes_directory=self._state.changed_directory
+            or self._stopped_early
+            or Session.SAME_SYSTEM in self._sessions,
+            leaves_the_system=Session.ELSEWHERE in self._sessions,
             effects=tuple(self._effects),
             opaque=self._opaque.all(),
             opaque_reads=self._opaque.reads(),
@@ -2111,6 +2126,9 @@ class _Analyser:
             # the next then runs the next one in another shell, whose directory the command
             # does not show.
             self._state.changed_directory = True
+        session = session_of(name.value, [argument.value for argument in arguments])
+        if session is not None:
+            self._sessions.add(session)
         if name.value == "shift" or (name.value == "set" and _sets_parameters(arguments)):
             self.forget_variables(_PARAMETERS)
         if "/" in name.value:

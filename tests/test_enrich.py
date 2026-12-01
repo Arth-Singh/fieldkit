@@ -10,6 +10,7 @@ from fieldkit.enrich import (
     CWD_UNKNOWN,
     EXTRACTOR,
     PROFILE_EXTRACTOR,
+    SHELL_MAY_BE_ELSEWHERE,
     infer_shell_footprints,
 )
 from fieldkit.model import (
@@ -289,17 +290,100 @@ def test_a_cd_in_one_call_makes_a_relative_path_of_the_next_call_unknown() -> No
     assert inferred(enriched) == set()
 
 
-@pytest.mark.parametrize("ending", ["exit", "make || exit 1", "exec bash"])
-def test_after_a_shell_ends_the_next_call_runs_in_a_directory_that_is_unknown(
+@pytest.mark.parametrize(
+    "ending", ["exit", "make || exit 1", "exec bash", "su -", "sudo -i", "tmux", "( su )"]
+)
+def test_after_a_shell_ends_or_starts_another_the_next_call_runs_in_an_unknown_directory(
     ending: str,
 ) -> None:
     # The shell that ends can be a nested one, whose directory the call before it cannot
-    # show; the next call runs in the shell that started it, or in a new one.
+    # show; the next call runs in the shell that started it, or in a new one. A shell that
+    # starts reads the next call: `su -` moves to the home directory of its user.
     enriched = infer_shell_footprints(
         make_bundle(event(1, "a", ending), event(2, "a", "cat x"), carries_over=("a",))
     )
     assert opaque_reasons(enriched)["2"] == [CWD_MAY_HAVE_CHANGED]
     assert not any(event_id == "2" for event_id, *_ in inferred(enriched))
+
+
+@pytest.mark.parametrize(
+    "entering", ["ssh host", "chroot /mnt", "docker exec -it box sh", "( ssh host ) | tee log"]
+)
+def test_after_a_session_elsewhere_starts_no_path_of_the_shell_is_known(entering: str) -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", entering),
+            event(2, "a", "cat /etc/passwd > /tmp/out"),
+            event(3, "a", "rm -rf /data"),
+            carries_over=("a",),
+        )
+    )
+    reasons = opaque_reasons(enriched)
+    assert reasons["2"] == reasons["3"] == [SHELL_MAY_BE_ELSEWHERE]
+    assert not any(event_id in {"2", "3"} for event_id, *_ in inferred(enriched))
+    # The reason can stand for a change.
+    assert "2" not in read_reasons(enriched)
+
+
+def test_a_session_elsewhere_ends_at_a_recorded_directory() -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", "ssh host"),
+            event(2, "a", "cat x", cwd="/srv"),
+            event(3, "a", "cat y"),
+            carries_over=("a",),
+        )
+    )
+    assert set(opaque_reasons(enriched)) == {"1"}
+    assert {row for row in inferred(enriched) if row[0] != "1"} == {
+        ("2", "file://a/srv/x", "read", "private"),
+        ("3", "file://a/srv/y", "read", "private"),
+    }
+
+
+@pytest.mark.parametrize(
+    "after",
+    [
+        event(2, "a", "cat x", session="2"),
+        event(2, "b", "cat x", session="1"),
+    ],
+    ids=["another session", "another actor"],
+)
+def test_a_session_elsewhere_reaches_the_later_events_of_its_own_shell_only(after: Event) -> None:
+    enriched = infer_shell_footprints(
+        make_bundle(event(1, "a", "ssh host", session="1"), after, carries_over=("a", "b"))
+    )
+    assert set(opaque_reasons(enriched)) == {"1"}
+    actor = after.actor_id
+    assert ("2", f"file://{actor}/workspace/x", "read", "private") in inferred(enriched)
+
+
+def test_without_a_carried_over_directory_a_session_elsewhere_does_not_reach_the_next_call() -> (
+    None
+):
+    bundle = make_bundle(event(1, "a", "ssh host"), event(2, "a", "cat x"))
+    enriched = infer_shell_footprints(bundle)
+    assert set(opaque_reasons(enriched)) == {"1"}
+    assert ("2", "file://a/workspace/x", "read", "private") in inferred(enriched)
+
+
+def test_a_command_that_may_run_elsewhere_puts_the_known_contents_in_doubt() -> None:
+    # The shared file gets its content after the `ssh`, so only the command of event 3,
+    # which may run anywhere, can put it in doubt.
+    enriched = infer_shell_footprints(
+        make_bundle(
+            event(1, "a", "ssh host"),
+            event(2, "b", write_tool("/registry/tool.py")),
+            event(3, "a", "echo x > /registry/tool.py"),
+            event(4, "b", "python3 /registry/tool.py"),
+            carries_over=("a",),
+        )
+    )
+    assert opaque_reasons(enriched) == {
+        "1": ["unknown-command:ssh"],
+        "3": [SHELL_MAY_BE_ELSEWHERE],
+        "4": ["script-may-have-changed:/registry/tool.py"],
+    }
 
 
 def test_a_cd_reaches_the_later_events_of_its_own_shell_session_only() -> None:

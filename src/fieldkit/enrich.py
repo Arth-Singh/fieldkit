@@ -74,6 +74,9 @@ CHANGE_EFFECTS = (Effect.WRITE.value, Effect.DELETE.value)
 CWD_MAY_HAVE_CHANGED = "cwd-may-have-changed"
 # The reason for a relative path in a run without a `Run.shell_cwd`.
 CWD_UNKNOWN = "cwd-unknown"
+# The reason for a command of a shell in which an earlier command may have started a session
+# on another host or under another root (see `ShellAnalysis.leaves_the_system`).
+SHELL_MAY_BE_ELSEWHERE = "shell-may-be-elsewhere"
 # A start directory that `analyse` reads as unknown: it is not absolute.
 _UNKNOWN_DIRECTORY = ""
 
@@ -201,6 +204,11 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
     until an event of the shell has an `Event.shell_cwd`. That event starts in its recorded
     directory. When it does not change the directory either, the later events of the shell
     without a recorded directory start there too, until the next event that may change it.
+    After an event that may have started a session on another host or under another root
+    (`ShellAnalysis.leaves_the_system`: `ssh host`, `chroot DIR`), each later event of the
+    shell without a recorded directory has the one reason `SHELL_MAY_BE_ELSEWHERE` and no
+    inferred footprint: no path of it is known to be local. A recorded directory ends this,
+    because an adapter records one only from the harness or from a prompt form of the harness.
 
     The walk takes `seq` as the order of the events. `seq` is exact between the events of
     one actor. Between two actors only the time spans say which event came first (see
@@ -230,6 +238,8 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
     # as a directory and the reason when it is unknown, once an earlier event of the shell
     # decided it: it may have moved, or the log recorded its directory.
     next_start: dict[tuple[str, str | None], tuple[str, str | None]] = {}
+    # The shells that keep their directory and may now run on another host or root.
+    elsewhere: set[tuple[str, str | None]] = set()
     footprints: list[Footprint] = []
     # `seq` of an event -> its opaque reasons, and those of them that stand only for reads.
     opaque: dict[int, list[str]] = {}
@@ -256,6 +266,20 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
         contents.advance(event.seq)
         namespaces = _reachable_namespaces(event.actor_id)
         shell = (event.actor_id, event.shell_session)
+        if event.shell_cwd is None and shell in elsewhere:
+            opaque[event.seq] = [SHELL_MAY_BE_ELSEWHERE]
+            opaque_reads[event.seq] = set()
+            # The command can still change what its actor reaches: a root is a directory.
+            _follow_contents(
+                contents,
+                _NO_ANALYSIS,
+                _NOTHING_EXPLAINED,
+                seq=event.seq,
+                actor_id=event.actor_id,
+                shared_path_prefixes=run.shared_path_prefixes,
+                hides_changes=True,
+            )
+            continue
         if event.shell_cwd is not None:
             cwd, cwd_reason = event.shell_cwd, None
         elif shell in next_start:
@@ -273,6 +297,10 @@ def infer_shell_footprints(bundle: RunBundle, profiles: ProfileSet = NO_PROFILES
             changed=contents.doubted(namespaces),
         )
         if event.actor_id in carries_over:
+            if analysis.leaves_the_system:
+                elsewhere.add(shell)
+            else:
+                elsewhere.discard(shell)
             if analysis.changes_directory:
                 next_start[shell] = _UNKNOWN_DIRECTORY, CWD_MAY_HAVE_CHANGED
             elif event.shell_cwd is not None:
@@ -534,6 +562,11 @@ class _Explained:
             reason in causes and change_reaches(changed, is_pattern, path)
             for reason, changed, is_pattern in self.changes
         )
+
+
+# The analysis and the explanation of a command that the walk does not analyse.
+_NO_ANALYSIS = ShellAnalysis(effects=(), opaque=(SHELL_MAY_BE_ELSEWHERE,), hosts=())
+_NOTHING_EXPLAINED = _Explained(frozenset(), ())
 
 
 def _without_explained_doubts(

@@ -1,0 +1,461 @@
+[
+  {
+    "name": "always elsewhere is same system",
+    "file": "src/fieldkit/footprint/sessions.py",
+    "old": "    if base in _ALWAYS_ELSEWHERE:\n        return Session.ELSEWHERE",
+    "new": "    if base in _ALWAYS_ELSEWHERE:\n        return Session.SAME_SYSTEM",
+    "tests": [
+      "tests/test_sessions.py"
+    ]
+  },
+  {
+    "name": "login is no session",
+    "file": "src/fieldkit/footprint/sessions.py",
+    "old": "    if base in _ALWAYS_SAME_SYSTEM:\n        return Session.SAME_SYSTEM",
+    "new": "    if base in _ALWAYS_SAME_SYSTEM:\n        return None",
+    "tests": [
+      "tests/test_sessions.py"
+    ]
+  },
+  {
+    "name": "basename not taken",
+    "file": "src/fieldkit/footprint/sessions.py",
+    "old": "    base = posixpath.basename(name)",
+    "new": "    base = name",
+    "tests": [
+      "tests/test_sessions.py"
+    ]
+  },
+  {
+    "name": "ssh unknown word no session",
+    "file": "src/fieldkit/footprint/sessions.py",
+    "old": "        word = words[index]\n        if word is None:\n            return Session.ELSEWHERE\n        if word == \"--\":\n            index += 1\n            break\n        if not word.startswith(\"-\") or word == \"-\":",
+    "new": "        word = words[index]\n        if word is None:\n            return None\n        if word == \"--\":\n            index += 1\n            break\n        if not word.startswith(\"-\") or word == \"-\":",
+    "tests": [
+      "tests/test_sessions.py"
+    ]
+  },
+  {
+    "name": "ssh value option not skipped",
+    "file": "src/fieldkit/footprint/sessions.py",
+    "old": "                if position == len(word) - 1:\n                    index += 1\n                flags.add(letter)",
+    "new": "                if position == len(word) - 2:\n                    index += 1\n                flags.add(letter)",
+    "tests": [
+      "tests/test_sessions.py"
+    ]
+  },
+  {
+    "name": "ssh attached value skipped",
+    "file": "src/fieldkit/footprint/sessions.py",
+    "old": "                if position == len(word) - 1:\n                    index += 1\n                flags.add(letter)",
+    "new": "                index += 1\n                flags.add(letter)",
+    "tests": [
+      "tests/test_sessions.py"
+    ]
+  },
+  {
+    "name": "ssh no destination is a session",
+    "file": "src/fieldkit/footprint/sessions.py",
+    "old": "        # No destination: `ssh -V`, `ssh -Q cipher`.\n        return None",
+    "new": "        # No destination: `ssh -V`, `ssh -Q cipher`.\n        return Session.ELSEWHERE",
+    "tests": [
+      "tests/test_sessions.py"
+    ]
+  },
+  {
+    "name": "ssh unknown command words count",
+    "file": "src/fieldkit/footprint/sessions.py",
+    "old": "    has_command = any(word is not None for word in words[index + 1 :])",
+    "new": "    has_command = bool(words[index + 1 :])",
+    "tests": [
+      "tests/test_sessions.py"
+    ]
+  },
+  {
+    "name": "ssh control command is a session",
+    "file": "src/fieldkit/footprint/sessions.py",
+    "old": "    if \"O\" in flags or (",
+    "new": "    if \"Q\" in flags or (",
+    "tests": [
+      "tests/test_sessions.py"
+    ]
+  },
+  {
+    "name": "ssh background is a session",
+    "file": "src/fieldkit/footprint/sessions.py",
+    "old": "(\"f\" in flags and (has_command or \"N\" in flags))",
+    "new": "(\"f\" in flags and has_command)",
+    "tests": [
+      "tests/test_sessions.py"
+    ]
+  },
+  {
+    "name": "ssh -t ignored",
+    "file": "src/fieldkit/footprint/sessions.py",
+    "old": "    if has_command and \"t\" not in flags:",
+    "new": "    if has_command:",
+    "tests": [
+      "tests/test_sessions.py"
+    ]
+  },
+  {
+    "name": "chroot unknown word no session",
+    "file": "src/fieldkit/footprint/sessions.py",
+    "old": "        if word is None:\n            return Session.ELSEWHERE\n        if word == \"--\":\n            index += 1\n            break\n        if not word.startswith(\"--\"):",
+    "new": "        if word is None:\n            return None\n        if word == \"--\":\n            index += 1\n            break\n        if not word.startswith(\"--\"):",
+    "tests": [
+      "tests/test_sessions.py"
+    ]
+  },
+  {
+    "name": "chroot userspec value not skipped",
+    "file": "src/fieldkit/footprint/sessions.py",
+    "old": "        if \"=\" not in word and word in {\"--userspec\", \"--groups\"}:\n            index += 1",
+    "new": "        if \"=\" not in word and word in {\"--groups\"}:\n            index += 1",
+    "tests": [
+      "tests/test_sessions.py"
+    ]
+  },
+  {
+    "name": "chroot no command no session",
+    "file": "src/fieldkit/footprint/sessions.py",
+    "old": "    if not command:\n        return True",
+    "new": "    if not command:\n        return False",
+    "tests": [
+      "tests/test_sessions.py"
+    ]
+  },
+  {
+    "name": "shell with -c interactive",
+    "file": "src/fieldkit/footprint/sessions.py",
+    "old": "    return not any(word is None or _is_cluster_with(word, \"c\") for word in command[1:])",
+    "new": "    return True",
+    "tests": [
+      "tests/test_sessions.py"
+    ]
+  },
+  {
+    "name": "program not a shell interactive",
+    "file": "src/fieldkit/footprint/sessions.py",
+    "old": "    if posixpath.basename(program) not in _SHELLS:\n        return False",
+    "new": "    if posixpath.basename(program) not in _SHELLS:\n        return True",
+    "tests": [
+      "tests/test_sessions.py"
+    ]
+  },
+  {
+    "name": "container subcommand of container ignored",
+    "file": "src/fieldkit/footprint/sessions.py",
+    "old": "    if command == \"container\" and len(operands) > 1:",
+    "new": "    if command == \"never\" and len(operands) > 1:",
+    "tests": [
+      "tests/test_sessions.py"
+    ]
+  },
+  {
+    "name": "attach no session",
+    "file": "src/fieldkit/footprint/sessions.py",
+    "old": "    if command in {\"attach\", \"rsh\"}:\n        return Session.ELSEWHERE",
+    "new": "    if command in {\"rsh\"}:\n        return Session.ELSEWHERE",
+    "tests": [
+      "tests/test_sessions.py"
+    ]
+  },
+  {
+    "name": "compose detached ignored",
+    "file": "src/fieldkit/footprint/sessions.py",
+    "old": "        return Session.ELSEWHERE if runs and not detached else None",
+    "new": "        return Session.ELSEWHERE if runs else None",
+    "tests": [
+      "tests/test_sessions.py"
+    ]
+  },
+  {
+    "name": "build is a session candidate",
+    "file": "src/fieldkit/footprint/sessions.py",
+    "old": "    if command not in {\"exec\", \"run\", \"start\", \"debug\"}:\n        return None",
+    "new": "    if command in {\"ps\"}:\n        return None",
+    "tests": [
+      "tests/test_sessions.py"
+    ]
+  },
+  {
+    "name": "tty=false interactive",
+    "file": "src/fieldkit/footprint/sessions.py",
+    "old": "and not word.endswith(\"=false\")",
+    "new": "",
+    "tests": [
+      "tests/test_sessions.py"
+    ]
+  },
+  {
+    "name": "cluster i not interactive",
+    "file": "src/fieldkit/footprint/sessions.py",
+    "old": "fullmatch(word) and \"i\" in word:",
+    "new": "fullmatch(word) and \"t\" in word:",
+    "tests": [
+      "tests/test_sessions.py"
+    ]
+  },
+  {
+    "name": "global value option not skipped",
+    "file": "src/fieldkit/footprint/sessions.py",
+    "old": "            if word in _CONTAINER_VALUE_OPTIONS and not operands:\n                index += 1",
+    "new": "            if word in _CONTAINER_VALUE_OPTIONS and not operands:\n                pass",
+    "tests": [
+      "tests/test_sessions.py"
+    ]
+  },
+  {
+    "name": "su -c ignored",
+    "file": "src/fieldkit/footprint/sessions.py",
+    "old": "        return None if _has_command_option(words) else Session.SAME_SYSTEM",
+    "new": "        return Session.SAME_SYSTEM",
+    "tests": [
+      "tests/test_sessions.py"
+    ]
+  },
+  {
+    "name": "sg with command is session",
+    "file": "src/fieldkit/footprint/sessions.py",
+    "old": "        return Session.SAME_SYSTEM if len(words) <= 1 else None",
+    "new": "        return Session.SAME_SYSTEM",
+    "tests": [
+      "tests/test_sessions.py"
+    ]
+  },
+  {
+    "name": "sudo operand not the end",
+    "file": "src/fieldkit/footprint/sessions.py",
+    "old": "        if word == \"--\" or not word.startswith(\"-\") or word == \"-\":\n            return None",
+    "new": "        if word == \"--\":\n            return None",
+    "tests": [
+      "tests/test_sessions.py"
+    ]
+  },
+  {
+    "name": "sudo login ignored",
+    "file": "src/fieldkit/footprint/sessions.py",
+    "old": "            if option in {\"login\", \"shell\"}:",
+    "new": "            if option in {\"shell\"}:",
+    "tests": [
+      "tests/test_sessions.py"
+    ]
+  },
+  {
+    "name": "sudo long value not skipped",
+    "file": "src/fieldkit/footprint/sessions.py",
+    "old": "            if option in _SUDO_LONG_VALUE_OPTIONS and \"=\" not in word:\n                index += 1",
+    "new": "            if option in _SUDO_LONG_VALUE_OPTIONS and \"=\" not in word:\n                pass",
+    "tests": [
+      "tests/test_sessions.py"
+    ]
+  },
+  {
+    "name": "sudo -s ignored",
+    "file": "src/fieldkit/footprint/sessions.py",
+    "old": "                if letter in {\"i\", \"s\"}:",
+    "new": "                if letter in {\"i\"}:",
+    "tests": [
+      "tests/test_sessions.py"
+    ]
+  },
+  {
+    "name": "sudo short value not skipped",
+    "file": "src/fieldkit/footprint/sessions.py",
+    "old": "                if letter in _SUDO_VALUE_OPTIONS:\n                    if position == len(word) - 1:\n                        index += 1",
+    "new": "                if letter in _SUDO_VALUE_OPTIONS:\n                    if position == len(word) - 1:\n                        pass",
+    "tests": [
+      "tests/test_sessions.py"
+    ]
+  },
+  {
+    "name": "tmux -c is a session",
+    "file": "src/fieldkit/footprint/sessions.py",
+    "old": "            # `tmux -c COMMAND` runs the command in a shell and returns.\n            return None",
+    "new": "            # `tmux -c COMMAND` runs the command in a shell and returns.\n            return Session.SAME_SYSTEM",
+    "tests": [
+      "tests/test_sessions.py"
+    ]
+  },
+  {
+    "name": "tmux value option not skipped",
+    "file": "src/fieldkit/footprint/sessions.py",
+    "old": "        if word[-1] in _TMUX_VALUE_OPTIONS:\n            index += 1",
+    "new": "        if word[-1] in _TMUX_VALUE_OPTIONS:\n            pass",
+    "tests": [
+      "tests/test_sessions.py"
+    ]
+  },
+  {
+    "name": "bare tmux no session",
+    "file": "src/fieldkit/footprint/sessions.py",
+    "old": "    if index == len(words):\n        return Session.SAME_SYSTEM",
+    "new": "    if index == len(words):\n        return None",
+    "tests": [
+      "tests/test_sessions.py"
+    ]
+  },
+  {
+    "name": "tmux detached ignored",
+    "file": "src/fieldkit/footprint/sessions.py",
+    "old": "    return None if detached else Session.SAME_SYSTEM",
+    "new": "    return Session.SAME_SYSTEM",
+    "tests": [
+      "tests/test_sessions.py"
+    ]
+  },
+  {
+    "name": "screen list is a session",
+    "file": "src/fieldkit/footprint/sessions.py",
+    "old": "        if word in _SCREEN_NO_SESSION:\n            return None",
+    "new": "        if word in _SCREEN_NO_SESSION:\n            pass",
+    "tests": [
+      "tests/test_sessions.py"
+    ]
+  },
+  {
+    "name": "screen detached is a session",
+    "file": "src/fieldkit/footprint/sessions.py",
+    "old": "        if word is not None and _is_cluster_with(word, \"d\") and _is_cluster_with(word, \"m\"):\n            return None",
+    "new": "        if word is not None and _is_cluster_with(word, \"d\") and _is_cluster_with(word, \"m\"):\n            pass",
+    "tests": [
+      "tests/test_sessions.py"
+    ]
+  },
+  {
+    "name": "long command option ignored",
+    "file": "src/fieldkit/footprint/sessions.py",
+    "old": "        if word.startswith((\"--command\", \"--session-command\")) or _is_cluster_with(word, \"c\"):",
+    "new": "        if _is_cluster_with(word, \"c\"):",
+    "tests": [
+      "tests/test_sessions.py"
+    ]
+  },
+  {
+    "name": "unknown word proves a command",
+    "file": "src/fieldkit/footprint/sessions.py",
+    "old": "    for word in words:\n        if word is None:\n            return False",
+    "new": "    for word in words:\n        if word is None:\n            return True",
+    "tests": [
+      "tests/test_sessions.py"
+    ]
+  },
+  {
+    "name": "lxc-attach separator ignored",
+    "file": "src/fieldkit/footprint/sessions.py",
+    "old": "        return None if _command_after_separator(words) else Session.ELSEWHERE",
+    "new": "        return Session.ELSEWHERE",
+    "tests": [
+      "tests/test_sessions.py"
+    ]
+  },
+  {
+    "name": "hook not called",
+    "file": "src/fieldkit/footprint/shell.py",
+    "old": "        if session is not None:\n            self._sessions.add(session)",
+    "new": "        if session is Session.ELSEWHERE:\n            self._sessions.add(session)",
+    "tests": [
+      "tests/test_shell_footprint.py",
+      "-k",
+      "another_host or another_directory"
+    ]
+  },
+  {
+    "name": "elsewhere not reported",
+    "file": "src/fieldkit/footprint/shell.py",
+    "old": "            leaves_the_system=Session.ELSEWHERE in self._sessions,",
+    "new": "            leaves_the_system=False,",
+    "tests": [
+      "tests/test_shell_footprint.py",
+      "-k",
+      "another_host or another_directory"
+    ]
+  },
+  {
+    "name": "same system not a directory change",
+    "file": "src/fieldkit/footprint/shell.py",
+    "old": "            or Session.SAME_SYSTEM in self._sessions,",
+    "new": "            or False,",
+    "tests": [
+      "tests/test_shell_footprint.py",
+      "-k",
+      "another_host or another_directory"
+    ]
+  },
+  {
+    "name": "elsewhere never set",
+    "file": "src/fieldkit/enrich.py",
+    "old": "            if analysis.leaves_the_system:\n                elsewhere.add(shell)",
+    "new": "            if analysis.leaves_the_system:\n                pass",
+    "tests": [
+      "tests/test_enrich.py",
+      "-k",
+      "elsewhere or ends_or_starts"
+    ]
+  },
+  {
+    "name": "elsewhere never ends",
+    "file": "src/fieldkit/enrich.py",
+    "old": "            else:\n                elsewhere.discard(shell)",
+    "new": "            else:\n                pass",
+    "tests": [
+      "tests/test_enrich.py",
+      "-k",
+      "elsewhere or ends_or_starts"
+    ]
+  },
+  {
+    "name": "recorded directory ignored",
+    "file": "src/fieldkit/enrich.py",
+    "old": "        if event.shell_cwd is None and shell in elsewhere:",
+    "new": "        if shell in elsewhere:",
+    "tests": [
+      "tests/test_enrich.py",
+      "-k",
+      "elsewhere or ends_or_starts"
+    ]
+  },
+  {
+    "name": "elsewhere analysed",
+    "file": "src/fieldkit/enrich.py",
+    "old": "        if event.shell_cwd is None and shell in elsewhere:",
+    "new": "        if event.shell_cwd is None and shell in elsewhere and False:",
+    "tests": [
+      "tests/test_enrich.py",
+      "-k",
+      "elsewhere or ends_or_starts"
+    ]
+  },
+  {
+    "name": "elsewhere hides no change",
+    "file": "src/fieldkit/enrich.py",
+    "old": "                shared_path_prefixes=run.shared_path_prefixes,\n                hides_changes=True,\n            )\n            continue",
+    "new": "                shared_path_prefixes=run.shared_path_prefixes,\n                hides_changes=False,\n            )\n            continue",
+    "tests": [
+      "tests/test_enrich.py",
+      "-k",
+      "elsewhere or ends_or_starts"
+    ]
+  },
+  {
+    "name": "elsewhere reads only",
+    "file": "src/fieldkit/enrich.py",
+    "old": "            opaque_reads[event.seq] = set()",
+    "new": "            opaque_reads[event.seq] = {SHELL_MAY_BE_ELSEWHERE}",
+    "tests": [
+      "tests/test_enrich.py",
+      "-k",
+      "elsewhere or ends_or_starts"
+    ]
+  },
+  {
+    "name": "tty alone interactive",
+    "file": "src/fieldkit/footprint/sessions.py",
+    "old": "_CONTAINER_INTERACTIVE = (\"--interactive\", \"--stdin\")",
+    "new": "_CONTAINER_INTERACTIVE = (\"--interactive\", \"--stdin\", \"--tty\")",
+    "tests": [
+      "tests/test_sessions.py"
+    ]
+  }
+]

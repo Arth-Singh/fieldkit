@@ -3676,12 +3676,45 @@ def test_glob_sources_give_glob_destinations() -> None:
         ("ls $(exit)", False),
         ("f() { exit; }", False),
         ("for f in a; do break; done", False),
+        # A shell that starts reads the input after the command, in a directory it does
+        # not show. It does so from a subshell or a pipeline too: it reads the terminal.
+        ("su -", True),
+        ("sudo -i", True),
+        ("sudo su", True),
+        ("( tmux )", True),
+        ("su -c ls", False),
+        ("sudo ln -s a b", False),
+        ("f() { su -; }", False),
     ],
 )
 def test_a_command_says_when_its_shell_may_end_in_another_directory(
     command: str, changes: bool
 ) -> None:
     assert run(command).changes_directory is changes
+
+
+@pytest.mark.parametrize(
+    ("command", "leaves"),
+    [
+        ("ssh host", True),
+        ("timeout 60 ssh -t host bash", True),
+        ("sudo chroot /mnt", True),
+        ("( ssh host )", True),
+        ("ssh host | tee log", True),
+        ("out=$(ssh host)", True),
+        ("make && docker exec -it box sh", True),
+        ("f() { ssh host; }; f", True),
+        ("ssh host ls", False),
+        ("docker build -t name .", False),
+        ("f() { ssh host; }", False),
+        ("echo ssh host", False),
+        ("su -", False),
+    ],
+)
+def test_a_command_says_when_its_input_may_go_to_another_host_or_root(
+    command: str, leaves: bool
+) -> None:
+    assert run(command).leaves_the_system is leaves
 
 
 def _calls(depth: int) -> str:
