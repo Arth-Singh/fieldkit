@@ -618,7 +618,9 @@
     "old": "        return f\"make_timestamp(epoch_us(t.{column}))\"",
     "new": "        return f\"make_timestamp(epoch_us(t.{column}) - first.first_us)\"",
     "tests": [
-      "tests/test_package.py"
+      "tests/test_package.py",
+      "-k",
+      "given_times"
     ]
   },
   {
@@ -649,7 +651,9 @@
     "old": "(\"is_glob\", \"detail_flag(t.detail, '$.is_glob')\"),",
     "new": "(\"is_glob\", \"false\"),",
     "tests": [
-      "tests/test_package.py"
+      "tests/test_package.py",
+      "-k",
+      "detail_flags"
     ]
   },
   {
@@ -658,7 +662,9 @@
     "old": "(\"makes_directory\", \"detail_flag(t.detail, '$.makes_directory')\"),",
     "new": "(\"makes_directory\", \"false\"),",
     "tests": [
-      "tests/test_package.py"
+      "tests/test_package.py",
+      "-k",
+      "detail_flags"
     ]
   },
   {
@@ -667,7 +673,9 @@
     "old": "WHEN 'VARCHAR' THEN json_extract_string(detail, path) <> ''",
     "new": "WHEN 'VARCHAR' THEN false",
     "tests": [
-      "tests/test_package.py"
+      "tests/test_package.py",
+      "-k",
+      "detail_flags"
     ]
   },
   {
@@ -676,7 +684,9 @@
     "old": "WHEN 'UBIGINT' THEN CAST(json_extract(detail, path) AS DOUBLE) <> 0",
     "new": "WHEN 'UBIGINT' THEN false",
     "tests": [
-      "tests/test_package.py"
+      "tests/test_package.py",
+      "-k",
+      "detail_flags"
     ]
   },
   {
@@ -685,7 +695,9 @@
     "old": "WHEN 'BOOLEAN' THEN CAST(json_extract(detail, path) AS BOOLEAN)",
     "new": "WHEN 'BOOLEAN' THEN false",
     "tests": [
-      "tests/test_package.py"
+      "tests/test_package.py",
+      "-k",
+      "detail_flags"
     ]
   },
   {
