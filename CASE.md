@@ -1277,13 +1277,22 @@ Limits of this result, in order of weight:
   subagent trajectories are child actors. The keystrokes of Terminus-2 give a command only
   where the log shows that bash read them: bash at its prompt, or the echo of the line
   after a prompt in the output of the step; keys, unsent lines, typeahead and texts that
-  an older Harbor dropped keep a counted reason. On the terminal-bench 2.0 leaderboard
-  (revision 572b2614) all 1,449 files load; the 890 Terminus-2 trajectories give 26,989
-  commands, 5,708 texts without one (2,633 `not-at-prompt`), no proven start directory,
-  and 12,265 commands (45.4%) that can hide a change, 10,662 (39.5%) with `--shell-cwd
-  /app`. C-d at an empty line ends bash without a command, so the analysis carries the
-  directory over it (9 trajectories, 759 texts after it). The evidence ledger counts
-  `atif.ignored` and names the runs whose further counts stay in run attributes.
+  an older Harbor dropped keep a counted reason, which `fieldkit coverage` counts as
+  shell calls with no command to read. On the terminal-bench 2.0 leaderboard (revision
+  572b2614) all 1,741 files load; the 890 Terminus-2 trajectories give 26,989 commands,
+  5,708 calls without one (2,633 `not-at-prompt`), no proven start directory, 42 commands
+  that may start a session elsewhere and 2 on the same system (262 later events have only
+  `shell-may-be-elsewhere`), and 12,368 commands (45.8%) that can hide a change, 10,765
+  (39.9%) with `--shell-cwd /app`. Measured on 55cf121, before the session rule, these
+  were 12,265 (45.4%) and 10,662 (39.5%): the rule adds 103 commands that can hide a
+  change and 101 that cannot be fully read, and removes 135 inferred footprints (20,737
+  -> 20,602; 156 with `/app`, 30,583 -> 30,427). The first count read a sample of the
+  Claude Code and Codex submissions (396 and 100 files); this one reads all 440 and 348.
+  C-d is a key and gives no command, so the directory carries over it; that is wrong
+  only where the shell it ends started in another directory, which a `cd` before it or
+  a command of `fieldkit.footprint.sessions` already makes unknown (9 trajectories send
+  C-d). The evidence ledger counts `atif.ignored`, `atif.no_command` and
+  `chat.no_command`, and names the runs whose further counts stay in run attributes.
 
 ## 12. Sources
 

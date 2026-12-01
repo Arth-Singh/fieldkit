@@ -213,18 +213,27 @@ fieldkit coverage --store data/mine
 
   What it cannot know: a program that prints a line that ends in `$` or `#` looks like
   the prompt of bash; a command whose echo the output cut off is proven only by the
-  prompt; C-d is a key, so after C-d at an empty line, which ends that bash, the analysis
-  carries the directory over; another tmux than 3.4 can read other texts as keys. On the
-  terminal-bench 2.0 leaderboard (`harborframework/terminal-bench-2-leaderboard`,
-  Apache-2.0, revision 572b2614) all 1,449 ATIF files of four submissions load. The 890
+  prompt; another tmux than 3.4 can read other texts as keys. C-d is a key and no command,
+  so the analysis carries the directory over it, also where C-d ends a shell and the one
+  before it reads on. That is wrong only when the two shells started in different
+  directories: the log records no directory, so after a `cd` it stays unknown, and a
+  shell that a command of `fieldkit.footprint.sessions` starts (`su -`, `ssh host`,
+  `docker exec -it`) makes it unknown, or the shell elsewhere, from that command on. A
+  program that this list does not name and that opens a shell in another directory or
+  on another system is not followed.
+
+  On the terminal-bench 2.0 leaderboard (`harborframework/terminal-bench-2-leaderboard`,
+  Apache-2.0, revision 572b2614) all 1,741 ATIF files of four submissions load. The 890
   Terminus-2 trajectories (Claude Opus 4.6 and GLM-5, with 63 summarization files) give
-  34,215 events and 26,989 shell commands; 5,708 texts have no command, 2,633 of them
-  `not-at-prompt` and 2,079 `wait`. No start directory is proven and no event has a
-  status. Without `--shell-cwd`, 12,265 commands (45.4%) can hide a change; with
-  `--shell-cwd /app`, the directory of the first prompt in 823 of the 890, 10,662
-  (39.5%). All footprints are inferred: 20,737, and 30,583 with the declaration. 9
-  trajectories send C-d, with 759 texts after it. The 396 Claude Code and 100 Codex trajectories load as 20,205 events without
-  a command.
+  34,215 events and 26,989 shell commands; 5,708 calls have no command to read, 2,633 of
+  them `not-at-prompt` and 2,079 `wait`. No start directory is proven and no event has a
+  status. 42 commands may start a session elsewhere and 2 one on the same system, in 12
+  trajectories; 262 later events have only the reason `shell-may-be-elsewhere`. Without
+  `--shell-cwd`, 12,368 commands (45.8%) can hide a change; with `--shell-cwd /app`, the
+  directory of the first prompt in 823 of the 890, 10,765 (39.9%). All footprints are
+  inferred: 20,602, and 30,427 with the declaration. 9 trajectories send C-d, with 759
+  texts after it. The 440 Claude Code and 348 Codex trajectories load as 34,213 events
+  without a command.
 - `--shell-cwd` works with every adapter. A directory that the logs prove wins, and a
   declared one that differs from it stops the ingest; the run attribute `cwd_evidence`
   records `declared` when the declaration is used.
@@ -263,7 +272,8 @@ Two fields keep a finding honest:
 
 - **Adapters** (`fieldkit.adapters`): the session logs of Claude Code and the rollout
   files of Codex; plain folders of Claude Code and Codex logs; Inspect logs; chat
-  messages with tool calls (OpenAI, Anthropic, OpenHands); SwarmHarm run directories;
+  messages with tool calls (OpenAI, Anthropic, OpenHands); Harbor trajectories (ATIF),
+  with the keystrokes of Terminus-2; SwarmHarm run directories;
   SwarmForm run directories, whose system call
   traces give observed footprints (the `strace` parser is `fieldkit.strace`); a company of
   Claude Code and Codex agents on one host. Parsers for the transcript and session formats
