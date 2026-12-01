@@ -439,6 +439,11 @@ def coverage_command(
     typer.echo(f"  the analysis cannot fully read     {unread}")
     known = found.shell_events - found.change_opaque_events
     typer.echo(f"  changes known in full              {known}{_share(found.changes_known_share)}")
+    if found.without_command:
+        calls = sum(counted.events for counted in found.without_command)
+        typer.echo(f"shell calls with no command to read  {calls}")
+        for counted in found.without_command:
+            typer.echo(f"  {counted.name:<34} {counted.events}")
     typer.echo("footprints, by how the tool knows them")
     for origin, count in found.footprints_by_origin.items():
         typer.echo(f"  {origin:<34} {count}")

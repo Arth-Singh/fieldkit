@@ -1,0 +1,83 @@
+[
+  {
+    "name": "actor annotations counted",
+    "file": "src/fieldkit/coverage.py",
+    "old": "WHERE subject_kind = ? AND ends_with(label, ?)",
+    "new": "WHERE subject_kind <> ? AND ends_with(label, ?)",
+    "tests": [
+      "tests/test_coverage.py"
+    ]
+  },
+  {
+    "name": "any label counted",
+    "file": "src/fieldkit/coverage.py",
+    "old": "WHERE subject_kind = ? AND ends_with(label, ?)",
+    "new": "WHERE subject_kind = ? AND (ends_with(label, ?) OR true)",
+    "tests": [
+      "tests/test_coverage.py"
+    ]
+  },
+  {
+    "name": "order by name only",
+    "file": "src/fieldkit/coverage.py",
+    "old": "            ORDER BY events DESC, label, reason",
+    "new": "            ORDER BY label, reason",
+    "tests": [
+      "tests/test_coverage.py"
+    ]
+  },
+  {
+    "name": "reason left as JSON",
+    "file": "src/fieldkit/coverage.py",
+    "old": "SELECT label, json_extract_string(value, '$') AS reason",
+    "new": "SELECT label, value AS reason",
+    "tests": [
+      "tests/test_coverage.py"
+    ]
+  },
+  {
+    "name": "counts dropped",
+    "file": "src/fieldkit/coverage.py",
+    "old": "        without_command=tuple(NoCommandCount(*row) for row in without_command),",
+    "new": "        without_command=(),",
+    "tests": [
+      "tests/test_coverage.py"
+    ]
+  },
+  {
+    "name": "suffix kept in name",
+    "file": "src/fieldkit/coverage.py",
+    "old": "self.label.removesuffix(NO_COMMAND_SUFFIX)",
+    "new": "self.label",
+    "tests": [
+      "tests/test_coverage.py"
+    ]
+  },
+  {
+    "name": "run filter ignored",
+    "file": "src/fieldkit/coverage.py",
+    "old": "                  {\"AND run_id = ?\" if run_id is not None else \"\"}",
+    "new": "                  {\"AND (run_id = ? OR true)\" if run_id is not None else \"\"}",
+    "tests": [
+      "tests/test_coverage.py"
+    ]
+  },
+  {
+    "name": "line printed without calls",
+    "file": "src/fieldkit/cli.py",
+    "old": "    if found.without_command:\n        calls = sum(",
+    "new": "    if True:\n        calls = sum(",
+    "tests": [
+      "tests/test_coverage.py"
+    ]
+  },
+  {
+    "name": "total of the first reason only",
+    "file": "src/fieldkit/cli.py",
+    "old": "        calls = sum(counted.events for counted in found.without_command)",
+    "new": "        calls = found.without_command[0].events",
+    "tests": [
+      "tests/test_coverage.py"
+    ]
+  }
+]

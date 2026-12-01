@@ -229,6 +229,11 @@ FILE_NAME_LABEL = "file.name"
 # view `shell_opacity` of the store (`fieldkit.store.DERIVED_VIEWS`) gives both lists.
 OPAQUE_LABEL = "shell.opaque"
 OPAQUE_READS_LABEL = "shell.opaque-reads"
+# Suffix of the label `<adapter>.no_command` of an event annotation: the event is a call of a
+# shell tool that has no command the analysis can read (keystrokes into a program, a line
+# the log does not show, an interrupt, a text that was not sent). Its value names the
+# reason, which the adapter documents, and says whether anything can have run.
+NO_COMMAND_SUFFIX = ".no_command"
 
 
 class Annotation(Record):

@@ -14,12 +14,18 @@ are not known in full. It counts the footprints by how the tool knows them (`obs
 `inferred`, `declared`), and the reasons by family (the part before the first colon) and in
 full, each with the events in which it can stand for a change. An event with several reasons
 counts once for each. The report reads only the store, never ground truth.
+
+A call of a shell tool without a command that the analysis can read is no shell command, so
+the shares above leave it out. An adapter marks such an event (`NO_COMMAND_SUFFIX`), and
+`coverage` counts these events apart, by adapter and reason: keystrokes typed into a
+program while no shell was at its prompt can have changed anything.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
+from fieldkit.model import NO_COMMAND_SUFFIX, SubjectKind
 from fieldkit.store import Store
 
 
@@ -30,6 +36,20 @@ class ReasonCount:
     reason: str
     events: int
     change_events: int
+
+
+@dataclass(frozen=True)
+class NoCommandCount:
+    """`events` that the annotation `label` marks as calls without a command, for `reason`."""
+
+    label: str
+    reason: str
+    events: int
+
+    @property
+    def name(self) -> str:
+        """The adapter part of the label and the reason, as `inspect:line-unknown`."""
+        return f"{self.label.removesuffix(NO_COMMAND_SUFFIX)}:{self.reason}"
 
 
 @dataclass(frozen=True)
@@ -50,7 +70,11 @@ class RunCoverage:
 
 @dataclass(frozen=True)
 class Coverage:
-    """`change_opaque_events` are the shell commands whose changes are not known in full."""
+    """`change_opaque_events` are the shell commands whose changes are not known in full.
+
+    `without_command` counts the calls of a shell tool without a command to read, by label
+    and reason, the most common first.
+    """
 
     runs: int
     actors: int
@@ -63,6 +87,7 @@ class Coverage:
     families: tuple[ReasonCount, ...]
     reasons: tuple[ReasonCount, ...]
     by_run: tuple[RunCoverage, ...]
+    without_command: tuple[NoCommandCount, ...] = ()
 
     @property
     def opaque_share(self) -> float | None:
@@ -120,6 +145,17 @@ def coverage(store: Store, *, run_id: str | None = None) -> Coverage:
             """,
             parameters,
         ).fetchall()
+        without_command = connection.execute(
+            f"""
+            SELECT label, json_extract_string(value, '$') AS reason, count(*) AS events
+            FROM annotations
+            WHERE subject_kind = ? AND ends_with(label, ?)
+                  {"AND run_id = ?" if run_id is not None else ""}
+            GROUP BY label, reason
+            ORDER BY events DESC, label, reason
+            """,
+            [SubjectKind.EVENT.value, NO_COMMAND_SUFFIX, *parameters],
+        ).fetchall()
     families: dict[str, tuple[int, int]] = {}
     for reason, events, change_events in reasons:
         family = reason.split(":", 1)[0]
@@ -142,4 +178,5 @@ def coverage(store: Store, *, run_id: str | None = None) -> Coverage:
         ),
         reasons=tuple(ReasonCount(*row) for row in reasons),
         by_run=tuple(RunCoverage(*row) for row in by_run),
+        without_command=tuple(NoCommandCount(*row) for row in without_command),
     )

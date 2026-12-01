@@ -1,9 +1,11 @@
 from pathlib import Path
 
+import test_chat_adapter as chat
 from typer.testing import CliRunner
 
+from fieldkit.adapters import chat as chat_adapter
 from fieldkit.cli import app
-from fieldkit.coverage import ReasonCount, RunCoverage, coverage
+from fieldkit.coverage import NoCommandCount, ReasonCount, RunCoverage, coverage
 from fieldkit.model import (
     OPAQUE_LABEL,
     OPAQUE_READS_LABEL,
@@ -218,3 +220,94 @@ def test_the_command_prints_the_table(tmp_path: Path) -> None:
     assert "  unknown-command:getent                   2       2" in lines
     assert "  r1  2 of 3 (66.7%), 2 opaque" in lines
     assert "  r2  1 of 3 (33.3%), 2 opaque" in lines
+
+
+def without_command(run_id: str, labels: list[tuple[str, str, SubjectKind]]) -> RunBundle:
+    """A run with one event for each (label, reason, subject kind), each without a command."""
+    plain = bundle(run_id, [(f"n{number}", None, None) for number in range(len(labels))], [])
+    annotations = tuple(
+        Annotation(
+            run_id=run_id,
+            subject_kind=kind,
+            subject_id=f"n{number}" if kind is SubjectKind.EVENT else "A",
+            label=label,
+            value=reason,
+            source="test",
+        )
+        for number, (label, reason, kind) in enumerate(labels)
+    )
+    return plain.model_copy(update={"annotations": annotations})
+
+
+def store_without_commands(tmp_path: Path) -> Store:
+    store = store_of(tmp_path)
+    event = SubjectKind.EVENT
+    store.write_run(
+        without_command(
+            "r3",
+            [
+                ("inspect.no_command", "line-unknown", event),
+                ("chat.no_command", "continue", event),
+                ("inspect.no_command", "line-unknown", event),
+                ("inspect.no_command", "blank-line", event),
+                ("inspect.ignored", "tool:search", event),
+                ("chat.no_command", "key", SubjectKind.ACTOR),
+            ],
+        )
+    )
+    return store
+
+
+def test_calls_without_a_command_are_counted_apart_by_adapter_and_reason(
+    tmp_path: Path,
+) -> None:
+    found = coverage(store_without_commands(tmp_path))
+    assert found.without_command == (
+        NoCommandCount("inspect.no_command", "line-unknown", 2),
+        NoCommandCount("chat.no_command", "continue", 1),
+        NoCommandCount("inspect.no_command", "blank-line", 1),
+    )
+    assert found.without_command[0].name == "inspect:line-unknown"
+    # They are no shell commands: the shares stay those of the commands.
+    assert (found.shell_events, found.opaque_events) == (6, 4)
+    assert coverage(Store(tmp_path), run_id="r2").without_command == ()
+    assert len(coverage(Store(tmp_path), run_id="r3").without_command) == 3
+
+
+def test_the_command_prints_the_calls_without_a_command_only_when_there_are_some(
+    tmp_path: Path,
+) -> None:
+    store_of(tmp_path / "plain")
+    store_without_commands(tmp_path / "keys")
+    plain = CliRunner().invoke(app, ["coverage", "--store", str(tmp_path / "plain")])
+    keys = CliRunner().invoke(app, ["coverage", "--store", str(tmp_path / "keys")])
+    assert plain.exit_code == keys.exit_code == 0, plain.output + keys.output
+    assert not any(line.startswith("shell calls with no") for line in plain.output.splitlines())
+    lines = keys.output.splitlines()
+    first = lines.index("shell calls with no command to read  4")
+    assert lines[first - 1].startswith("  changes known in full")
+    assert lines[first + 1 : first + 4] == [
+        "  inspect:line-unknown               2",
+        "  chat:continue                      1",
+        "  inspect:blank-line                 1",
+    ]
+
+
+def test_an_adapter_that_marks_a_call_without_a_command_reaches_the_count(
+    tmp_path: Path,
+) -> None:
+    session = chat.write(
+        tmp_path / "t1.jsonl",
+        [
+            chat.call("a", "execute_bash", command="ls"),
+            chat.result("a", "x"),
+            chat.call("b", "execute_bash", command=""),
+            chat.result("b", "more output"),
+        ],
+    )
+    store = tmp_path / "store"
+    ingest = ["ingest", "chat", str(session), "--run-id", "t1", "--store", str(store)]
+    assert CliRunner().invoke(app, ingest).exit_code == 0
+    found = coverage(Store(store))
+    assert found.shell_events == 1
+    assert found.without_command == (NoCommandCount(chat_adapter.LABEL_NO_COMMAND, "continue", 1),)
