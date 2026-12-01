@@ -1239,7 +1239,7 @@
   {
     "name": "layout: no attribute adapters",
     "file": "src/fieldkit/evidence/layout.py",
-    "old": "COUNTS_IN_ATTRIBUTES = (\"chat\", \"claude-code-session\", \"codex-session\", \"inspect\")",
+    "old": "COUNTS_IN_ATTRIBUTES = (\"atif\", \"chat\", \"claude-code-session\", \"codex-session\", \"inspect\")",
     "new": "COUNTS_IN_ATTRIBUTES = (\"chat\",)",
     "tests": [
       "tests/test_package_adapters.py",
