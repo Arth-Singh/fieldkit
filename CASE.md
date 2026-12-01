@@ -1266,6 +1266,13 @@ Limits of this result, in order of weight:
   copies of SwarmHarm, SwarmForm and the company logs give the same output of `coverage`
   and `transfers`. 49 mutations of the rule (`tests/mutations/sessions.json`), each
   caught.
+- 2026-12-01: `fieldkit coverage` counts the calls of a shell tool that carry no command
+  the analysis can read. The adapters for logs of keystrokes and chat tools mark them
+  (`inspect.no_command`, `chat.no_command`; the suffix is `NO_COMMAND_SUFFIX`), but the
+  report counted only shell commands, so a store in which agents typed into programs
+  showed only the commands it could place. Its shares stay those of the shell commands;
+  the new line gives the calls without a command by adapter and reason, and only when a
+  store has some, so the output for the stores above is unchanged.
 
 ## 12. Sources
 

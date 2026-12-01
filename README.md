@@ -263,7 +263,9 @@ Two fields keep a finding honest:
   check step by step).
 - **Coverage** (`fieldkit.coverage`): the share of shell commands the analysis cannot
   fully read in each run, and the named reasons, so an assessor sees which tool to
-  declare first.
+  declare first. Calls of a shell tool that carry no command it can read (keystrokes
+  typed into a program, a line the log does not show, an interrupt) are no shell
+  commands; `coverage` counts them on a line of their own, by adapter and reason.
 - **Checks** (`fieldkit.checks`): each module is scored against ground truth.
 - **Evidence** (`fieldkit.evidence`): the digest of the raw inputs of each run, the
   pseudonyms with per-name openings, and the evidence package with its verifier
