@@ -1252,6 +1252,20 @@ Limits of this result, in order of weight:
   adapters), which the package withholds. Adapter and extractor names and rule ids stay
   readable. SwarmHarm 5.4 MB in 1.8 s, SwarmForm 7.9 MB in 2.1 s; transfers equal those
   of the store row for row; no text of either store outside the kept words (V11).
+- 2026-12-01: a command that may start another shell that reads the input after it. In
+  a log of keystrokes (Terminus-2, Inspect `bash_session`) the text after `su -`,
+  `sudo -i` or `tmux` goes to a new shell in a directory the command does not show, and
+  after `ssh host`, `chroot DIR` or `docker exec -i` to a shell on another host or root.
+  Before, the analysis read that text as commands of the old shell, in its directory and
+  on the local file system. Now the next start directory is unknown after the first
+  kind, and after the second every later command of the shell has the one reason
+  `shell-may-be-elsewhere` and no inferred footprint, until a command records its
+  directory. The rule counts a command anywhere in the text, in a subshell or a pipeline
+  too, because an interactive program reads the terminal from there. It errs towards a
+  session for words it cannot read; the list of commands is not complete. Re-analysed
+  copies of SwarmHarm, SwarmForm and the company logs give the same output of `coverage`
+  and `transfers`. 49 mutations of the rule (`tests/mutations/sessions.json`), each
+  caught.
 
 ## 12. Sources
 

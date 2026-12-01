@@ -124,8 +124,8 @@ fieldkit coverage --store data/mine
 - The directory of a shell command. Where the log records it (`claude-code-session`,
   `codex-session`), a command starts there. Otherwise Codex runs each command in a new
   shell, and Claude Code keeps one shell for each turn: after a call that may change the
-  directory (`cd`, `pushd`, a sourced file the analysis cannot read), the later relative
-  paths of the turn are unknown, with the reason `cwd-may-have-changed`. In 140,953 shell
+  directory (`cd`, `pushd`, `exit`, `su -`, a sourced file the analysis cannot read), the
+  later relative paths of the turn are unknown, with the reason `cwd-may-have-changed`. In 140,953 shell
   events of local Claude Code sessions, the recorded directory leaves that reason on 126,
   against 64,285 without it. A run whose start directory the logs do not prove
   makes every relative path unknown (`cwd-unknown`). Run `fieldkit coverage` to see how
@@ -222,7 +222,9 @@ Two fields keep a finding honest:
 ## What is in the box
 
 - **Adapters** (`fieldkit.adapters`): the session logs of Claude Code and the rollout
-  files of Codex; plain folders of Claude Code and Codex logs; Inspect logs; SwarmHarm run directories; SwarmForm run directories, whose system call
+  files of Codex; plain folders of Claude Code and Codex logs; Inspect logs; chat
+  messages with tool calls (OpenAI, Anthropic, OpenHands); SwarmHarm run directories;
+  SwarmForm run directories, whose system call
   traces give observed footprints (the `strace` parser is `fieldkit.strace`); a company of
   Claude Code and Codex agents on one host. Parsers for the transcript and session formats
   are in `fieldkit.streams`.
@@ -238,6 +240,13 @@ Two fields keep a finding honest:
   directory, and its effects are predicted in the wrong place (2 of 345,571 observed
   changes in the SwarmForm runs). `TMPDIR` is not set, so `mktemp` and the C compiler make
   their temporary files in `/tmp`, as they do in the Linux sandboxes of the public runs.
+  In a shell that keeps its directory, a command that may start another shell that reads
+  the input after it (`su -`, `sudo -i`, `tmux`) makes the next start directory unknown,
+  and one that may start a session on another host or under another root (`ssh host`,
+  `chroot DIR`, `docker exec -i`) makes each later command of that shell opaque
+  (`shell-may-be-elsewhere`, no inferred footprint) until a command records its
+  directory. These commands are a list (`fieldkit.footprint.sessions`), and the list is
+  not complete: a program of the task that opens a shell is opaque in its own event only.
 - **Declared profiles** (`fieldkit.profiles`): a TOML file states the file effects of a
   program the analysis cannot read, or names a launcher that starts a known command. A
   profile can declare each subcommand of a tool, with paths taken from the arguments of
