@@ -533,14 +533,20 @@ strings of 1 to 4 characters that occur by chance inside pseudonyms.
 ## Development
 
 ```sh
-uv run ruff check src tests && uv run ruff format --check src tests
+uv run ruff check . && uv run ruff format --check .
 uv run mypy src
 uv run pytest
+uv run python scripts/mutate.py tests/mutations/*.json   # every mutation must fail a test
 
 cargo fmt --check && cargo clippy --all-targets -- -D warnings
 cargo test
 cargo run --release --example scan_transfers -- data/store    # time the scan without Python
 ```
+
+A spec in `tests/mutations/` lists changes to the code, each with the tests that must fail
+on it. `scripts/mutate.py` makes each change, runs those tests, writes the file back, and
+names the commit it ran on; it refuses to start while a tracked file differs from that
+commit.
 
 ## License
 

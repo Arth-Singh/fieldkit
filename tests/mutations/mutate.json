@@ -1,0 +1,86 @@
+[
+  {
+    "name": "no fresh bytecode prefix",
+    "file": "scripts/mutate.py",
+    "old": "environment = {**os.environ, \"PYTHONPYCACHEPREFIX\": cache, \"PYTHONDONTWRITEBYTECODE\": \"1\"}",
+    "new": "environment = {**os.environ, \"PYTHONDONTWRITEBYTECODE\": \"1\"}",
+    "tests": ["tests/test_mutate_script.py"]
+  },
+  {
+    "name": "any failure is a catch",
+    "file": "scripts/mutate.py",
+    "old": "    if code == 1:\n        return f\"caught",
+    "new": "    if code != 0:\n        return f\"caught",
+    "tests": ["tests/test_mutate_script.py"]
+  },
+  {
+    "name": "file not written back",
+    "file": "scripts/mutate.py",
+    "old": "        path.write_bytes(original)\n",
+    "new": "        pass\n",
+    "tests": ["tests/test_mutate_script.py"]
+  },
+  {
+    "name": "no baseline",
+    "file": "scripts/mutate.py",
+    "old": "            if code != 0:\n                raise CannotStart",
+    "new": "            if code == 99:\n                raise CannotStart",
+    "tests": ["tests/test_mutate_script.py"]
+  },
+  {
+    "name": "no clean-tree check",
+    "file": "scripts/mutate.py",
+    "old": "    if changed.stdout.strip():",
+    "new": "    if False:",
+    "tests": ["tests/test_mutate_script.py"]
+  },
+  {
+    "name": "old may occur twice",
+    "file": "scripts/mutate.py",
+    "old": "    if found != 1:",
+    "new": "    if found == 0:",
+    "tests": ["tests/test_mutate_script.py"]
+  },
+  {
+    "name": "no compile check",
+    "file": "scripts/mutate.py",
+    "old": "    if path.suffix == \".py\":",
+    "new": "    if path.suffix == \".never\":",
+    "tests": ["tests/test_mutate_script.py"]
+  },
+  {
+    "name": "repeated names allowed",
+    "file": "scripts/mutate.py",
+    "old": "    if repeated:",
+    "new": "    if False:",
+    "tests": ["tests/test_mutate_script.py"]
+  },
+  {
+    "name": "new may equal old",
+    "file": "scripts/mutate.py",
+    "old": " or entry[\"old\"] == entry[\"new\"]:",
+    "new": ":",
+    "tests": ["tests/test_mutate_script.py"]
+  },
+  {
+    "name": "empty tests allowed",
+    "file": "scripts/mutate.py",
+    "old": "        if not tests or not all(",
+    "new": "        if not all(",
+    "tests": ["tests/test_mutate_script.py"]
+  },
+  {
+    "name": "extra keys allowed",
+    "file": "scripts/mutate.py",
+    "old": "set(entry) != KEYS",
+    "new": "not KEYS <= set(entry)",
+    "tests": ["tests/test_mutate_script.py"]
+  },
+  {
+    "name": "exit 0 with a survivor",
+    "file": "scripts/mutate.py",
+    "old": "    return 0 if caught == len(lines) else 1",
+    "new": "    return 0 if caught >= 1 else 1",
+    "tests": ["tests/test_mutate_script.py"]
+  }
+]
