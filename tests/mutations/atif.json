@@ -1,0 +1,1200 @@
+[
+ {
+  "name": "json-suffix-unchecked",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "if not location.name.endswith(JSON_SUFFIX):",
+  "new": "if False:",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "multi-actor-accepted",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "if len(with_commands) > 1:",
+  "new": "if False:",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "unknown-version-accepted",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "if trajectory.schema_version not in SCHEMA_VERSIONS:",
+  "new": "if False:",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "version-1.8-refused",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "range(9)",
+  "new": "range(8)",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "empty-steps-accepted",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "if not trajectory.steps:",
+  "new": "if False:",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "step-id-unchecked",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "if step.step_id != index + 1:",
+  "new": "if False:",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "unknown-source-accepted",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "if step.source not in SOURCES:",
+  "new": "if False:",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "calls-outside-agent-accepted",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "if calls and step.source != AGENT_SOURCE:",
+  "new": "if False:",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "duplicate-call-id-accepted",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "    if twice:\n",
+  "new": "    if False:\n",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "result-for-absent-call-accepted",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "if call_id not in ids:",
+  "new": "if False:",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "second-result-accepted",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "if call_id in answered:",
+  "new": "if False:",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "embedded-without-id-accepted",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "if not isinstance(found, str):",
+  "new": "if False:",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "embedded-duplicate-id-accepted",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "if found in ids:",
+  "new": "if False:",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "nesting-limit-one-more",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "if depth + 1 >= NESTING_LIMIT:",
+  "new": "if depth >= NESTING_LIMIT:",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "nesting-limit-one-less",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "if depth + 1 >= NESTING_LIMIT:",
+  "new": "if depth + 2 >= NESTING_LIMIT:",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "agent-name-may-be-empty",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "    name: Text\n",
+  "new": "    name: str\n",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "function-name-may-be-empty",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "    function_name: Text\n",
+  "new": "    function_name: str\n",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "arguments-any-type",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "    function_name: Text\n    arguments: dict[str, Any]",
+  "new": "    function_name: Text\n    arguments: Any",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "copied-flag-any-type",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "    is_copied_context: bool | None = None",
+  "new": "    is_copied_context: Any = None",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "step-id-plain-int",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "    step_id: Integer",
+  "new": "    step_id: int",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "content-any-type",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "    content: str | list[Any] | None = None",
+  "new": "    content: Any = None",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "results-optional",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "    results: list[_Result]\n",
+  "new": "    results: list[_Result] = []\n",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "ref-id-any-type",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "    trajectory_id: str | None = None\n    trajectory_path",
+  "new": "    trajectory_id: Any = None\n    trajectory_path",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "continued-not-read",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "\"continued\": root.continued_trajectory_ref is not None",
+  "new": "\"continued\": False",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "copied-steps-read",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "                self.counts.copied_steps += 1\n                continue\n",
+  "new": "                self.counts.copied_steps += 1\n",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "seq-constant",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "seq=len(self.events)",
+  "new": "seq=0",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "event-id-without-pointer",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "event_id = f\"{pointer}steps/{index}/tool_calls/{position}\"",
+  "new": "event_id = f\"steps/{index}/tool_calls/{position}\"",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "source-without-place",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "source_uri=f\"{self.source_uri}#/{call.event_id}\"",
+  "new": "source_uri=self.source_uri",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "no-shell-session",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "shell_session=SHELL_SESSION if command is not None else None",
+  "new": "shell_session=None",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "cwd-does-not-carry-over",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "shell_cwd_carries_over=any(",
+  "new": "shell_cwd_carries_over=not any(",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "terminus-tools-not-counted",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "if terminal is None or call.name not in TERMINUS_TOOLS:",
+  "new": "if terminal is None:",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "every-agent-mapped",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "if trajectory.agent.name == TERMINUS",
+  "new": "if True",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "continuation-starts-fresh",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "_Terminal(fresh=not steps[0].is_copied_context)",
+  "new": "_Terminal(fresh=True)",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "calls-without-result-not-counted",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "if call.tool_call_id not in paired:",
+  "new": "if False:",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "results-without-call-not-counted",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "                self.counts.results_without_call += 1\n",
+  "new": "                pass\n",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "unresolved-ref-as-embedded",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "if ref.trajectory_id is not None and ref.trajectory_id in embedded:",
+  "new": "if ref.trajectory_id is not None:",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "file-ref-not-counted",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "elif ref.trajectory_path is not None:",
+  "new": "elif False:",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "ignored-not-annotated",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "self._actor_annotation(actor_id, LABEL_IGNORED, dict(sorted(ignored.items())))",
+  "new": "pass",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "final-metrics-not-annotated",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "if trajectory.final_metrics is not None:",
+  "new": "if False:",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "no-command-reason-dropped",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "        if reason is not None:\n",
+  "new": "        if False:\n",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "subagents-not-counted",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "            self.counts.subagents += 1\n",
+  "new": "            pass\n",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "subagent-without-parent",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "                parent=actor_id,\n",
+  "new": "                parent=None,\n",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "model-not-read",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "model=trajectory.agent.model_name,",
+  "new": "model=None,",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "tools-not-recorded",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "tools.update(call.name for call in calls)",
+  "new": "pass",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "agent-version-not-read",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "\"agent_version\": trajectory.agent.version,",
+  "new": "\"agent_version\": None,",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "run-agent-not-read",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "\"agent\": root.agent.name,",
+  "new": "\"agent\": None,",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "task-complete-typed",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "            if call.name != BASH_COMMAND:\n                continue\n",
+  "new": "",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "two-results-read",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "if len(step.results) == 1 else None",
+  "new": "if step.results else None",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "non-agent-observation-read",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "        if step.source != AGENT_SOURCE:\n            return found\n",
+  "new": "",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "always-ready-after-output",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "self.ready = ends_at_prompt(output.text, self.line)",
+  "new": "self.ready = True",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "keys-without-output-keep-prompt",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "        elif sent:\n            self.ready = False\n",
+  "new": "",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "empty-text-counts-as-sent",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "sent = sent or bool(text)",
+  "new": "sent = True",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "step-starts-at-prompt",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "at_prompt = self.ready",
+  "new": "at_prompt = True",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "empty-text-is-text",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "        if not text:\n            return (None, WAIT)",
+  "new": "        if False:\n            return (None, WAIT)",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "wait-leaves-prompt",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "return (None, WAIT), at_prompt",
+  "new": "return (None, WAIT), False",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "return-keys-not-read",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "if text in ENTER_KEYS:",
+  "new": "if False:",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "one-character-is-key",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "if len(text) > 1 and KEY_NAME.fullmatch(text):",
+  "new": "if KEY_NAME.fullmatch(text):",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "key-without-caret",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "KEY_NAME = re.compile(r\"\\^?(?:[CMScms]-)*",
+  "new": "KEY_NAME = re.compile(r\"(?:[CMScms]-)*",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "key-without-modifiers",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "KEY_NAME = re.compile(r\"\\^?(?:[CMScms]-)*",
+  "new": "KEY_NAME = re.compile(r\"\\^?",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "key-names-only-letters",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "(?:.|[A-Za-z][A-Za-z0-9*/+.\\-]*)",
+  "new": "(?:.|[A-Za-z]+)",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "interrupt-leaves-line-unknown",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "self.line = \"\" if text in INTERRUPT_KEYS else None",
+  "new": "self.line = None",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "every-key-empties-line",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "self.line = \"\" if text in INTERRUPT_KEYS else None",
+  "new": "self.line = \"\"",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "interrupt-forms-short",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "INTERRUPT_KEYS = frozenset({\"C-c\", \"c-c\", \"C-C\", \"c-C\", \"^C\", \"^c\"})",
+  "new": "INTERRUPT_KEYS = frozenset({\"C-c\", \"^C\"})",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "key-keeps-prompt",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "return (None, KEY), False\n        if NUMBERED_KEY",
+  "new": "return (None, KEY), at_prompt\n        if NUMBERED_KEY",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "numbered-key-not-read",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "        if NUMBERED_KEY.match(text):\n",
+  "new": "        if False:\n",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "hex-key-without-space",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "0x\\s*[+-]?[0-9A-Fa-f]",
+  "new": "0x[+-]?[0-9A-Fa-f]",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "hex-key-without-sign",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "0x\\s*[+-]?[0-9A-Fa-f]",
+  "new": "0x\\s*[0-9A-Fa-f]",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "user-key-without-space",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "User\\s*[+-]?[0-9]",
+  "new": "User[+-]?[0-9]",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "user-key-without-modifiers",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "|\\^?(?:[CMScms]-)*User",
+  "new": "|User",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "numbered-key-anywhere",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "if NUMBERED_KEY.match(text):",
+  "new": "if NUMBERED_KEY.search(text):",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "control-characters-typed",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "        if CONTROL.search(text):\n",
+  "new": "        if False:\n",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "delete-not-control",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "\\x0e-\\x1f\\x7f]",
+  "new": "\\x0e-\\x1f]",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "line-end-read-as-key",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "        if not LINE_END.search(text):\n",
+  "new": "        if True:\n",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "unsent-text-kept",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "            if may_not_be_sent(text):\n                self.line = None\n            elif",
+  "new": "            if False:\n                self.line = None\n            elif",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "typed-text-replaces-line",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "self.line += text",
+  "new": "self.line = text",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "typed-text-leaves-prompt",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "return (None, NOT_SUBMITTED), at_prompt",
+  "new": "return (None, NOT_SUBMITTED), False",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "rest-dropped",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "echoes, rest=parts[-1])",
+  "new": "echoes, rest=\"\")",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "lines-joined-without-newline",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "\"\\n\".join(parts[:-1])",
+  "new": "\"\".join(parts[:-1])",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "carriage-return-not-line-end",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "LINE_END = re.compile(r\"\\r\\n|\\r|\\n\")",
+  "new": "LINE_END = re.compile(r\"\\n\")",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "unknown-line-submitted",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "        if line is None:\n            reason = LINE_UNKNOWN",
+  "new": "        if False:\n            reason = LINE_UNKNOWN",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "blank-line-is-command",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "elif not (line + submitted).strip():",
+  "new": "elif False:",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "blank-line-leaves-prompt",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "return (None, BLANK_LINE), at_prompt",
+  "new": "return (None, BLANK_LINE), False",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "unsent-text-proven-by-prompt",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "if (at_prompt and not unsure) or echoed:",
+  "new": "if at_prompt or echoed:",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "echo-proves-nothing",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "if (at_prompt and not unsure) or echoed:",
+  "new": "if at_prompt and not unsure:",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "unsent-reason-lost",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "reason = MAY_NOT_BE_SENT if unsure else NOT_AT_PROMPT",
+  "new": "reason = NOT_AT_PROMPT",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "echo-not-consumed-by-prompt-proof",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "echoed = echoes.find(command)",
+  "new": "echoed = not (at_prompt and not unsure) and echoes.find(command)",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "unsent-line-taken-as-typed",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "self.line = rest if rest == line else None",
+  "new": "self.line = rest",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "unsent-line-always-unknown",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "self.line = rest if rest == line else None",
+  "new": "self.line = None",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "leading-dash-sent",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "return text.startswith(\"-\") or quoted",
+  "new": "return quoted",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "bound-inclusive",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "quoted > SEND_KEYS_LIMIT - len(SEND_KEYS_PREFIX) - 1",
+  "new": "quoted >= SEND_KEYS_LIMIT - len(SEND_KEYS_PREFIX) - 1",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "bound-without-space",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "quoted > SEND_KEYS_LIMIT - len(SEND_KEYS_PREFIX) - 1",
+  "new": "quoted > SEND_KEYS_LIMIT - len(SEND_KEYS_PREFIX)",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "bound-in-characters",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "quoted = len(shlex.quote(text).encode())",
+  "new": "quoted = len(shlex.quote(text))",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "bound-unquoted",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "quoted = len(shlex.quote(text).encode())",
+  "new": "quoted = len(text.encode())",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "screen-proves-echo",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "if output is not None and output.new else []",
+  "new": "if output is not None else []",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "echoes-not-in-order",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "                    self.next_line = end + 1\n",
+  "new": "                    pass\n",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "echo-line-reused",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "self.next_line = end + 1",
+  "new": "self.next_line = end",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "echo-first-line-blank",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "first = next(line for line in command.split(\"\\n\") if line.strip())",
+  "new": "first = command.split(\"\\n\")[0]",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "goal-white-space-compared",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "goal = WHITE_SPACE.sub(\"\", first)",
+  "new": "goal = first",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "echo-prefix-enough",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "seen = WHITE_SPACE.sub(\"\", self.lines[number][start:])",
+  "new": "seen = WHITE_SPACE.sub(\"\", self.lines[number][start:])[: len(goal)]",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "echo-not-wrapped",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "            seen += WHITE_SPACE.sub(\"\", self.lines[number])\n",
+  "new": "            break\n",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "echo-past-last-line",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "            if number == len(self.lines):\n                return None\n",
+  "new": "",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "prompt-sign-other",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "PROMPT_SIGN = re.compile(r\"[$#] \")",
+  "new": "PROMPT_SIGN = re.compile(r\"[$#>] \")",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "prompt-sign-without-space",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "PROMPT_SIGN = re.compile(r\"[$#] \")",
+  "new": "PROMPT_SIGN = re.compile(r\"[$#]\")",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "unknown-line-at-prompt",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "    if line is None:\n        return False\n    text = output.rstrip()",
+  "new": "    if False:\n        return False\n    text = output.rstrip()",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "output-not-stripped",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "    text = output.rstrip()\n",
+  "new": "    text = output\n",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "any-end-is-prompt",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "return last.endswith(PROMPT_SIGNS)",
+  "new": "return True",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "pending-line-without-prompt",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "return last.endswith(typed) and last[: len(last) - len(typed)].endswith(PROMPT_ENDS)",
+  "new": "return last.endswith(typed)",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "pending-line-not-stripped",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "typed = line.rstrip()",
+  "new": "typed = line",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "confirmation-not-read",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "if text.startswith(CONFIRMATION):",
+  "new": "if False:",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "confirmation-end-unchecked",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "        if end is None:\n            return None\n        text = text[len(CONFIRMATION)",
+  "new": "        if False:\n            return None\n        text = text[len(CONFIRMATION)",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "confirmation-xml-unknown",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "\"<task_complete>true</task_complete> again.\"",
+  "new": "\"<task_complete>true</task_complete>\"",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "warnings-not-read",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "elif text.startswith(WARNINGS):",
+  "new": "elif False:",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "warnings-without-terminal",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "        if not found:\n            return None\n",
+  "new": "",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "warnings-cut-wrong",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "text = text[min(found) + 2 :]",
+  "new": "text = text[min(found) + 1 :]",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "warnings-last-form",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "text = text[min(found) + 2 :]",
+  "new": "text = text[max(found) + 2 :]",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "new-output-not-new",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "return _Output(text.removeprefix(NEW_OUTPUT), new=True)",
+  "new": "return _Output(text.removeprefix(NEW_OUTPUT), new=False)",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "screen-not-read",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "    if text.startswith(SCREEN):\n        return",
+  "new": "    if False:\n        return",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "list-content-read",
+  "file": "src/fieldkit/adapters/atif.py",
+  "old": "    if not isinstance(content, str):\n        return None\n",
+  "new": "",
+  "tests": [
+   "tests/test_atif_adapter.py",
+   "tests/test_adapter_inputs.py::test_a_damaged_file_gives_a_bundle_or_an_error_that_names_it[atif]"
+  ]
+ },
+ {
+  "name": "atif-ignored-not-counted",
+  "file": "src/fieldkit/evidence/package.py",
+  "old": "    LABEL_ATIF_IGNORED: lambda value: {\"records\": _total(LABEL_ATIF_IGNORED, value)},\n",
+  "new": "",
+  "tests": [
+   "tests/test_package_adapters.py"
+  ]
+ },
+ {
+  "name": "atif-counts-in-attributes-not-named",
+  "file": "src/fieldkit/evidence/layout.py",
+  "old": "COUNTS_IN_ATTRIBUTES = (\"atif\", \"chat\",",
+  "new": "COUNTS_IN_ATTRIBUTES = (\"chat\",",
+  "tests": [
+   "tests/test_package_adapters.py"
+  ]
+ }
+]
