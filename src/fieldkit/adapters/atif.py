@@ -184,10 +184,15 @@ after a `cd` the directory stays unknown to the end of the trajectory; and a she
 command of `fieldkit.footprint.sessions` starts (`su -`, `ssh host`, `docker exec -it`)
 makes the directory unknown, or the shell elsewhere, from that command on, across a C-d too.
 A program that this list does not name and that opens a shell in another directory or on
-another system is not followed. tmux
-builds older than 1.9 refused shorter texts than the bound above, and a tmux other than 3.4
-can read other texts as keys. What a program did with the lines that it read from the
-terminal is not in the log.
+another system is not followed. A text of several lines is typed at once, and bash reads its
+first line before the others: when that line starts a program that reads the terminal
+(`python3` alone, `ssh host`, `su -`, `screen`) or ends the shell (`exit`), the later lines
+go to that program or to the shell before it, but the shell analysis reads them as commands
+of this shell and can give footprints for them. On the terminal-bench 2.0 leaderboard that
+is 0 of the 5,983 texts with several lines: in each text with such a line before the last,
+the line is inside a heredoc or a quoted `-c` argument. tmux builds older than 1.9 refused
+shorter texts than the bound above, and a tmux other than 3.4 can read other texts as keys.
+What a program did with the lines that it read from the terminal is not in the log.
 """
 
 from __future__ import annotations

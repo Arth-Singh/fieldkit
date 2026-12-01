@@ -1291,7 +1291,11 @@ Limits of this result, in order of weight:
   C-d is a key and gives no command, so the directory carries over it; that is wrong
   only where the shell it ends started in another directory, which a `cd` before it or
   a command of `fieldkit.footprint.sessions` already makes unknown (9 trajectories send
-  C-d). The evidence ledger counts `atif.ignored`, `atif.no_command` and
+  C-d). A text of several lines is typed at once: when an early line starts a program
+  that reads the terminal or ends the shell, the later lines go there, but the analysis
+  reads them as commands of this shell. That is 0 of the 5,983 texts with several lines:
+  each text with such a line before the last holds it inside a heredoc or a quoted `-c`
+  argument. The evidence ledger counts `atif.ignored`, `atif.no_command` and
   `chat.no_command`, and names the runs whose further counts stay in run attributes.
 
 ## 12. Sources
