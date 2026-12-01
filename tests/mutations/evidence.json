@@ -1,0 +1,1544 @@
+[
+  {
+    "name": "pseudonym: opening without kind",
+    "file": "src/fieldkit/evidence/pseudonym.py",
+    "old": "message = OPENING_PREFIX + kind.value.encode() + b\"\\0\" + name.encode()",
+    "new": "message = OPENING_PREFIX + name.encode()",
+    "tests": [
+      "tests/test_pseudonym.py"
+    ]
+  },
+  {
+    "name": "pseudonym: opening without separator",
+    "file": "src/fieldkit/evidence/pseudonym.py",
+    "old": "message = OPENING_PREFIX + kind.value.encode() + b\"\\0\" + name.encode()",
+    "new": "message = OPENING_PREFIX + kind.value.encode() + name.encode()",
+    "tests": [
+      "tests/test_pseudonym.py"
+    ]
+  },
+  {
+    "name": "pseudonym: opening without prefix",
+    "file": "src/fieldkit/evidence/pseudonym.py",
+    "old": "message = OPENING_PREFIX + kind.value.encode() + b\"\\0\" + name.encode()",
+    "new": "message = kind.value.encode() + b\"\\0\" + name.encode()",
+    "tests": [
+      "tests/test_pseudonym.py"
+    ]
+  },
+  {
+    "name": "pseudonym: pseudonym without kind",
+    "file": "src/fieldkit/evidence/pseudonym.py",
+    "old": "message = PSEUDONYM_PREFIX + kind.value.encode() + b\"\\0\" + opened + name.encode()",
+    "new": "message = PSEUDONYM_PREFIX + opened + name.encode()",
+    "tests": [
+      "tests/test_pseudonym.py"
+    ]
+  },
+  {
+    "name": "pseudonym: pseudonym without separator",
+    "file": "src/fieldkit/evidence/pseudonym.py",
+    "old": "message = PSEUDONYM_PREFIX + kind.value.encode() + b\"\\0\" + opened + name.encode()",
+    "new": "message = PSEUDONYM_PREFIX + kind.value.encode() + opened + name.encode()",
+    "tests": [
+      "tests/test_pseudonym.py"
+    ]
+  },
+  {
+    "name": "pseudonym: pseudonym without name",
+    "file": "src/fieldkit/evidence/pseudonym.py",
+    "old": "message = PSEUDONYM_PREFIX + kind.value.encode() + b\"\\0\" + opened + name.encode()",
+    "new": "message = PSEUDONYM_PREFIX + kind.value.encode() + b\"\\0\" + opened",
+    "tests": [
+      "tests/test_pseudonym.py"
+    ]
+  },
+  {
+    "name": "pseudonym: pseudonym without opening",
+    "file": "src/fieldkit/evidence/pseudonym.py",
+    "old": "message = PSEUDONYM_PREFIX + kind.value.encode() + b\"\\0\" + opened + name.encode()",
+    "new": "message = PSEUDONYM_PREFIX + kind.value.encode() + b\"\\0\" + name.encode()",
+    "tests": [
+      "tests/test_pseudonym.py"
+    ]
+  },
+  {
+    "name": "pseudonym: truncation shorter",
+    "file": "src/fieldkit/evidence/pseudonym.py",
+    "old": "return hashlib.sha256(message).digest()[:PSEUDONYM_BYTES].hex()",
+    "new": "return hashlib.sha256(message).digest()[: PSEUDONYM_BYTES - 1].hex()",
+    "tests": [
+      "tests/test_pseudonym.py"
+    ]
+  },
+  {
+    "name": "pseudonym: truncation from the end",
+    "file": "src/fieldkit/evidence/pseudonym.py",
+    "old": "return hashlib.sha256(message).digest()[:PSEUDONYM_BYTES].hex()",
+    "new": "return hashlib.sha256(message).digest()[-PSEUDONYM_BYTES:].hex()",
+    "tests": [
+      "tests/test_pseudonym.py"
+    ]
+  },
+  {
+    "name": "pseudonym: truncation longer",
+    "file": "src/fieldkit/evidence/pseudonym.py",
+    "old": "PSEUDONYM_BYTES = 16",
+    "new": "PSEUDONYM_BYTES = 20",
+    "tests": [
+      "tests/test_pseudonym.py"
+    ]
+  },
+  {
+    "name": "pseudonym: opening prefix version",
+    "file": "src/fieldkit/evidence/pseudonym.py",
+    "old": "OPENING_PREFIX = b\"fieldkit-opening-v1\\0\"",
+    "new": "OPENING_PREFIX = b\"fieldkit-opening-v2\\0\"",
+    "tests": [
+      "tests/test_pseudonym.py"
+    ]
+  },
+  {
+    "name": "pseudonym: opening check always true",
+    "file": "src/fieldkit/evidence/pseudonym.py",
+    "old": "return hmac.compare_digest(pseudonym_of_opening(kind, name, opened), claimed)",
+    "new": "return True",
+    "tests": [
+      "tests/test_pseudonym.py"
+    ]
+  },
+  {
+    "name": "pseudonym: opening check ignores kind",
+    "file": "src/fieldkit/evidence/pseudonym.py",
+    "old": "return hmac.compare_digest(pseudonym_of_opening(kind, name, opened), claimed)",
+    "new": "return hmac.compare_digest(pseudonym_of_opening(Kind.RUN, name, opened), claimed)",
+    "tests": [
+      "tests/test_pseudonym.py"
+    ]
+  },
+  {
+    "name": "pseudonym: opening check ignores name",
+    "file": "src/fieldkit/evidence/pseudonym.py",
+    "old": "return hmac.compare_digest(pseudonym_of_opening(kind, name, opened), claimed)",
+    "new": "return hmac.compare_digest(pseudonym_of_opening(kind, '', opened), claimed)",
+    "tests": [
+      "tests/test_pseudonym.py"
+    ]
+  },
+  {
+    "name": "pseudonym: collision check off",
+    "file": "src/fieldkit/evidence/pseudonym.py",
+    "old": "            if earlier != name:",
+    "new": "            if False:",
+    "tests": [
+      "tests/test_pseudonym.py"
+    ]
+  },
+  {
+    "name": "pseudonym: key file mode",
+    "file": "src/fieldkit/evidence/pseudonym.py",
+    "old": "os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)",
+    "new": "os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)",
+    "tests": [
+      "tests/test_pseudonym.py"
+    ]
+  },
+  {
+    "name": "pseudonym: key file overwrites",
+    "file": "src/fieldkit/evidence/pseudonym.py",
+    "old": "os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)",
+    "new": "os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)",
+    "tests": [
+      "tests/test_pseudonym.py"
+    ]
+  },
+  {
+    "name": "pseudonym: key permission check off",
+    "file": "src/fieldkit/evidence/pseudonym.py",
+    "old": "    if mode & 0o077:",
+    "new": "    if False:",
+    "tests": [
+      "tests/test_pseudonym.py"
+    ]
+  },
+  {
+    "name": "package: runs.run_id raw",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "[(\"run_id\", None), (\"adapter\", \"t.adapter\"),",
+    "new": "[(\"run_id\", \"t.run_id\"), (\"adapter\", \"t.adapter\"),",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "no_name_text_key"
+    ]
+  },
+  {
+    "name": "package: actors.actor_id raw",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "            (\"actor_id\", None),\n            (\"kind\", \"t.kind\"),\n            (\"model\", None),",
+    "new": "            (\"actor_id\", \"t.actor_id\"),\n            (\"kind\", \"t.kind\"),\n            (\"model\", None),",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "no_name_text_key"
+    ]
+  },
+  {
+    "name": "package: actors.model raw",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "            (\"model\", None),",
+    "new": "            (\"model\", \"t.model\"),",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "no_name_text_key"
+    ]
+  },
+  {
+    "name": "package: actors.harness raw",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "(\"harness\", None),",
+    "new": "(\"harness\", \"t.harness\"),",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "no_name_text_key"
+    ]
+  },
+  {
+    "name": "package: actors.parent raw",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "(\"parent_actor_id\", None),",
+    "new": "(\"parent_actor_id\", \"t.parent_actor_id\"),",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "no_name_text_key"
+    ]
+  },
+  {
+    "name": "package: events.event_id raw",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "            (\"event_id\", None),\n            (\"seq\", \"t.seq\"),\n            (\"ts\",",
+    "new": "            (\"event_id\", \"t.event_id\"),\n            (\"seq\", \"t.seq\"),\n            (\"ts\",",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "no_name_text_key"
+    ]
+  },
+  {
+    "name": "package: events.actor_id raw",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "(\"ts_error_s\", \"t.ts_error_s\"),\n            (\"actor_id\", None),",
+    "new": "(\"ts_error_s\", \"t.ts_error_s\"),\n            (\"actor_id\", \"t.actor_id\"),",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "no_name_text_key"
+    ]
+  },
+  {
+    "name": "package: events.operation raw",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "(\"operation\", None),",
+    "new": "(\"operation\", \"t.operation\"),",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "no_name_text_key"
+    ]
+  },
+  {
+    "name": "package: events.shell_session raw",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "(\"shell_session\", None),",
+    "new": "(\"shell_session\", \"t.shell_session\"),",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "no_name_text_key"
+    ]
+  },
+  {
+    "name": "package: footprints.run_id raw",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "\"footprints\",\n        [\n            (\"run_id\", None),",
+    "new": "\"footprints\",\n        [\n            (\"run_id\", \"t.run_id\"),",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "no_name_text_key"
+    ]
+  },
+  {
+    "name": "package: footprints.event_id raw",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "            (\"event_id\", None),\n            (\"seq\", \"t.seq\"),\n            (\"actor_id\", None),",
+    "new": "            (\"event_id\", \"t.event_id\"),\n            (\"seq\", \"t.seq\"),\n            (\"actor_id\", None),",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "no_name_text_key"
+    ]
+  },
+  {
+    "name": "package: footprints.actor_id raw",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "            (\"actor_id\", None),\n            (\"resource\", None),",
+    "new": "            (\"actor_id\", \"t.actor_id\"),\n            (\"resource\", None),",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "no_name_text_key"
+    ]
+  },
+  {
+    "name": "package: footprints.resource raw",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "(\"resource\", None),",
+    "new": "(\"resource\", \"t.resource\"),",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "no_name_text_key"
+    ]
+  },
+  {
+    "name": "package: opaque_reasons ids raw",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "SELECT n_run.pseudonym AS run_id, n_event.pseudonym AS event_id,",
+    "new": "SELECT o.run_id AS run_id, o.event_id AS event_id,",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "no_name_text_key"
+    ]
+  },
+  {
+    "name": "package: transfers.run_id raw",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "\"run_id\": names(Kind.RUN, transfer.run_id),",
+    "new": "\"run_id\": transfer.run_id,",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "no_name_text_key"
+    ]
+  },
+  {
+    "name": "package: transfers.resource raw",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "\"resource\": names(Kind.RESOURCE, transfer.resource),",
+    "new": "\"resource\": transfer.resource,",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "no_name_text_key"
+    ]
+  },
+  {
+    "name": "package: transfers.writer raw",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "\"writer\": names(Kind.ACTOR, transfer.writer),",
+    "new": "\"writer\": transfer.writer,",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "no_name_text_key"
+    ]
+  },
+  {
+    "name": "package: transfers.read_event raw",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "\"read_event\": names(Kind.EVENT, transfer.read_event),",
+    "new": "\"read_event\": transfer.read_event,",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "no_name_text_key"
+    ]
+  },
+  {
+    "name": "package: violations.resource raw",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "\"resource\": names.optional(Kind.RESOURCE, violation.resource),",
+    "new": "\"resource\": violation.resource,",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "no_name_text_key"
+    ]
+  },
+  {
+    "name": "package: violations.actor_id raw",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "\"actor_id\": names(Kind.ACTOR, violation.actor_id),",
+    "new": "\"actor_id\": violation.actor_id,",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "no_name_text_key"
+    ]
+  },
+  {
+    "name": "package: runs.source_uri kept",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "(\"adapter\", \"t.adapter\")",
+    "new": "(\"adapter\", \"t.source_uri\")",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "no_name_text_key"
+    ]
+  },
+  {
+    "name": "package: runs.attributes kept",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "(\"adapter\", \"t.adapter\")",
+    "new": "(\"adapter\", \"t.attributes\")",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "no_name_text_key"
+    ]
+  },
+  {
+    "name": "package: runs.shell_cwd kept",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "(\"adapter\", \"t.adapter\")",
+    "new": "(\"adapter\", \"t.shell_cwd\")",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "no_name_text_key"
+    ]
+  },
+  {
+    "name": "package: runs.shared_path_prefixes kept",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "(\"adapter\", \"t.adapter\")",
+    "new": "(\"adapter\", \"array_to_string(t.shared_path_prefixes, ',')\")",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "no_name_text_key"
+    ]
+  },
+  {
+    "name": "package: actors.attributes kept",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "(\"kind\", \"t.kind\"),\n            (\"model\", None),",
+    "new": "(\"kind\", \"t.attributes\"),\n            (\"model\", None),",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "no_name_text_key"
+    ]
+  },
+  {
+    "name": "package: actors.owned_path_prefixes kept",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "(\"kind\", \"t.kind\"),\n            (\"model\", None),",
+    "new": "(\"kind\", \"array_to_string(t.owned_path_prefixes, ',')\"),\n            (\"model\", None),",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "no_name_text_key"
+    ]
+  },
+  {
+    "name": "package: events.command kept",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "(\"kind\", \"t.kind\"),\n            (\"operation\", None),",
+    "new": "(\"kind\", \"t.command\"),\n            (\"operation\", None),",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "no_name_text_key"
+    ]
+  },
+  {
+    "name": "package: events.arguments kept",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "(\"kind\", \"t.kind\"),\n            (\"operation\", None),",
+    "new": "(\"kind\", \"t.arguments\"),\n            (\"operation\", None),",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "no_name_text_key"
+    ]
+  },
+  {
+    "name": "package: events.result kept",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "(\"kind\", \"t.kind\"),\n            (\"operation\", None),",
+    "new": "(\"kind\", \"t.result\"),\n            (\"operation\", None),",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "no_name_text_key"
+    ]
+  },
+  {
+    "name": "package: events.source_uri kept",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "(\"kind\", \"t.kind\"),\n            (\"operation\", None),",
+    "new": "(\"kind\", \"t.source_uri\"),\n            (\"operation\", None),",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "no_name_text_key"
+    ]
+  },
+  {
+    "name": "package: events.shell_cwd kept",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "(\"kind\", \"t.kind\"),\n            (\"operation\", None),",
+    "new": "(\"kind\", \"t.shell_cwd\"),\n            (\"operation\", None),",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "no_name_text_key"
+    ]
+  },
+  {
+    "name": "package: footprints.detail kept",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "(\"extractor\", \"t.extractor\"),",
+    "new": "(\"extractor\", \"t.detail\"),",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "no_name_text_key"
+    ]
+  },
+  {
+    "name": "package: reason in full as family",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "CASE WHEN regexp_full_match({family}, '{FAMILY_PATTERN}') THEN {family}",
+    "new": "CASE WHEN true THEN o.reason",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "no_name_text_key"
+    ]
+  },
+  {
+    "name": "package: family filter off",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "CASE WHEN regexp_full_match({family}, '{FAMILY_PATTERN}') THEN {family}",
+    "new": "CASE WHEN true THEN {family}",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "no_name_text_key"
+    ]
+  },
+  {
+    "name": "package: family without split",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "family = \"split_part(o.reason, ':', 1)\"",
+    "new": "family = \"o.reason\"",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "no_name_text_key"
+    ]
+  },
+  {
+    "name": "package: ignored keys copied",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "LABEL_IGNORED: lambda value: {\"records\": _total(LABEL_IGNORED, value)},",
+    "new": "LABEL_IGNORED: lambda value: dict(value),",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "no_name_text_key"
+    ]
+  },
+  {
+    "name": "package: ignored count lost",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "LABEL_IGNORED: lambda value: {\"records\": _total(LABEL_IGNORED, value)},",
+    "new": "LABEL_IGNORED: lambda value: {\"records\": 0},",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "ledger_states"
+    ]
+  },
+  {
+    "name": "package: chat ignored not counted",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "    LABEL_CHAT_IGNORED: lambda value: {\"records\": _total(LABEL_CHAT_IGNORED, value)},",
+    "new": "    LABEL_CHAT_IGNORED: lambda value: {\"records\": 0},",
+    "tests": [
+      "tests/test_package_adapters.py",
+      "-k",
+      "chat_adapter_ignored"
+    ]
+  },
+  {
+    "name": "package: inputs never committed",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "entry[\"inputs\"] = {\"committed\": True, **digest.as_value()}",
+    "new": "entry[\"inputs\"] = {\"committed\": False}",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "ledger_states"
+    ]
+  },
+  {
+    "name": "package: relative as given",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "return f\"make_timestamp(epoch_us(t.{column}) - first.first_us)\"",
+    "new": "return f\"make_timestamp(epoch_us(t.{column}))\"",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "relative_times"
+    ]
+  },
+  {
+    "name": "package: drop as given",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "return \"CAST(NULL AS TIMESTAMP)\"",
+    "new": "return f\"make_timestamp(epoch_us(t.{column}))\"",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "dropped_times"
+    ]
+  },
+  {
+    "name": "package: given as relative",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "        return f\"make_timestamp(epoch_us(t.{column}))\"",
+    "new": "        return f\"make_timestamp(epoch_us(t.{column}) - first.first_us)\"",
+    "tests": [
+      "tests/test_package.py"
+    ]
+  },
+  {
+    "name": "package: tables in store order",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "f\"SELECT * FROM ({query}) ORDER BY {ordered.get(path, 'ALL')}\"",
+    "new": "f\"SELECT * FROM ({query})\"",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "order_of_their_pseudonyms"
+    ]
+  },
+  {
+    "name": "package: transfers in scan order",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "    rows.sort(key=lambda row: tuple(row.values()))",
+    "new": "    pass",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "order_of_their_pseudonyms"
+    ]
+  },
+  {
+    "name": "package: is_glob dropped",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "(\"is_glob\", \"detail_flag(t.detail, '$.is_glob')\"),",
+    "new": "(\"is_glob\", \"false\"),",
+    "tests": [
+      "tests/test_package.py"
+    ]
+  },
+  {
+    "name": "package: makes_directory dropped",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "(\"makes_directory\", \"detail_flag(t.detail, '$.makes_directory')\"),",
+    "new": "(\"makes_directory\", \"false\"),",
+    "tests": [
+      "tests/test_package.py"
+    ]
+  },
+  {
+    "name": "package: flag of text unset",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "WHEN 'VARCHAR' THEN json_extract_string(detail, path) <> ''",
+    "new": "WHEN 'VARCHAR' THEN false",
+    "tests": [
+      "tests/test_package.py"
+    ]
+  },
+  {
+    "name": "package: flag of number unset",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "WHEN 'UBIGINT' THEN CAST(json_extract(detail, path) AS DOUBLE) <> 0",
+    "new": "WHEN 'UBIGINT' THEN false",
+    "tests": [
+      "tests/test_package.py"
+    ]
+  },
+  {
+    "name": "package: flag of boolean unset",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "WHEN 'BOOLEAN' THEN CAST(json_extract(detail, path) AS BOOLEAN)",
+    "new": "WHEN 'BOOLEAN' THEN false",
+    "tests": [
+      "tests/test_package.py"
+    ]
+  },
+  {
+    "name": "package: key inside out allowed",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "    if key_path.resolve().is_relative_to(out.resolve()):",
+    "new": "    if False:",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "refuses_unsafe"
+    ]
+  },
+  {
+    "name": "package: out inside store allowed",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "    if out.resolve().is_relative_to(store.root.resolve()):",
+    "new": "    if False:",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "refuses_unsafe"
+    ]
+  },
+  {
+    "name": "package: existing out allowed",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "    if out.exists() or out.is_symlink():",
+    "new": "    if False:",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "refuses_unsafe"
+    ]
+  },
+  {
+    "name": "package: rule ids lost",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "\"rules\": [rule.name for rule in rules],",
+    "new": "\"rules\": [],",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "violations_of_the_rules"
+    ]
+  },
+  {
+    "name": "verify: manifest format check off",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "    if manifest.get(\"format\") != PACKAGE_FORMAT or manifest.get(\"design\") != DESIGN:",
+    "new": "    if False:",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: changed file check off",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "        if listed[path] != found[path]:",
+    "new": "        if False:",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: missing file check off",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "    for path in sorted(listed.keys() - found.keys()):",
+    "new": "    for path in []:",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: unlisted file check off",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "    for path in sorted(found.keys() - listed.keys()):",
+    "new": "    for path in []:",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: regular file check off",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "        if not size.isdigit():",
+    "new": "        if False:",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: package digest check off",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "    if digest != expected:",
+    "new": "    if False:",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: ledger format check off",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "    if ledger.get(\"format\") != LEDGER_FORMAT or ledger.get(\"design\") != DESIGN:",
+    "new": "    if False:",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: schema check off",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "        if actual != expected:",
+    "new": "        if False:",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: violations without rules allowed",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "            if file.exists():",
+    "new": "            if False:",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: pseudonym shape check off",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "            found = package.execute(f\"SELECT count(*) FROM {view} WHERE {condition}\").fetchone()\n            if found and found[0]:",
+    "new": "            found = package.execute(f\"SELECT count(*) FROM {view} WHERE {condition}\").fetchone()\n            if False:",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: drop times check off",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "    if mode == Times.DROP.value:",
+    "new": "    if False:",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: relative times check off",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "    if mode == Times.RELATIVE.value:",
+    "new": "    if False:",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: unknown times mode allowed",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "    if mode not in {times.value for times in Times}:",
+    "new": "    if False:",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: duplicate ledger run allowed",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "    if len(stated) != len(entries):",
+    "new": "    if False:",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: ledger run not in tables allowed",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "        failures.append(f\"{LEDGER}: run {run} is not in the tables\")",
+    "new": "        pass",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: ledger run missing allowed",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "        failures.append(f\"{LEDGER}: run {run} of the tables is missing\")",
+    "new": "        pass",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: ledger counts not compared",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "        _compare_values(f\"{LEDGER}: run {run}\", stated[run], recounted[run], failures)",
+    "new": "        pass",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: ledger totals not compared",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "    _compare_values(f\"{LEDGER}: totals\", ledger.get(\"totals\"), totals(recounted), failures)",
+    "new": "    pass",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: ledger account not compared",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "            _compare_values(f\"{LEDGER}: {part}\", ledger.get(part), expected, failures)",
+    "new": "            pass",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: leaf compare off",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "    if stated != expected or type(stated) is not type(expected):",
+    "new": "    if False:",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: leaf compare ignores type",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "    if stated != expected or type(stated) is not type(expected):",
+    "new": "    if stated != expected:",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: transfers not compared",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "        _compare_rows(\"transfers not through a pattern\", stated, scan_rows, failures)",
+    "new": "        pass",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: extra rows allowed",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "    if extra:",
+    "new": "    if False:",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: missing rows allowed",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "    if missing:",
+    "new": "    if False:",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: pattern read check off",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "    if without_read:",
+    "new": "    if False:",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: pattern write check off",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "    if without_write:",
+    "new": "    if False:",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: summary not compared",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "        _compare_values(SUMMARY, summary, expected_summary, failures)",
+    "new": "        pass",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: coupling groups not compared",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "        _compare_tables(\"coupling groups\", package, \"coupling_groups\", groups, failures)",
+    "new": "        pass",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: coupling resources not compared",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "        _compare_tables(\"coupling resources\", package, \"coupling_resources\", resources, failures)",
+    "new": "        pass",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: scan without file prefix",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "CASE WHEN resource_kind = 'file' THEN '{_SCAN_FILE_PREFIX}' || resource",
+    "new": "CASE WHEN resource_kind = 'file' THEN resource",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: scan without glob flag",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "json_object('is_glob', is_glob, 'makes_directory', makes_directory)",
+    "new": "json_object('is_glob', false, 'makes_directory', makes_directory)",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: scan without directory flag",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "json_object('is_glob', is_glob, 'makes_directory', makes_directory)",
+    "new": "json_object('is_glob', is_glob, 'makes_directory', false)",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: opening check off",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "        if not check_opening(kind, name, bytes.fromhex(entry[\"opening\"]), claimed):",
+    "new": "        if False:",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: opening occurrence check off",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "        if not rows:",
+    "new": "        if False:",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: openings format check off",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "        or document.get(\"format\") != OPENINGS_FORMAT",
+    "new": "        or False",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: opening kind check off",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "    if entry[\"kind\"] not in {kind.value for kind in Kind}:",
+    "new": "    if False:",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: opening length check off",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "    if not isinstance(opened, str) or len(opened) != 64 or not _HEX.fullmatch(opened):",
+    "new": "    if False:",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: opening pseudonym check off",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "    if not isinstance(claimed, str) or not PSEUDONYM_PATTERN.fullmatch(claimed):",
+    "new": "    if False:",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: references stop off",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "        _check_references(package, failures)\n        if failures:\n            return _stopped(failures, digest, files)",
+    "new": "        _check_references(package, failures)",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: reference: runs that occur more than once",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "    \"runs that occur more than once\": (\"SELECT count(*) - count(DISTINCT run_id) FROM runs\"),\n    \"actors that occur more than once in a run\": (\n        \"SELECT count(*) - count(DISTINCT (run_id, actor_id)) FROM actors\"\n    ),",
+    "new": "    \"runs that occur more than once\": \"SELECT 0\",",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: reference: actors that occur more than once in a run",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "    \"actors that occur more than once in a run\": (\n        \"SELECT count(*) - count(DISTINCT (run_id, actor_id)) FROM actors\"\n    ),",
+    "new": "    \"actors that occur more than once in a run\": \"SELECT 0\",",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: reference: events whose id occurs more than once in a run",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "    \"events whose id occurs more than once in a run\": (\n        \"SELECT count(*) - count(DISTINCT (run_id, event_id)) FROM events\"\n    ),",
+    "new": "    \"events whose id occurs more than once in a run\": \"SELECT 0\",",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: reference: events whose sequence number occurs more than once in a run",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "    \"events whose sequence number occurs more than once in a run\": (\n        \"SELECT count(*) - count(DISTINCT (run_id, seq)) FROM events\"\n    ),",
+    "new": "    \"events whose sequence number occurs more than once in a run\": \"SELECT 0\",",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: reference: actors of a run that the runs table lacks",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "    \"actors of a run that the runs table lacks\": (\n        \"SELECT count(*) FROM actors AS a ANTI JOIN runs AS r USING (run_id)\"\n    ),",
+    "new": "    \"actors of a run that the runs table lacks\": \"SELECT 0\",",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: reference: actors whose parent the actors table lacks",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "    \"actors whose parent the actors table lacks\": \"\"\"\n        SELECT count(*) FROM actors AS a WHERE a.parent_actor_id IS NOT NULL\n        AND NOT EXISTS (SELECT 1 FROM actors AS p\n                        WHERE p.run_id = a.run_id AND p.actor_id = a.parent_actor_id)\n    \"\"\",",
+    "new": "    \"actors whose parent the actors table lacks\": \"SELECT 0\",",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: reference: events of an actor that the actors table lacks",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "    \"events of an actor that the actors table lacks\": (\n        \"SELECT count(*) FROM events AS e ANTI JOIN actors AS a USING (run_id, actor_id)\"\n    ),",
+    "new": "    \"events of an actor that the actors table lacks\": \"SELECT 0\",",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: reference: footprints whose event, sequence number or actor the events table lacks",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "    \"footprints whose event, sequence number or actor the events table lacks\": (\n        \"SELECT count(*) FROM footprints ANTI JOIN events USING (run_id, event_id, seq, actor_id)\"\n    ),",
+    "new": "    \"footprints whose event, sequence number or actor the events table lacks\": \"SELECT 0\",",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: reference: opaque reasons of an event that is not an opaque shell command",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "    \"opaque reasons of an event that is not an opaque shell command\": \"\"\"\n        SELECT count(*) FROM opaque_reasons AS o\n        WHERE NOT EXISTS (SELECT 1 FROM events AS e\n                          WHERE e.run_id = o.run_id AND e.event_id = o.event_id\n                            AND e.has_command AND e.opaque)\n    \"\"\",",
+    "new": "    \"opaque reasons of an event that is not an opaque shell command\": \"SELECT 0\",",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: reference: opaque events without a reason",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "    \"opaque events without a reason\": \"\"\"\n        SELECT count(*) FROM events AS e WHERE e.has_command AND e.opaque\n        AND NOT EXISTS (SELECT 1 FROM opaque_reasons AS o\n                        WHERE o.run_id = e.run_id AND o.event_id = e.event_id)\n    \"\"\",",
+    "new": "    \"opaque events without a reason\": \"SELECT 0\",",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: reference: events that can hide a change without a reason that can",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "    \"events that can hide a change without a reason that can\": \"\"\"\n        SELECT count(*) FROM events AS e WHERE e.has_command AND e.hides_change\n        AND NOT EXISTS (SELECT 1 FROM opaque_reasons AS o\n                        WHERE o.run_id = e.run_id AND o.event_id = e.event_id\n                          AND o.hides_change)\n    \"\"\",",
+    "new": "    \"events that can hide a change without a reason that can\": \"SELECT 0\",",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "verify: reference: violations whose event, sequence number or actor the events table lacks",
+    "file": "src/fieldkit/evidence/verify.py",
+    "old": "    \"violations whose event, sequence number or actor the events table lacks\": (\n        \"SELECT count(*) FROM violations ANTI JOIN events USING (run_id, event_id, seq, actor_id)\"\n    ),",
+    "new": "    \"violations whose event, sequence number or actor the events table lacks\": \"SELECT 0\",",
+    "tests": [
+      "tests/test_package_verify.py"
+    ]
+  },
+  {
+    "name": "layout: pattern count zero",
+    "file": "src/fieldkit/evidence/layout.py",
+    "old": "            \"transfers\": found[0] if found else 0,",
+    "new": "            \"transfers\": 0,",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "reader_cannot_check"
+    ]
+  },
+  {
+    "name": "layout: violations limit dropped",
+    "file": "src/fieldkit/evidence/layout.py",
+    "old": "    if rules:\n        found = package.execute(\"SELECT count(*) FROM violations\").fetchone()",
+    "new": "    if False:\n        found = package.execute(\"SELECT count(*) FROM violations\").fetchone()",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "reader_cannot_check"
+    ]
+  },
+  {
+    "name": "layout: violations count zero",
+    "file": "src/fieldkit/evidence/layout.py",
+    "old": "            \"violations\": found[0] if found else 0,",
+    "new": "            \"violations\": 0,",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "reader_cannot_check"
+    ]
+  },
+  {
+    "name": "layout: no attribute adapters",
+    "file": "src/fieldkit/evidence/layout.py",
+    "old": "COUNTS_IN_ATTRIBUTES = (\"chat\", \"claude-code-session\", \"codex-session\", \"inspect\")",
+    "new": "COUNTS_IN_ATTRIBUTES = (\"chat\",)",
+    "tests": [
+      "tests/test_package_adapters.py",
+      "-k",
+      "run_attributes"
+    ]
+  },
+  {
+    "name": "layout: attribute runs not counted",
+    "file": "src/fieldkit/evidence/layout.py",
+    "old": "            \"runs_by_adapter\": runs,",
+    "new": "            \"runs_by_adapter\": {},",
+    "tests": [
+      "tests/test_package_adapters.py",
+      "-k",
+      "run_attributes"
+    ]
+  },
+  {
+    "name": "layout: withheld not listed",
+    "file": "src/fieldkit/evidence/layout.py",
+    "old": "        \"withheld\": {table: list(columns) for table, columns in WITHHELD.items() if columns},",
+    "new": "        \"withheld\": {},",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "accounts_for_every_column"
+    ]
+  },
+  {
+    "name": "layout: pseudonymised not listed",
+    "file": "src/fieldkit/evidence/layout.py",
+    "old": "            f\"{table}.{column}\": kind.value\n            for table, columns in PSEUDONYMISED.items()",
+    "new": "            f\"{table}.{column}\": kind.value\n            for table, columns in {}.items()",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "accounts_for_every_column"
+    ]
+  },
+  {
+    "name": "layout: kept not listed",
+    "file": "src/fieldkit/evidence/layout.py",
+    "old": "        \"kept\": {table: list(columns) for table, columns in KEPT.items()},",
+    "new": "        \"kept\": {},",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "accounts_for_every_column"
+    ]
+  },
+  {
+    "name": "layout: timed not listed",
+    "file": "src/fieldkit/evidence/layout.py",
+    "old": "        \"timed\": {table: list(columns) for table, columns in TIMED.items()},",
+    "new": "        \"timed\": {},",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "accounts_for_every_column"
+    ]
+  },
+  {
+    "name": "layout: derived not listed",
+    "file": "src/fieldkit/evidence/layout.py",
+    "old": "        \"derived\": dict(DERIVED),",
+    "new": "        \"derived\": {},",
+    "tests": [
+      "tests/test_package.py",
+      "-k",
+      "accounts_for_every_column"
+    ]
+  },
+  {
+    "name": "digest: no sort",
+    "file": "src/fieldkit/evidence/digest.py",
+    "old": "    lines.sort()\n",
+    "new": "    pass\n",
+    "tests": [
+      "tests/test_digest.py"
+    ]
+  },
+  {
+    "name": "digest: link target not hashed",
+    "file": "src/fieldkit/evidence/digest.py",
+    "old": "lines.append(_line(path, SYMLINK_SIZE, hashlib.sha256(target).hexdigest().encode()))",
+    "new": "lines.append(_line(path, SYMLINK_SIZE, hashlib.sha256(b\"\").hexdigest().encode()))",
+    "tests": [
+      "tests/test_digest.py"
+    ]
+  },
+  {
+    "name": "digest: empty folder line off",
+    "file": "src/fieldkit/evidence/digest.py",
+    "old": "        if not entries and prefix:",
+    "new": "        if False:",
+    "tests": [
+      "tests/test_digest.py"
+    ]
+  },
+  {
+    "name": "digest: empty root gets a line",
+    "file": "src/fieldkit/evidence/digest.py",
+    "old": "        if not entries and prefix:",
+    "new": "        if not entries:",
+    "tests": [
+      "tests/test_digest.py"
+    ]
+  },
+  {
+    "name": "digest: file location without name",
+    "file": "src/fieldkit/evidence/digest.py",
+    "old": "line = _line(os.fsencode(location.name), str(size).encode(), content.encode())",
+    "new": "line = _line(b\"\", str(size).encode(), content.encode())",
+    "tests": [
+      "tests/test_digest.py"
+    ]
+  },
+  {
+    "name": "digest: folder prefix without slash",
+    "file": "src/fieldkit/evidence/digest.py",
+    "old": "pending.append((Path(entry.path), path + b\"/\"))",
+    "new": "pending.append((Path(entry.path), path))",
+    "tests": [
+      "tests/test_digest.py"
+    ]
+  },
+  {
+    "name": "digest: separator",
+    "file": "src/fieldkit/evidence/digest.py",
+    "old": "    return path + b\"\\0\" + size + b\"\\0\" + content + b\"\\n\"",
+    "new": "    return path + b\" \" + size + b\"\\0\" + content + b\"\\n\"",
+    "tests": [
+      "tests/test_digest.py"
+    ]
+  },
+  {
+    "name": "digest: no line end",
+    "file": "src/fieldkit/evidence/digest.py",
+    "old": "    return path + b\"\\0\" + size + b\"\\0\" + content + b\"\\n\"",
+    "new": "    return path + b\"\\0\" + size + b\"\\0\" + content",
+    "tests": [
+      "tests/test_digest.py"
+    ]
+  },
+  {
+    "name": "digest: size not counted",
+    "file": "src/fieldkit/evidence/digest.py",
+    "old": "            size += len(chunk)",
+    "new": "            size += 0",
+    "tests": [
+      "tests/test_digest.py"
+    ]
+  },
+  {
+    "name": "digest: empty file not counted",
+    "file": "src/fieldkit/evidence/digest.py",
+    "old": "        if size_field not in (SYMLINK_SIZE, FOLDER_SIZE):",
+    "new": "        if size_field not in (SYMLINK_SIZE, FOLDER_SIZE, b\"0\"):",
+    "tests": [
+      "tests/test_digest.py"
+    ]
+  },
+  {
+    "name": "digest: other file type allowed",
+    "file": "src/fieldkit/evidence/digest.py",
+    "old": "            else:\n                mode = entry.stat(follow_symlinks=False).st_mode\n                raise ValueError(",
+    "new": "            elif False:\n                mode = entry.stat(follow_symlinks=False).st_mode\n                raise ValueError(",
+    "tests": [
+      "tests/test_digest.py"
+    ]
+  },
+  {
+    "name": "digest: earlier digest kept",
+    "file": "src/fieldkit/evidence/digest.py",
+    "old": "existing for existing in bundle.annotations if existing.label != SOURCE_DIGEST_LABEL",
+    "new": "existing for existing in bundle.annotations if True",
+    "tests": [
+      "tests/test_digest.py",
+      "-k",
+      "replaces"
+    ]
+  },
+  {
+    "name": "digest: from_value algorithm unchecked",
+    "file": "src/fieldkit/evidence/digest.py",
+    "old": "        if value[\"algorithm\"] != ALGORITHM:",
+    "new": "        if False:",
+    "tests": [
+      "tests/test_digest.py",
+      "-k",
+      "annotation_value"
+    ]
+  },
+  {
+    "name": "digest: from_value bool allowed",
+    "file": "src/fieldkit/evidence/digest.py",
+    "old": "isinstance(count, int) and not isinstance(count, bool) and count >= 0",
+    "new": "isinstance(count, int) and count >= 0",
+    "tests": [
+      "tests/test_digest.py",
+      "-k",
+      "annotation_value"
+    ]
+  },
+  {
+    "name": "digest: from_value negative allowed",
+    "file": "src/fieldkit/evidence/digest.py",
+    "old": "isinstance(count, int) and not isinstance(count, bool) and count >= 0",
+    "new": "isinstance(count, int) and not isinstance(count, bool)",
+    "tests": [
+      "tests/test_digest.py",
+      "-k",
+      "annotation_value"
+    ]
+  },
+  {
+    "name": "digest: from_value digest unchecked",
+    "file": "src/fieldkit/evidence/digest.py",
+    "old": "if not counts_ok or not isinstance(digest, str) or not _HEX_DIGEST.fullmatch(digest):",
+    "new": "if not counts_ok or not isinstance(digest, str):",
+    "tests": [
+      "tests/test_digest.py",
+      "-k",
+      "annotation_value"
+    ]
+  },
+  {
+    "name": "digest: from_value extra keys allowed",
+    "file": "src/fieldkit/evidence/digest.py",
+    "old": "if not isinstance(value, dict) or set(value) != {\"algorithm\", \"files\", \"bytes\", \"digest\"}:",
+    "new": "if not isinstance(value, dict) or not {\"algorithm\", \"files\", \"bytes\", \"digest\"} <= set(value):",
+    "tests": [
+      "tests/test_digest.py",
+      "-k",
+      "annotation_value"
+    ]
+  },
+  {
+    "name": "cli: load without digest",
+    "file": "src/fieldkit/cli.py",
+    "old": "    return with_source_digest(adapter.load(location, run_id=run_id, source_uri=source_uri), found)",
+    "new": "    return adapter.load(location, run_id=run_id, source_uri=source_uri)",
+    "tests": [
+      "tests/test_source_digest.py"
+    ]
+  },
+  {
+    "name": "leak: events.command kept",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "(\"kind\", \"t.kind\"),\n            (\"operation\", None),",
+    "new": "(\"kind\", \"t.command\"),\n            (\"operation\", None),",
+    "tests": [
+      "tests/test_package_adapters.py",
+      "-k",
+      "no_name_or_text"
+    ]
+  },
+  {
+    "name": "leak: footprints.resource raw",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "(\"resource\", None),",
+    "new": "(\"resource\", \"t.resource\"),",
+    "tests": [
+      "tests/test_package_adapters.py",
+      "-k",
+      "no_name_or_text"
+    ]
+  },
+  {
+    "name": "leak: events.source_uri kept",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "(\"kind\", \"t.kind\"),\n            (\"operation\", None),",
+    "new": "(\"kind\", \"t.source_uri\"),\n            (\"operation\", None),",
+    "tests": [
+      "tests/test_package_adapters.py",
+      "-k",
+      "no_name_or_text"
+    ]
+  },
+  {
+    "name": "leak: actors.actor_id raw",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "            (\"actor_id\", None),\n            (\"kind\", \"t.kind\"),\n            (\"model\", None),",
+    "new": "            (\"actor_id\", \"t.actor_id\"),\n            (\"kind\", \"t.kind\"),\n            (\"model\", None),",
+    "tests": [
+      "tests/test_package_adapters.py",
+      "-k",
+      "no_name_or_text"
+    ]
+  },
+  {
+    "name": "leak: footprints.detail kept",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "(\"extractor\", \"t.extractor\"),",
+    "new": "(\"extractor\", \"t.detail\"),",
+    "tests": [
+      "tests/test_package_adapters.py",
+      "-k",
+      "no_name_or_text"
+    ]
+  },
+  {
+    "name": "leak: reason in full as family",
+    "file": "src/fieldkit/evidence/package.py",
+    "old": "CASE WHEN regexp_full_match({family}, '{FAMILY_PATTERN}') THEN {family}",
+    "new": "CASE WHEN true THEN o.reason",
+    "tests": [
+      "tests/test_package_adapters.py",
+      "-k",
+      "no_name_or_text"
+    ]
+  }
+]
