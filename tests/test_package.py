@@ -2,10 +2,12 @@ import json
 import re
 import stat
 import sys
+from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import duckdb
 import pyarrow.parquet as pq
 import pytest
 from evidence_store import COMMITTED, MARKER, RUN_IDS, write_rules, write_store
@@ -252,6 +254,64 @@ def test_the_coupling_groups_are_those_of_the_store(made: dict[str, Any], tmp_pa
     }
     assert found == expected
     assert len(found) == 4
+
+
+def epoch_microseconds(path: Path, query: str) -> set[tuple[Any, ...]]:
+    with duckdb.connect() as connection:
+        rows: list[tuple[Any, ...]] = connection.execute(
+            query.format(table=f"read_parquet('{path}')")
+        ).fetchall()
+    return set(rows)
+
+
+def test_given_times_are_those_of_the_store(made: dict[str, Any], tmp_path: Path) -> None:
+    package = build(made, tmp_path / "package")
+    key = made["key"]
+    with made["store"].connect() as connection:
+        events = connection.execute("SELECT run_id, seq, epoch_us(ts) FROM events").fetchall()
+        runs = connection.execute("SELECT run_id, epoch_us(started_at) FROM runs").fetchall()
+    assert {(pseudonym(key, Kind.RUN, run), seq, ts) for run, seq, ts in events} == (
+        epoch_microseconds(
+            package / "tables/events.parquet", "SELECT run_id, seq, epoch_us(ts) FROM {table}"
+        )
+    )
+    assert {(pseudonym(key, Kind.RUN, run), started) for run, started in runs} == (
+        epoch_microseconds(
+            package / "tables/runs.parquet", "SELECT run_id, epoch_us(started_at) FROM {table}"
+        )
+    )
+
+
+def test_the_detail_flags_are_those_of_the_store(made: dict[str, Any], tmp_path: Path) -> None:
+    package = build(made, tmp_path / "package")
+    key = made["key"]
+    with made["store"].connect() as connection:
+        rows = connection.execute(
+            "SELECT run_id, event_id, seq, resource, detail FROM footprints"
+        ).fetchall()
+    flags = ("is_glob", "makes_directory")
+    expected: Counter[tuple[Any, ...]] = Counter()
+    true_kinds = set()
+    for run, event, seq, resource, detail in rows:
+        values = json.loads(detail) if detail else {}
+        true_kinds |= {type(values[flag]) for flag in flags if values.get(flag)}
+        expected[
+            (
+                pseudonym(key, Kind.RUN, run),
+                pseudonym(key, Kind.EVENT, event),
+                seq,
+                pseudonym(key, Kind.RESOURCE, resource),
+                *(bool(values.get(flag)) for flag in flags),
+            )
+        ] += 1
+    # The store sets the flags as a boolean, a number and a text.
+    assert true_kinds == {bool, int, str}
+    columns = ("run_id", "event_id", "seq", "resource", *flags)
+    found = Counter(
+        tuple(row[column] for column in columns)
+        for row in table(package, "tables/footprints.parquet")
+    )
+    assert found == expected
 
 
 def test_relative_times_start_each_run_at_zero_and_keep_the_results(
