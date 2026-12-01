@@ -22,6 +22,7 @@ from fieldkit.adapters.atif import (
     may_not_be_sent,
 )
 from fieldkit.cli import app
+from fieldkit.coverage import NoCommandCount, coverage
 from fieldkit.enrich import CWD_MAY_HAVE_CHANGED, CWD_UNKNOWN, infer_shell_footprints
 from fieldkit.model import OPAQUE_LABEL, RunBundle
 from fieldkit.store import Store
@@ -888,3 +889,22 @@ def test_ingest_declares_the_start_of_the_first_command(tmp_path: Path) -> None:
     assert [(f.resource, f.effect) for f in bundle.footprints] == [
         ("file://shared/app/old.txt", "delete")
     ]
+
+
+def test_the_texts_without_a_command_reach_the_coverage_count(tmp_path: Path) -> None:
+    texts = [bash(""), bash("ls\n"), bash(""), bash("C-c"), bash("pwd\n")]
+    path = write(tmp_path / "trajectory.json", document(step(*texts, output=new())))
+    store = tmp_path / "store"
+    ingest = ["ingest", "atif", str(path), "--run-id", "r", "--store", str(store)]
+    assert CliRunner().invoke(app, ingest).exit_code == 0
+    found = coverage(Store(store))
+    assert found.shell_events == 1
+    assert found.without_command == (
+        NoCommandCount(LABEL_NO_COMMAND, "wait", 2),
+        NoCommandCount(LABEL_NO_COMMAND, "key", 1),
+        NoCommandCount(LABEL_NO_COMMAND, "not-at-prompt", 1),
+    )
+    printed = CliRunner().invoke(app, ["coverage", "--store", str(store)])
+    assert printed.exit_code == 0, printed.output
+    assert "shell calls with no command to read  4\n" in printed.output
+    assert "  atif:wait" in printed.output
